@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"http-proxy/internal/cli"
+	"http-proxy/internal/configfile"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
@@ -108,13 +109,13 @@ func (s *service) Reload() error {
 	}
 	old := s.current.Load()
 	if cfg.listen != old.listen {
-		return errors.New("listen: changing the listen address requires a restart")
+		return configfile.Wrap(s.path, errors.New("listen: changing the listen address requires a restart"))
 	}
 	if cfg.agentListen != old.agentListen {
-		return errors.New("agent_listener.listen: changing the listen address requires a restart")
+		return configfile.Wrap(s.path, errors.New("agent_listener.listen: changing the listen address requires a restart"))
 	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
-		return errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart")
+		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)

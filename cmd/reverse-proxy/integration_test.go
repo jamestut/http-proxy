@@ -205,8 +205,9 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.Reload(); err == nil || err.Error() != change.want {
-			t.Errorf("reload error = %v, want %q", err, change.want)
+		err = r.Reload()
+		if want := "config " + path + ": " + change.want; err == nil || err.Error() != want {
+			t.Errorf("reload error = %v, want %q", err, want)
 		}
 	}
 }

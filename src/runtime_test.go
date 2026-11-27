@@ -239,14 +239,14 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 	}
 	cert, key := runtimeCert(t, dir, "switch")
 	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, cert, key)))
-	if err := runtimeReload(t, path); err == nil || err.Error() != "proxy.tls: switching the listener between HTTP and HTTPS requires a restart" {
+	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": proxy.tls: switching the listener between HTTP and HTTPS requires a restart" {
 		t.Fatalf("mode change: %v", err)
 	}
 	if r.current.Load() != active {
 		t.Fatal("TLS mode change replaced configuration")
 	}
 	runtimeWrite(t, path, runtimeConfig(runtimeTestAddress(t), `{}`))
-	if err := runtimeReload(t, path); err == nil || err.Error() != "listen: changing the listen address requires a restart" {
+	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": listen: changing the listen address requires a restart" {
 		t.Fatalf("listen change: %v", err)
 	}
 	if r.current.Load() != active {
