@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -32,9 +33,10 @@ type Server struct {
 	pingIdle, pingTimeout time.Duration
 }
 type session struct {
-	cc   *http2.ClientConn
-	conn *carrier
-	done chan struct{}
+	cc     *http2.ClientConn
+	conn   *carrier
+	done   chan struct{}
+	remote string
 }
 
 func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Duration) *Server {
@@ -68,6 +70,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok || s.auth == nil {
+		log.Printf("agent from %s sent no credentials", r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -76,6 +79,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	name, ok := s.auth(user, pass)
 	if !ok || name == "" {
 		s.replace.Unlock()
+		log.Printf("agent from %s failed authentication as %q", r.RemoteAddr, user)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -123,12 +127,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		c.Close()
 		return
 	}
-	sess := &session{cc: cc, conn: c, done: make(chan struct{})}
+	sess := &session{cc: cc, conn: c, done: make(chan struct{}), remote: r.RemoteAddr}
 	old := s.sessions[name]
 	s.sessions[name] = sess
 	s.mu.Unlock()
 	if old != nil {
+		log.Printf("agent %q connected from %s, replacing its connection from %s", name, sess.remote, old.remote)
 		s.stopAsync(old)
+	} else {
+		log.Printf("agent %q connected from %s", name, sess.remote)
 	}
 	s.replace.Unlock()
 	select {
@@ -141,7 +148,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.sessions[name] == sess {
 		delete(s.sessions, name)
 	}
+	closed := s.closed
 	s.mu.Unlock()
+	if !closed {
+		log.Printf("agent %q from %s disconnected", name, sess.remote)
+	}
 	close(sess.done)
 }
 func (s *Server) stop(sess *session) {
@@ -178,6 +189,7 @@ func (s *Server) Remove(name string) {
 	}
 	s.mu.Unlock()
 	if sess != nil {
+		log.Printf("agent %q is no longer configured; asking it to exit", name)
 		s.stopAsync(sess)
 	}
 }
@@ -250,8 +262,9 @@ func Run(ctx context.Context, options func() ClientOptions) error {
 			return err
 		}
 		opts := options()
-		stopped, _ := runOnce(ctx, opts)
+		connected, stopped, err := runOnce(ctx, opts)
 		if stopped {
+			log.Print("the reverse proxy asked this agent to exit")
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -260,6 +273,11 @@ func Run(ctx context.Context, options func() ClientOptions) error {
 		delay := opts.RetryDelay
 		if delay <= 0 {
 			delay = time.Second
+		}
+		if connected {
+			log.Printf("connection to %s lost: %v; reconnecting in %s", opts.Address, err, delay)
+		} else {
+			log.Printf("connection to %s failed: %v; retrying in %s", opts.Address, err, delay)
 		}
 		timer := time.NewTimer(delay)
 		select {
@@ -270,10 +288,14 @@ func Run(ctx context.Context, options func() ClientOptions) error {
 		}
 	}
 }
-func runOnce(ctx context.Context, opts ClientOptions) (bool, error) {
+
+// runOnce registers with the reverse proxy and serves its requests until the
+// connection ends. It reports whether registration succeeded and whether the
+// reverse proxy asked the agent to exit.
+func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, err error) {
 	u, err := url.Parse(opts.Address)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return false, errors.New("reverse address must be an HTTPS URL")
+		return false, false, errors.New("reverse proxy address must be an HTTPS URL")
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -282,7 +304,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (bool, error) {
 	defer pw.Close()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, u.String(), pr)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	req.SetBasicAuth(opts.Username, opts.Password)
 	tr := &http2.Transport{TLSClientConfig: &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}, ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}
@@ -299,15 +321,20 @@ func runOnce(ctx context.Context, opts ClientOptions) (bool, error) {
 		timer.Stop()
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		return false, false, fmt.Errorf("the reverse proxy rejected the credentials for %q (%s)", opts.Username, resp.Status)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return false, fmt.Errorf("reverse registration: %s", resp.Status)
+		return false, false, fmt.Errorf("registration failed: %s", resp.Status)
 	}
+	log.Printf("connected to %s as %q", opts.Address, opts.Username)
 	c := newCarrier(resp.Body, pw)
 	defer c.Close()
-	stopped := make(chan struct{}, 1)
+	exitRequested := make(chan struct{}, 1)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == stopPath {
 			w.WriteHeader(http.StatusOK)
@@ -315,7 +342,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (bool, error) {
 				f.Flush()
 			}
 			select {
-			case stopped <- struct{}{}:
+			case exitRequested <- struct{}{}:
 			default:
 			}
 			return
@@ -332,21 +359,21 @@ func runOnce(ctx context.Context, opts ClientOptions) (bool, error) {
 		close(done)
 	}()
 	select {
-	case <-stopped:
+	case <-exitRequested:
 		c.Close()
 		<-done
-		return true, nil
+		return true, true, nil
 	case <-done:
 		select {
-		case <-stopped:
-			return true, nil
+		case <-exitRequested:
+			return true, true, nil
 		default:
-			return false, errors.New("reverse connection closed")
+			return true, false, errors.New("connection closed")
 		}
 	case <-ctx.Done():
 		c.Close()
 		<-done
-		return false, ctx.Err()
+		return true, false, ctx.Err()
 	}
 }
 func dialTLS(ctx context.Context, network, addr string, cfg *tls.Config, proxy *url.URL, timeout time.Duration) (net.Conn, error) {

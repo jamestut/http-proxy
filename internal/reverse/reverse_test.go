@@ -1,13 +1,18 @@
 package reverse
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -156,7 +161,7 @@ func TestRegistrationTimeoutIncludesResponse(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(ts.Certificate())
 	start := time.Now()
-	_, err := runOnce(context.Background(), ClientOptions{Address: ts.URL, Roots: roots, ConnectTimeout: 100 * time.Millisecond})
+	_, _, err := runOnce(context.Background(), ClientOptions{Address: ts.URL, Roots: roots, ConnectTimeout: 100 * time.Millisecond})
 	if err == nil || time.Since(start) > time.Second {
 		t.Fatalf("registration timeout: %v after %v", err, time.Since(start))
 	}
@@ -376,4 +381,44 @@ func TestRegistrationRechecksAuthenticationAfterSetup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("client did not stop")
 	}
+}
+
+func TestRunLogsConnectionFailures(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := "https://" + ln.Addr().String()
+	ln.Close()
+	var logs safeBuffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := Run(ctx, func() ClientOptions {
+		return ClientOptions{Address: address, Username: "edge", ConnectTimeout: time.Second, RetryDelay: 20 * time.Millisecond}
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run error = %v", err)
+	}
+	want := "connection to " + address + " failed: "
+	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms") {
+		t.Fatalf("logs = %q, want repeated %q", got, want)
+	}
+}
+
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
