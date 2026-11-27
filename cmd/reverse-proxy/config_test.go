@@ -62,6 +62,8 @@ func TestConfigErrorMessages(t *testing.T) {
 		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}}, "proxy: is required"},
 		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": nil}, "proxy: must be a JSON object"},
 		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{}}}}, "proxy.upstreams.edge.auth: is required"},
+		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ca": "ca.pem"}, "proxy": map[string]any{}}, `agent_listener: unknown field "ca"`},
+		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "extra": 1}}}}, `proxy.upstreams.edge: unknown field "extra"`},
 	} {
 		data, err := json.Marshal(tc.value)
 		if err != nil {

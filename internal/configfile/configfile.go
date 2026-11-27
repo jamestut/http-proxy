@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -47,10 +48,16 @@ func Decode(data []byte, field string, v any) error {
 	if err := decode(data, field, v); err != nil {
 		var member *memberError
 		if errors.As(err, &member) {
-			if field != "" {
-				field += "."
+			switch {
+			case member.path == "":
+			case field == "":
+				field = member.path
+			case strings.HasPrefix(member.path, "["):
+				field += member.path
+			default:
+				field += "." + member.path
 			}
-			return At(field+member.path, member.err)
+			return At(field, member.err)
 		}
 		return At(field, err)
 	}
@@ -88,6 +95,9 @@ func decode(data []byte, field string, v any) error {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(v); err != nil {
+		if member := locate(data, reflect.TypeOf(v)); member != nil {
+			return member
+		}
 		return describeJSONError(data, err)
 	}
 	if _, err := decoder.Token(); err != io.EOF {
