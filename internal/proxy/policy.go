@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"http-proxy/internal/configfile"
 )
 
 type ipRule struct {
@@ -25,43 +27,55 @@ type policy struct {
 
 func compilePolicy(raw rawConfig, upstreams map[string]*Upstream) (policy, error) {
 	p := policy{defaults: raw.Defaults}
-	check := func(route *string) error {
+	check := func(field string, route *string) error {
 		if route == nil {
 			return nil
 		}
 		if _, ok := upstreams[*route]; !ok {
-			return fmt.Errorf("unknown upstream %q", *route)
+			return fmt.Errorf("%s: unknown upstream %q", field, *route)
 		}
 		return nil
 	}
-	for _, route := range []*string{raw.Defaults.IP, raw.Defaults.Domain, raw.Defaults.UnqualifiedDomain} {
-		if err := check(route); err != nil {
-			return policy{}, fmt.Errorf("defaults: %w", err)
+	for _, d := range []struct {
+		field string
+		route *string
+	}{
+		{"proxy.defaults.ip", raw.Defaults.IP},
+		{"proxy.defaults.domain", raw.Defaults.Domain},
+		{"proxy.defaults.unqualified_domain", raw.Defaults.UnqualifiedDomain},
+	} {
+		if err := check(d.field, d.route); err != nil {
+			return policy{}, err
 		}
 	}
-	prefixes := make(map[netip.Prefix]*string)
+	prefixes := make(map[netip.Prefix]string)
+	routes := make(map[netip.Prefix]*string)
 	for input, route := range raw.IP {
-		if err := check(route); err != nil {
-			return policy{}, fmt.Errorf("IP rule %q: %w", input, err)
+		field := configfile.Key("proxy.ip", input)
+		if err := check(field, route); err != nil {
+			return policy{}, err
 		}
 		prefix, err := netip.ParsePrefix(input)
 		if err != nil {
-			return policy{}, fmt.Errorf("invalid IP rule %q: %w", input, err)
+			return policy{}, fmt.Errorf("%s: must be an IPv4 or IPv6 CIDR prefix such as \"10.0.0.0/8\"", field)
 		}
 		prefix = prefix.Masked()
-		if old, ok := prefixes[prefix]; ok {
-			if !sameRoute(old, route) {
-				return policy{}, fmt.Errorf("conflicting IP rules for %s", prefix)
+		if other, ok := prefixes[prefix]; ok {
+			if !sameRoute(routes[prefix], route) {
+				return policy{}, fmt.Errorf("%s: conflicts with rule %q for the same prefix %s", field, other, prefix)
 			}
 			continue
 		}
-		prefixes[prefix] = route
+		prefixes[prefix] = input
+		routes[prefix] = route
 		p.ips = append(p.ips, ipRule{prefix, route})
 	}
-	patterns := make(map[string]*string)
+	patterns := make(map[string]string)
+	domainRoutes := make(map[string]*string)
 	for input, route := range raw.Domain {
-		if err := check(route); err != nil {
-			return policy{}, fmt.Errorf("domain rule %q: %w", input, err)
+		field := configfile.Key("proxy.domain", input)
+		if err := check(field, route); err != nil {
+			return policy{}, err
 		}
 		pattern := canonicalDomain(input)
 		wildcard := strings.HasPrefix(pattern, "*.")
@@ -70,15 +84,16 @@ func compilePolicy(raw rawConfig, upstreams map[string]*Upstream) (policy, error
 			suffix = strings.TrimPrefix(pattern, "*.")
 		}
 		if err := validateDomain(suffix); err != nil {
-			return policy{}, fmt.Errorf("invalid domain rule %q: %w", input, err)
+			return policy{}, fmt.Errorf("%s: must be a domain name or *.domain pattern: %w", field, err)
 		}
-		if old, ok := patterns[pattern]; ok {
-			if !sameRoute(old, route) {
-				return policy{}, fmt.Errorf("conflicting domain rules for %s", pattern)
+		if other, ok := patterns[pattern]; ok {
+			if !sameRoute(domainRoutes[pattern], route) {
+				return policy{}, fmt.Errorf("%s: conflicts with rule %q for the same name %s", field, other, pattern)
 			}
 			continue
 		}
-		patterns[pattern] = route
+		patterns[pattern] = input
+		domainRoutes[pattern] = route
 		p.domains = append(p.domains, domainRule{suffix, wildcard, route})
 	}
 	return p, nil
@@ -126,7 +141,7 @@ func canonicalDomain(name string) string {
 
 func validateDomain(name string) error {
 	if name == "" || len(name) > 253 {
-		return fmt.Errorf("empty or too long")
+		return fmt.Errorf("name is empty or longer than 253 characters")
 	}
 	for _, label := range strings.Split(name, ".") {
 		if len(label) == 0 || len(label) > 63 || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
@@ -134,7 +149,7 @@ func validateDomain(name string) error {
 		}
 		for _, c := range label {
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-				return fmt.Errorf("invalid character in label %q", label)
+				return fmt.Errorf("label %q contains a character other than a-z, 0-9, or -", label)
 			}
 		}
 	}

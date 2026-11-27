@@ -39,7 +39,7 @@ func TestClientDestinationRejectsScopedIPv6(t *testing.T) {
 	if _, err := destination("[fe80::1%en0]:80", "80"); err != nil {
 		t.Errorf("configured upstream destination rejected: %v", err)
 	}
-	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"host":"http://[fe80::1%25en0]:8080"}}}`), "config.json"); err != nil {
+	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"host":"http://[fe80::1%25en0]:8080"}}}`), "config.json", Standalone); err != nil {
 		t.Errorf("configured scoped upstream rejected: %v", err)
 	}
 }

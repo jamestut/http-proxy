@@ -120,7 +120,7 @@ func newRuntime(bind string, port int, configPath string) (_ *runtimeServer, err
 	}
 	cfg, err := loadConfig(configPath)
 	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
+		return nil, err
 	}
 	socket, lockPath := controlPaths(key)
 	if err := prepareRuntimeDir(filepath.Dir(socket)); err != nil {
@@ -190,7 +190,7 @@ func (r *runtimeServer) reload() error {
 	defer r.reloadMu.Unlock()
 	cfg, err := loadConfig(r.configPath)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
 	if (r.current.Load().Certificate == nil) != (cfg.Certificate == nil) {
 		return errors.New("changing listener between HTTP and HTTPS requires a restart")

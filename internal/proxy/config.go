@@ -4,18 +4,31 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"http-proxy/internal/configfile"
+)
+
+// Mode selects which program a proxy object is parsed for.
+type Mode int
+
+const (
+	// Standalone accepts proxy clients and routes through HTTP proxies.
+	Standalone Mode = iota
+	// Reverse accepts proxy clients and routes through agents, which are
+	// identified by upstream credentials instead of a host.
+	Reverse
+	// Agent routes traffic for a reverse proxy and has no clients of its own.
+	Agent
 )
 
 // Config is a validated snapshot shared by requests until the next reload.
@@ -42,15 +55,17 @@ type Upstream struct {
 	Auth *Credential
 }
 
-type rawUpstreamAuth struct {
+// BasicAuth is the configuration of a single Basic credential, used for
+// upstreams and by the agent.
+type BasicAuth struct {
 	Type     string `json:"type"`
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
 
 type rawUpstream struct {
-	Host json.RawMessage  `json:"host"`
-	Auth *rawUpstreamAuth `json:"auth"`
+	Host *string    `json:"host"`
+	Auth *BasicAuth `json:"auth"`
 }
 
 type rawTLS struct {
@@ -62,7 +77,7 @@ type rawTLS struct {
 type rawDefaults struct {
 	IP                *string `json:"ip"`
 	Domain            *string `json:"domain"`
-	UnqualifiedDomain *string `json:"unqualified-domain"`
+	UnqualifiedDomain *string `json:"unqualified_domain"`
 }
 
 type rawConfig struct {
@@ -74,132 +89,88 @@ type rawConfig struct {
 	Domain    map[string]*string      `json:"domain"`
 }
 
-func LoadConfig(path string) (*Config, error) {
-	return loadConfig(path, false)
-}
-
-func LoadReverseConfig(path string) (*Config, error) {
-	return loadConfig(path, true)
-}
-
-func loadConfig(path string, reverse bool) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
-	}
-	return parseConfig(data, path, reverse)
-}
-
-func ParseConfig(data []byte, path string) (*Config, error) {
-	return parseConfig(data, path, false)
-}
-
-func ParseReverseConfig(data []byte, path string) (*Config, error) {
-	return parseConfig(data, path, true)
-}
-
-func parseConfig(data []byte, path string, reverse bool) (*Config, error) {
-	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("config is not valid UTF-8")
-	}
-	if err := validateJSONSurrogates(data); err != nil {
+// ParseConfig parses the "proxy" object of the configuration file at path.
+// Errors name the offending field, starting with "proxy".
+func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
+	var raw rawConfig
+	if err := configfile.Decode(data, "proxy", &raw); err != nil {
 		return nil, err
 	}
-	var raw rawConfig
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("config must contain exactly one JSON object")
-	}
-	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
-		return nil, fmt.Errorf("config must be a JSON object")
-	}
-
 	cfg := &Config{Auth: raw.Auth, Upstreams: make(map[string]*Upstream)}
 	if raw.Auth != nil {
+		if mode == Agent {
+			return nil, errors.New("proxy.auth: is not supported by the agent, which has no proxy clients")
+		}
 		if raw.Auth.Type != "basic" {
-			return nil, fmt.Errorf("auth type must be basic")
+			return nil, errors.New(`proxy.auth.type: must be "basic"`)
 		}
 		if len(raw.Auth.Credentials) == 0 {
-			return nil, fmt.Errorf("auth credentials must not be empty")
+			return nil, errors.New("proxy.auth.credentials: must not be empty")
 		}
 		for i, cred := range raw.Auth.Credentials {
-			if err := ValidateCredential(cred); err != nil {
-				return nil, fmt.Errorf("auth credential %d: %w", i+1, err)
+			if err := ValidateCredential(fmt.Sprintf("proxy.auth.credentials[%d]", i), cred); err != nil {
+				return nil, err
 			}
 		}
 	}
-	credentials := make(map[Credential]bool)
+	credentials := make(map[Credential]string)
 	for name, up := range raw.Upstreams {
+		field := configfile.Key("proxy.upstreams", name)
 		if strings.TrimSpace(name) != name || name == "" {
-			return nil, fmt.Errorf("invalid upstream name %q", name)
+			return nil, fmt.Errorf("%s: upstream names must not be empty or have surrounding spaces", field)
 		}
 		if up == nil {
-			return nil, fmt.Errorf("upstream %q must be an object", name)
+			return nil, fmt.Errorf("%s: must be an object", field)
 		}
 		compiled := &Upstream{}
-		if reverse {
+		if mode == Reverse {
 			if up.Host != nil {
-				return nil, fmt.Errorf("upstream %q must not have a host", name)
+				return nil, fmt.Errorf("%s.host: is not supported by the reverse proxy, where agents connect instead", field)
 			}
 			if up.Auth == nil {
-				return nil, fmt.Errorf("upstream %q requires authentication", name)
+				return nil, fmt.Errorf("%s.auth: is required to identify the agent", field)
 			}
 		} else {
-			var host string
-			if up.Host != nil {
-				if err := json.Unmarshal(up.Host, &host); err != nil {
-					return nil, fmt.Errorf("upstream %q: invalid host", name)
-				}
+			if up.Host == nil {
+				return nil, fmt.Errorf("%s.host: is required", field)
 			}
-			u, err := parseUpstreamURL(host)
+			u, err := ParseProxyURL(*up.Host, true)
 			if err != nil {
-				return nil, fmt.Errorf("upstream %q: %w", name, err)
+				return nil, fmt.Errorf("%s.host: %w", field, err)
 			}
 			compiled.URL = u
 		}
 		if up.Auth != nil {
-			if up.Auth.Type != "basic" {
-				return nil, fmt.Errorf("upstream %q auth type must be basic", name)
+			cred, err := ParseBasicAuth(field+".auth", up.Auth)
+			if err != nil {
+				return nil, err
 			}
-			cred := Credential{Username: up.Auth.Username, Password: up.Auth.Password}
-			if err := ValidateCredential(cred); err != nil {
-				return nil, fmt.Errorf("upstream %q credentials: %w", name, err)
+			if other, ok := credentials[cred]; ok && mode == Reverse {
+				return nil, fmt.Errorf("%s.auth: credentials are already used by upstream %q", field, other)
 			}
-			if reverse && credentials[cred] {
-				return nil, fmt.Errorf("duplicate upstream credentials")
-			}
-			credentials[cred] = true
+			credentials[cred] = name
 			compiled.Auth = &cred
 		}
 		cfg.Upstreams[name] = compiled
 	}
 	if raw.TLS != nil {
 		if (raw.TLS.Cert == "") != (raw.TLS.Key == "") {
-			return nil, fmt.Errorf("tls cert and key must be configured together")
+			return nil, errors.New("proxy.tls: cert and key must be set together")
 		}
 		if raw.TLS.Cert != "" {
-			cert, err := tls.LoadX509KeyPair(configPath(path, raw.TLS.Cert), configPath(path, raw.TLS.Key))
-			if err != nil {
-				return nil, fmt.Errorf("load TLS certificate and key: %w", err)
+			if mode == Agent {
+				return nil, errors.New("proxy.tls.cert: is not supported by the agent, which has no proxy listener")
 			}
-			cfg.Certificate = &cert
+			cert, err := LoadCertificate(configfile.Resolve(path, raw.TLS.Cert), configfile.Resolve(path, raw.TLS.Key))
+			if err != nil {
+				return nil, fmt.Errorf("proxy.tls.cert: %w", err)
+			}
+			cfg.Certificate = cert
 		}
 		if raw.TLS.UpstreamCA != "" {
-			pem, err := os.ReadFile(configPath(path, raw.TLS.UpstreamCA))
+			pool, err := LoadCAFile(configfile.Resolve(path, raw.TLS.UpstreamCA))
 			if err != nil {
-				return nil, fmt.Errorf("read upstream CA: %w", err)
-			}
-			pool, err := x509.SystemCertPool()
-			if err != nil {
-				return nil, fmt.Errorf("load system CA pool: %w", err)
-			}
-			if err := AddCACertificates(pool, pem); err != nil {
-				return nil, fmt.Errorf("invalid upstream CA file: %w", err)
+				return nil, fmt.Errorf("proxy.tls.upstream_ca: %w", err)
 			}
 			cfg.Roots = pool
 		}
@@ -212,41 +183,87 @@ func parseConfig(data []byte, path string, reverse bool) (*Config, error) {
 	return cfg, nil
 }
 
-func configPath(config, path string) string {
-	if filepath.IsAbs(path) {
-		return path
+// Warnings describes insecure settings that the program should log.
+func (cfg *Config) Warnings() []string {
+	if cfg.Auth != nil && cfg.Certificate == nil {
+		return []string{"proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted"}
 	}
-	return filepath.Join(filepath.Dir(config), path)
+	return nil
 }
 
-// ValidateCredential applies the credential rules shared by proxy clients and agents.
-func ValidateCredential(cred Credential) error {
+// LoadCertificate loads a PEM certificate and key pair.
+func LoadCertificate(certFile, keyFile string) (*tls.Certificate, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load certificate and key: %w", err)
+	}
+	return &cert, nil
+}
+
+// LoadCAFile returns the system trust pool with the certificates in a PEM
+// file added.
+func LoadCAFile(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, fmt.Errorf("load system CA pool: %w", err)
+	}
+	if err := AddCACertificates(pool, data); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return pool, nil
+}
+
+// ParseBasicAuth validates a Basic credential configured at field.
+func ParseBasicAuth(field string, auth *BasicAuth) (Credential, error) {
+	if auth.Type != "basic" {
+		return Credential{}, fmt.Errorf(`%s.type: must be "basic"`, field)
+	}
+	cred := Credential{Username: auth.Username, Password: auth.Password}
+	if err := ValidateCredential(field, cred); err != nil {
+		return Credential{}, err
+	}
+	return cred, nil
+}
+
+// ValidateCredential applies the credential rules shared by proxy clients,
+// upstreams, and agents. Errors name the username or password under field.
+func ValidateCredential(field string, cred Credential) error {
 	if cred.Username == "" {
-		return fmt.Errorf("username must not be empty")
+		return fmt.Errorf("%s.username: must not be empty", field)
 	}
 	for _, c := range cred.Username {
 		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return fmt.Errorf("username must contain only lowercase ASCII letters and digits")
+			return fmt.Errorf("%s.username: must contain only lowercase ASCII letters and digits", field)
 		}
 	}
-	if cred.Password == "" || !utf8.ValidString(cred.Password) {
-		return fmt.Errorf("password must be nonempty UTF-8")
+	if cred.Password == "" {
+		return fmt.Errorf("%s.password: must not be empty", field)
+	}
+	if !utf8.ValidString(cred.Password) {
+		return fmt.Errorf("%s.password: must be valid UTF-8", field)
 	}
 	for _, c := range cred.Password {
 		if unicode.IsControl(c) {
-			return fmt.Errorf("password must not contain control characters")
+			return fmt.Errorf("%s.password: must not contain control characters", field)
 		}
 	}
 	return nil
 }
 
-func parseUpstreamURL(s string) (*url.URL, error) {
-	u, err := url.Parse(s)
-	if err != nil {
-		return nil, fmt.Errorf("invalid host URL")
+// ParseProxyURL parses an HTTP proxy URL, or also an HTTPS one if allowHTTPS.
+// Credentials belong in a separate auth object, not in the URL.
+func ParseProxyURL(s string, allowHTTPS bool) (*url.URL, error) {
+	kind := "an HTTP"
+	if allowHTTPS {
+		kind = "an HTTP or HTTPS"
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return nil, fmt.Errorf("host must be an HTTP or HTTPS proxy URL without credentials, path, query, or fragment")
+	u, err := url.Parse(s)
+	if err != nil || !(u.Scheme == "http" || allowHTTPS && u.Scheme == "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return nil, fmt.Errorf("must be %s proxy URL without credentials, path, query, or fragment, such as \"http://proxy.example.net:3128\"", kind)
 	}
 	if err := ValidateURLHost(u); err != nil {
 		return nil, err
@@ -258,71 +275,20 @@ func parseUpstreamURL(s string) (*url.URL, error) {
 func ValidateURLHost(u *url.URL) error {
 	if strings.Contains(u.Hostname(), ":") {
 		if !strings.HasPrefix(u.Host, "[") {
-			return fmt.Errorf("IPv6 addresses must be bracketed")
+			return errors.New("IPv6 addresses must be enclosed in brackets")
 		}
 		if _, err := netip.ParseAddr(u.Hostname()); err != nil {
-			return fmt.Errorf("invalid IPv6 address")
+			return errors.New("invalid IPv6 address")
 		}
 	}
 	if strings.HasSuffix(u.Host, ":") {
-		return fmt.Errorf("port must not be empty")
+		return errors.New("port must not be empty")
 	}
 	if p := u.Port(); p != "" {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("invalid port")
+			return fmt.Errorf("port must be a number from 1 to 65535, not %q", p)
 		}
-	}
-	return nil
-}
-
-// encoding/json replaces unpaired UTF-16 escapes with U+FFFD. Reject them so
-// configured credentials are never silently changed while decoding JSON.
-func validateJSONSurrogates(data []byte) error {
-	inString := false
-	for i := 0; i < len(data); i++ {
-		if !inString {
-			if data[i] == '"' {
-				inString = true
-			}
-			continue
-		}
-		if data[i] == '"' {
-			inString = false
-			continue
-		}
-		if data[i] != '\\' {
-			continue
-		}
-		i++
-		if i >= len(data) {
-			break
-		}
-		if data[i] != 'u' {
-			continue
-		}
-		if i+4 >= len(data) {
-			break
-		}
-		v, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
-		if err != nil {
-			continue
-		}
-		i += 4
-		if v >= 0xdc00 && v <= 0xdfff {
-			return fmt.Errorf("config contains an unpaired Unicode surrogate")
-		}
-		if v < 0xd800 || v > 0xdbff {
-			continue
-		}
-		if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
-			return fmt.Errorf("config contains an unpaired Unicode surrogate")
-		}
-		low, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
-		if err != nil || low < 0xdc00 || low > 0xdfff {
-			return fmt.Errorf("config contains an unpaired Unicode surrogate")
-		}
-		i += 6
 	}
 	return nil
 }
@@ -336,11 +302,11 @@ func AddCACertificates(pool *x509.CertPool, data []byte) error {
 			break
 		}
 		if !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) {
-			return fmt.Errorf("expected PEM certificate")
+			return errors.New("expected a PEM certificate")
 		}
 		block, rest := pem.Decode(data)
 		if block == nil || block.Type != "CERTIFICATE" {
-			return fmt.Errorf("invalid PEM certificate")
+			return errors.New("invalid PEM certificate")
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
@@ -351,7 +317,7 @@ func AddCACertificates(pool *x509.CertPool, data []byte) error {
 		data = rest
 	}
 	if count == 0 {
-		return fmt.Errorf("no certificates")
+		return errors.New("contains no certificates")
 	}
 	return nil
 }

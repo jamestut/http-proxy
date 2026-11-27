@@ -10,7 +10,7 @@ import (
 
 func TestReverseConfig(t *testing.T) {
 	valid := `{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"defaults":{"ip":"a"}}`
-	cfg, err := ParseReverseConfig([]byte(valid), "config.json")
+	cfg, err := ParseConfig([]byte(valid), "config.json", Reverse)
 	if err != nil || cfg.Upstreams["a"].Auth.Username != "alice" {
 		t.Fatalf("valid reverse config: %v", err)
 	}
@@ -20,20 +20,20 @@ func TestReverseConfig(t *testing.T) {
 		`{"upstreams":{"a":{}}}`,
 		`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"one"}},"b":{"auth":{"type":"basic","username":"alice","password":"one"}}}}`,
 	} {
-		if _, err := ParseReverseConfig([]byte(input), "config.json"); err == nil {
+		if _, err := ParseConfig([]byte(input), "config.json", Reverse); err == nil {
 			t.Errorf("accepted invalid config %s", input)
 		}
 	}
-	if _, err := ParseReverseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"one"}},"b":{"auth":{"type":"basic","username":"alice","password":"two"}}}}`), "config.json"); err != nil {
+	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"one"}},"b":{"auth":{"type":"basic","username":"alice","password":"two"}}}}`), "config.json", Reverse); err != nil {
 		t.Fatalf("same username with different passwords: %v", err)
 	}
-	if _, err := ParseConfig([]byte(valid), "config.json"); err == nil {
+	if _, err := ParseConfig([]byte(valid), "config.json", Standalone); err == nil {
 		t.Fatal("standard upstream accepted without host")
 	}
 }
 
 func TestReverseDialRoute(t *testing.T) {
-	cfg, err := ParseReverseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"defaults":{"ip":"a"}}`), "config.json")
+	cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"defaults":{"ip":"a"}}`), "config.json", Reverse)
 	if err != nil {
 		t.Fatal(err)
 	}

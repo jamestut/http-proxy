@@ -121,7 +121,7 @@ func controlPaths(path string) (string, string) {
 func newRuntime(path string) (_ *runtimeAgent, err error) {
 	cfg, err := loadConfig(path)
 	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
+		return nil, err
 	}
 	socket, lockPath := controlPaths(path)
 	dir := filepath.Dir(socket)
@@ -182,7 +182,7 @@ func (r *runtimeAgent) reload() error {
 	defer r.mu.Unlock()
 	cfg, err := loadConfig(r.path)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return err
 	}
 	cfg.options.Handler = r.options.Load().Handler
 	r.current.Store(cfg.proxy)

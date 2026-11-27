@@ -1,30 +1,40 @@
 package main
 
 import (
-	"bytes"
-	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
-	"path/filepath"
 	"time"
 
+	"http-proxy/internal/configfile"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
 
+type rawConnectProxy struct {
+	Host string           `json:"host"`
+	Auth *proxy.BasicAuth `json:"auth"`
+}
+
+type rawAgentTLS struct {
+	CA string `json:"ca"`
+}
+
 type rawAgent struct {
-	Address        string `json:"address"`
-	Username       string `json:"username"`
-	Password       string `json:"password"`
-	ProxyURL       string `json:"proxy_url"`
-	CA             string `json:"ca"`
-	ConnectTimeout string `json:"connect_timeout"`
-	RetryDelay     string `json:"retry_delay"`
-	PingIdle       string `json:"ping_idle"`
-	PingTimeout    string `json:"ping_timeout"`
+	Address        string           `json:"address"`
+	Auth           *proxy.BasicAuth `json:"auth"`
+	ConnectProxy   *rawConnectProxy `json:"connect_proxy"`
+	TLS            *rawAgentTLS     `json:"tls"`
+	ConnectTimeout string           `json:"connect_timeout"`
+	RetryDelay     string           `json:"retry_delay"`
+	PingIdle       string           `json:"ping_idle"`
+	PingTimeout    string           `json:"ping_timeout"`
+}
+
+type fileConfig struct {
+	Agent *rawAgent       `json:"agent"`
+	Proxy json.RawMessage `json:"proxy"`
 }
 
 type snapshot struct {
@@ -33,104 +43,82 @@ type snapshot struct {
 }
 
 func loadConfig(path string) (*snapshot, error) {
-	data, err := os.ReadFile(path)
+	cfg, err := parseConfig(path)
 	if err != nil {
-		return nil, fmt.Errorf("read config: %w", err)
+		return nil, configfile.Wrap(path, err)
 	}
-	var raw struct {
-		Agent *rawAgent       `json:"agent"`
-		Proxy json.RawMessage `json:"proxy"`
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("config must contain exactly one JSON object")
-	}
-	if raw.Agent == nil || len(raw.Proxy) == 0 || bytes.Equal(bytes.TrimSpace(raw.Proxy), []byte("null")) {
-		return nil, fmt.Errorf("agent and proxy objects are required")
+	return cfg, nil
+}
+
+func parseConfig(path string) (*snapshot, error) {
+	var raw fileConfig
+	if err := configfile.Load(path, &raw); err != nil {
+		return nil, err
 	}
 	a := raw.Agent
+	if a == nil {
+		return nil, errors.New("agent: is required")
+	}
 	u, err := url.Parse(a.Address)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return nil, fmt.Errorf("agent address must be an HTTPS URL without credentials, path, query, or fragment")
+		return nil, errors.New(`agent.address: must be an HTTPS URL without credentials, path, query, or fragment, such as "https://proxy.example.net:8443"`)
 	}
 	if err := proxy.ValidateURLHost(u); err != nil {
-		return nil, fmt.Errorf("agent address: %w", err)
+		return nil, configfile.At("agent.address", err)
 	}
-	if err := proxy.ValidateCredential(proxy.Credential{Username: a.Username, Password: a.Password}); err != nil {
-		return nil, fmt.Errorf("agent credentials: %w", err)
+	if a.Auth == nil {
+		return nil, errors.New("agent.auth: is required")
 	}
-	opts := reverse.ClientOptions{Address: a.Address, Username: a.Username, Password: a.Password}
-	if a.ProxyURL != "" {
-		p, err := url.Parse(a.ProxyURL)
-		if err != nil || p.Scheme != "http" || p.Hostname() == "" || (p.Path != "" && p.Path != "/") || p.RawQuery != "" || p.ForceQuery || p.Fragment != "" || p.Opaque != "" {
-			return nil, fmt.Errorf("proxy_url must be an HTTP proxy URL without path, query, or fragment")
-		}
-		if err := proxy.ValidateURLHost(p); err != nil {
-			return nil, fmt.Errorf("proxy_url: %w", err)
-		}
-		opts.ProxyURL = p
-	}
-	if a.CA != "" {
-		caPath := a.CA
-		if !filepath.IsAbs(caPath) {
-			caPath = filepath.Join(filepath.Dir(path), caPath)
-		}
-		pem, err := os.ReadFile(caPath)
-		if err != nil {
-			return nil, fmt.Errorf("read agent CA: %w", err)
-		}
-		roots, err := x509.SystemCertPool()
-		if err != nil {
-			return nil, fmt.Errorf("load system CA pool: %w", err)
-		}
-		if err := proxy.AddCACertificates(roots, pem); err != nil {
-			return nil, fmt.Errorf("invalid agent CA file: %w", err)
-		}
-		opts.Roots = roots
-	}
-	durations := []struct {
-		name, value string
-		fallback    time.Duration
-		dest        *time.Duration
-	}{
-		{"connect_timeout", a.ConnectTimeout, 30 * time.Second, &opts.ConnectTimeout},
-		{"retry_delay", a.RetryDelay, 5 * time.Second, &opts.RetryDelay},
-		{"ping_idle", a.PingIdle, 30 * time.Second, &opts.PingIdle},
-		{"ping_timeout", a.PingTimeout, 15 * time.Second, &opts.PingTimeout},
-	}
-	for _, d := range durations {
-		*d.dest = d.fallback
-		if d.value != "" {
-			v, err := time.ParseDuration(d.value)
-			if err != nil || v <= 0 {
-				return nil, fmt.Errorf("%s must be a positive duration", d.name)
-			}
-			*d.dest = v
-		}
-	}
-	var listener struct {
-		Auth json.RawMessage `json:"auth"`
-		TLS  struct {
-			Cert string `json:"cert"`
-			Key  string `json:"key"`
-		} `json:"tls"`
-	}
-	if err := json.Unmarshal(raw.Proxy, &listener); err == nil {
-		if len(listener.Auth) != 0 && !bytes.Equal(bytes.TrimSpace(listener.Auth), []byte("null")) {
-			return nil, fmt.Errorf("proxy auth is not supported by the agent")
-		}
-		if listener.TLS.Cert != "" || listener.TLS.Key != "" {
-			return nil, fmt.Errorf("proxy listener TLS cert and key are not supported by the agent")
-		}
-	}
-	cfg, err := proxy.ParseConfig(raw.Proxy, path)
+	cred, err := proxy.ParseBasicAuth("agent.auth", a.Auth)
 	if err != nil {
-		return nil, fmt.Errorf("proxy config: %w", err)
+		return nil, err
+	}
+	opts := reverse.ClientOptions{Address: a.Address, Username: cred.Username, Password: cred.Password}
+	if p := a.ConnectProxy; p != nil {
+		proxyURL, err := proxy.ParseProxyURL(p.Host, false)
+		if err != nil {
+			return nil, configfile.At("agent.connect_proxy.host", err)
+		}
+		if p.Auth != nil {
+			cred, err := proxy.ParseBasicAuth("agent.connect_proxy.auth", p.Auth)
+			if err != nil {
+				return nil, err
+			}
+			proxyURL.User = url.UserPassword(cred.Username, cred.Password)
+		}
+		opts.ProxyURL = proxyURL
+	}
+	if a.TLS != nil && a.TLS.CA != "" {
+		if opts.Roots, err = proxy.LoadCAFile(configfile.Resolve(path, a.TLS.CA)); err != nil {
+			return nil, configfile.At("agent.tls.ca", err)
+		}
+	}
+	for _, d := range []struct {
+		field, value string
+		fallback     time.Duration
+		dest         *time.Duration
+	}{
+		{"agent.connect_timeout", a.ConnectTimeout, 30 * time.Second, &opts.ConnectTimeout},
+		{"agent.retry_delay", a.RetryDelay, 5 * time.Second, &opts.RetryDelay},
+		{"agent.ping_idle", a.PingIdle, 30 * time.Second, &opts.PingIdle},
+		{"agent.ping_timeout", a.PingTimeout, 15 * time.Second, &opts.PingTimeout},
+	} {
+		if *d.dest, err = configfile.Duration(d.field, d.value, d.fallback); err != nil {
+			return nil, err
+		}
+	}
+	cfg, err := proxy.ParseConfig(raw.Proxy, path, proxy.Agent)
+	if err != nil {
+		return nil, err
 	}
 	return &snapshot{proxy: cfg, options: opts}, nil
+}
+
+// describe summarises the connection target for log messages.
+func (s *snapshot) describe() string {
+	text := fmt.Sprintf("%s as %q", s.options.Address, s.options.Username)
+	if s.options.ProxyURL != nil {
+		text += " via " + (&url.URL{Scheme: s.options.ProxyURL.Scheme, Host: s.options.ProxyURL.Host}).String()
+	}
+	return text
 }

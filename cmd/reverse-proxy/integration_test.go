@@ -58,6 +58,16 @@ func testCertificate(t *testing.T, dir string) (string, string, *x509.CertPool) 
 	return cert, keyPath, roots
 }
 
+func freeAddress(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
 func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	dir := t.TempDir()
 	runtimeDir, err := os.MkdirTemp("/tmp", "rp-test-")
@@ -68,6 +78,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
 	cert, key, roots := testCertificate(t, dir)
 	path := filepath.Join(dir, "reverse.json")
+	clientAddress, agentAddress := freeAddress(t), freeAddress(t)
 	writeConfig := func(password string, agent bool) {
 		t.Helper()
 		upstreams := map[string]any{}
@@ -76,7 +87,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
 			defaults["ip"] = "edge"
 		}
-		value := map[string]any{"client_listen": "127.0.0.1:0", "agent_listener": map[string]any{"listen": "127.0.0.1:0", "cert": cert, "key": key, "shutdown_timeout": "1s"}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
+		value := map[string]any{"listen": clientAddress, "agent_listener": map[string]any{"listen": agentAddress, "cert": cert, "key": key, "shutdown_timeout": "1s"}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -100,7 +111,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		}
 	}()
 
-	directCfg, err := proxy.ParseConfig([]byte(`{}`), path)
+	directCfg, err := proxy.ParseConfig([]byte(`{}`), path, proxy.Standalone)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +127,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	defer backend.Close()
 
 	agentConfig := fmt.Sprintf(`{"upstreams":{"office":{"host":%q}},"defaults":{"ip":"office"}}`, upstream.URL)
-	agentCfg, err := proxy.ParseConfig([]byte(agentConfig), path)
+	agentCfg, err := proxy.ParseConfig([]byte(agentConfig), path, proxy.Agent)
 	if err != nil {
 		t.Fatal(err)
 	}

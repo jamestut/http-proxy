@@ -22,13 +22,22 @@ func loadTestConfig(t *testing.T, body string) (*Config, error) {
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	return LoadConfig(path)
+	return loadTestFile(t, path)
+}
+
+func loadTestFile(t *testing.T, path string) (*Config, error) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ParseConfig(data, path, Standalone)
 }
 
 func TestRoutingDecisions(t *testing.T) {
 	cfg, err := loadTestConfig(t, `{
 		"upstreams":{"a":{"host":"http://proxy"},"b":{"host":"https://proxy"}},
-		"defaults":{"ip":"a","domain":"b","unqualified-domain":"a"},
+		"defaults":{"ip":"a","domain":"b","unqualified_domain":"a"},
 		"ip":{"10.0.0.0/8":null,"10.4.0.0/16":"b","2001:db8::/32":"b","2001:db8:1::/48":null},
 		"domain":{"*.example.com":"a","*.nested.example.com":null,"site.nested.example.com":"b","local":null}
 	}`)
@@ -90,6 +99,8 @@ func TestConfigValidation(t *testing.T) {
 		{"multiple ports", `{"upstreams":{"a":{"host":"http://proxy:80:90"}}}`},
 		{"unpaired cert", `{"tls":{"cert":"cert.pem"}}`},
 		{"missing CA", `{"tls":{"upstream_ca":"missing.pem"}}`},
+		{"missing host", `{"upstreams":{"a":{}}}`},
+		{"old defaults key", `{"defaults":{"unqualified-domain":null}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := loadTestConfig(t, tc.body); err == nil {
@@ -140,7 +151,7 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"tls":{"cert":"cert.pem","key":"key.pem","upstream_ca":"cert.pem"}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := LoadConfig(path)
+	cfg, err := loadTestFile(t, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,8 +164,49 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), []byte("invalid"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err = LoadConfig(path)
-	if err == nil || !strings.Contains(fmt.Sprint(err), "TLS") {
+	_, err = loadTestFile(t, path)
+	if err == nil || !strings.Contains(fmt.Sprint(err), "proxy.tls.cert: load certificate and key") {
 		t.Fatalf("expected TLS file error, got %v", err)
+	}
+}
+
+func TestConfigErrorMessages(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`null`, "proxy: must be a JSON object"},
+		{``, "proxy: is required"},
+		{`{"auth":{"type":"digest","credentials":[]}}`, `proxy.auth.type: must be "basic"`},
+		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":"B","password":"b"}]}}`, "proxy.auth.credentials[1].username: must contain only lowercase ASCII letters and digits"},
+		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud800"}]}}`, "proxy: contains an unpaired Unicode surrogate escape"},
+		{`{"upstreams":{"office":{"host":"socks5://proxy"}}}`, "proxy.upstreams.office.host: must be an HTTP or HTTPS proxy URL"},
+		{`{"upstreams":{"my office":{"host":"ftp://proxy"}}}`, `proxy.upstreams["my office"].host: must be`},
+		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","username":"a","password":""}}}}`, "proxy.upstreams.a.auth.password: must not be empty"},
+		{`{"upstreams":{"a":{"host":"http://proxy:0"}}}`, `proxy.upstreams.a.host: port must be a number from 1 to 65535, not "0"`},
+		{`{"defaults":{"unqualified_domain":"missing"}}`, `proxy.defaults.unqualified_domain: unknown upstream "missing"`},
+		{`{"ip":{"10.0.0.0/33":null}}`, `proxy.ip["10.0.0.0/33"]: must be an IPv4 or IPv6 CIDR prefix`},
+		{`{"domain":{"a*.example.com":null}}`, `proxy.domain["a*.example.com"]: must be a domain name or *.domain pattern`},
+		{`{"tls":{"cert":"cert.pem"}}`, "proxy.tls: cert and key must be set together"},
+		{`{"tls":{"upstream_ca":"/nonexistent/ca.pem"}}`, "proxy.tls.upstream_ca: open /nonexistent/ca.pem: no such file or directory"},
+		{`{"auth":{"type":1}}`, "proxy.auth.type: must be a string, not a number"},
+		{`{"mystery":1}`, `proxy: unknown field "mystery"`},
+	} {
+		_, err := ParseConfig([]byte(tc.body), "/config.json", Standalone)
+		if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want prefix %q", tc.body, err, tc.want)
+		}
+	}
+}
+
+func TestAgentModeRejectsListenerSettings(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}}`, "proxy.auth: is not supported by the agent"},
+		{`{"tls":{"cert":"cert.pem","key":"key.pem"}}`, "proxy.tls.cert: is not supported by the agent"},
+	} {
+		_, err := ParseConfig([]byte(tc.body), "/config.json", Agent)
+		if err == nil || !strings.HasPrefix(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want prefix %q", tc.body, err, tc.want)
+		}
+	}
+	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"host":"http://proxy"}},"defaults":{"ip":"a"}}`), "/config.json", Agent); err != nil {
+		t.Fatalf("agent routing config: %v", err)
 	}
 }

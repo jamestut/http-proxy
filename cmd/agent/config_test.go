@@ -10,7 +10,7 @@ import (
 
 func TestLoadConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	data := `{"agent":{"address":"https://example.com:8443","username":"agent1","password":"secret","proxy_url":"http://user:pass@localhost:3128"},"proxy":{}}`
+	data := `{"agent":{"address":"https://example.com:8443","auth":{"type":"basic","username":"agent1","password":"secret"},"connect_proxy":{"host":"http://localhost:3128","auth":{"type":"basic","username":"user","password":"pass"}}},"proxy":{}}`
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,11 @@ func TestLoadConfig(t *testing.T) {
 	for _, invalid := range []string{
 		strings.Replace(data, "https://example.com:8443", "http://example.com:8443", 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":null`, 1),
-		strings.Replace(data, `"password":"secret"`, `"password":"secret","ping_idle":"0s"`, 1),
+		strings.Replace(data, `"connect_proxy"`, `"ping_idle":"0s","connect_proxy"`, 1),
+		strings.Replace(data, `"http://localhost:3128"`, `"http://user:pass@localhost:3128"`, 1),
+		strings.Replace(data, `"http://localhost:3128"`, `"https://localhost:3128"`, 1),
+		strings.Replace(data, `"auth":{"type":"basic","username":"agent1","password":"secret"}`, `"username":"agent1","password":"secret"`, 1),
+		strings.Replace(data, `"connect_proxy"`, `"proxy_url":"http://localhost:3128","connect_proxy"`, 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":{"unknown":true}`, 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":{"auth":{"type":"basic","credentials":[{"username":"user","password":"secret"}]}}`, 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":{"tls":{"cert":"unused.pem","key":"unused.key"}}`, 1),
@@ -38,6 +42,41 @@ func TestLoadConfig(t *testing.T) {
 		if _, err := loadConfig(path); err == nil {
 			t.Fatalf("accepted invalid config: %s", invalid)
 		}
+	}
+}
+
+func TestExampleConfig(t *testing.T) {
+	if _, err := loadConfig("../../examples/agent.example.json"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConfigErrorMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	auth := `"auth":{"type":"basic","username":"agent1","password":"secret"}`
+	for _, tc := range []struct{ data, want string }{
+		{`{"proxy":{}}`, "agent: is required"},
+		{`{"agent":{"address":"https://example.com"},"proxy":{}}`, "agent.auth: is required"},
+		{`{"agent":{"address":"http://example.com",` + auth + `},"proxy":{}}`, "agent.address: must be an HTTPS URL"},
+		{`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"Agent","password":"x"}},"proxy":{}}`, "agent.auth.username: must contain only lowercase ASCII letters and digits"},
+		{`{"agent":{"address":"https://example.com",` + auth + `,"retry_delay":"-1s"},"proxy":{}}`, `agent.retry_delay: must be a positive duration such as "5s", not "-1s"`},
+		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_proxy":{"host":"socks5://proxy"}},"proxy":{}}`, "agent.connect_proxy.host: must be an HTTP proxy URL"},
+		{`{"agent":{"address":"https://example.com",` + auth + `,"tls":{"ca":"missing.pem"}},"proxy":{}}`, "agent.tls.ca: open "},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"auth":{"type":"basic","credentials":[]}}}`, "proxy.auth: is not supported by the agent"},
+		{`{"agent":{"address":"https://example.com",` + auth + `}}`, "proxy: is required"},
+		{"{\n  \"agent\": {,\n}", "invalid JSON at line 2, column 13"},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{}} {}`, "must contain exactly one JSON object"},
+	} {
+		if err := os.WriteFile(path, []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadConfig(path)
+		if want := "config " + path + ": " + tc.want; err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%s: error = %v, want prefix %q", tc.data, err, want)
+		}
+	}
+	if _, err := loadConfig(filepath.Join(filepath.Dir(path), "missing.json")); err == nil || err.Error() != "config "+filepath.Join(filepath.Dir(path), "missing.json")+": no such file or directory" {
+		t.Errorf("missing file error = %v", err)
 	}
 }
 
@@ -55,7 +94,7 @@ func TestReloadPreservesOldConfigurationOnFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write(`{"agent":{"address":"https://example.com","username":"agent1","password":"old"},"proxy":{}}`)
+	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"old"}},"proxy":{}}`)
 	r, err := newRuntime(path)
 	if err != nil {
 		t.Fatal(err)
@@ -64,14 +103,14 @@ func TestReloadPreservesOldConfigurationOnFailure(t *testing.T) {
 	defer r.control.Close()
 	go r.serveControl()
 	before := r.current.Load()
-	write(`{"agent":{"address":"https://example.com","username":"agent1","password":"new"},"proxy":{"unknown":true}}`)
+	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"new"}},"proxy":{"unknown":true}}`)
 	if err := sendReload(path); err == nil {
 		t.Fatal("reload accepted invalid proxy configuration")
 	}
 	if r.current.Load() != before || r.options.Load().Password != "old" {
 		t.Fatal("failed reload changed configuration")
 	}
-	write(`{"agent":{"address":"https://example.com","username":"agent1","password":"new"},"proxy":{}}`)
+	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"new"}},"proxy":{}}`)
 	if err := sendReload(path); err != nil {
 		t.Fatal(err)
 	}

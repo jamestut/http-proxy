@@ -66,7 +66,7 @@ func TestDomainNullResolvesBeforeIPRouting(t *testing.T) {
 		{"null IP rules use direct", `"ip":{"127.0.0.0/8":null,"::1/128":null}`, "direct", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config := fmt.Sprintf(`{"upstreams":{"u":{"host":%q}},"defaults":{"domain":"u","unqualified-domain":"u","ip":"u"},"domain":{"localhost":null},%s}`, upstream.URL, tc.ipRules)
+			config := fmt.Sprintf(`{"upstreams":{"u":{"host":%q}},"defaults":{"domain":"u","unqualified_domain":"u","ip":"u"},"domain":{"localhost":null},%s}`, upstream.URL, tc.ipRules)
 			cfg, err := loadTestConfig(t, config)
 			if err != nil {
 				t.Fatal(err)

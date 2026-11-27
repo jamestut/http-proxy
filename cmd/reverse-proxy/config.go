@@ -1,18 +1,18 @@
 package main
 
 import (
-	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net"
-	"os"
-	"path/filepath"
 	"time"
 
+	"http-proxy/internal/configfile"
 	"http-proxy/internal/proxy"
+)
+
+const (
+	defaultListen      = "127.0.0.1:8080"
+	defaultAgentListen = "127.0.0.1:8443"
 )
 
 type agentListenerConfig struct {
@@ -25,89 +25,66 @@ type agentListenerConfig struct {
 }
 
 type fileConfig struct {
-	ClientListen string              `json:"client_listen"`
-	Agent        agentListenerConfig `json:"agent_listener"`
-	Proxy        json.RawMessage     `json:"proxy"`
+	Listen        string               `json:"listen"`
+	AgentListener *agentListenerConfig `json:"agent_listener"`
+	Proxy         json.RawMessage      `json:"proxy"`
 }
 
 type config struct {
-	clientListen string
-	agentListen  string
-	certificate  *tls.Certificate
-	shutdown     time.Duration
-	pingIdle     time.Duration
-	pingTimeout  time.Duration
-	proxy        *proxy.Config
-}
-
-func duration(value string, fallback time.Duration) (time.Duration, error) {
-	if value == "" {
-		return fallback, nil
-	}
-	d, err := time.ParseDuration(value)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("invalid duration %q", value)
-	}
-	return d, nil
-}
-
-func configPath(base, path string) string {
-	if filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(filepath.Dir(base), path)
+	listen      string
+	agentListen string
+	certificate *tls.Certificate
+	shutdown    time.Duration
+	pingIdle    time.Duration
+	pingTimeout time.Duration
+	proxy       *proxy.Config
 }
 
 func loadConfig(path string) (*config, error) {
-	data, err := os.ReadFile(path)
+	cfg, err := parseConfig(path)
 	if err != nil {
+		return nil, configfile.Wrap(path, err)
+	}
+	return cfg, nil
+}
+
+func parseConfig(path string) (*config, error) {
+	var raw fileConfig
+	if err := configfile.Load(path, &raw); err != nil {
 		return nil, err
 	}
-	var raw fileConfig
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&raw); err != nil {
-		return nil, fmt.Errorf("decode config: %w", err)
+	cfg := &config{}
+	var err error
+	if cfg.listen, err = configfile.ListenAddress("listen", raw.Listen, defaultListen); err != nil {
+		return nil, err
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, errors.New("config must contain exactly one JSON object")
+	agent := raw.AgentListener
+	if agent == nil {
+		return nil, errors.New("agent_listener: is required")
 	}
-	if len(raw.Proxy) == 0 {
-		return nil, errors.New("proxy configuration is required")
+	if cfg.agentListen, err = configfile.ListenAddress("agent_listener.listen", agent.Listen, defaultAgentListen); err != nil {
+		return nil, err
 	}
-	cfg := &config{clientListen: raw.ClientListen, agentListen: raw.Agent.Listen}
-	if cfg.clientListen == "" {
-		cfg.clientListen = "127.0.0.1:8080"
+	if agent.Cert == "" {
+		return nil, errors.New("agent_listener.cert: is required")
 	}
-	if cfg.agentListen == "" {
-		cfg.agentListen = "127.0.0.1:8443"
+	if agent.Key == "" {
+		return nil, errors.New("agent_listener.key: is required")
 	}
-	for _, addr := range []string{cfg.clientListen, cfg.agentListen} {
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			return nil, fmt.Errorf("invalid listen address %q: %w", addr, err)
-		}
+	if cfg.certificate, err = proxy.LoadCertificate(configfile.Resolve(path, agent.Cert), configfile.Resolve(path, agent.Key)); err != nil {
+		return nil, configfile.At("agent_listener.cert", err)
 	}
-	if raw.Agent.Cert == "" || raw.Agent.Key == "" {
-		return nil, errors.New("agent listener certificate and key are required")
+	if cfg.shutdown, err = configfile.Duration("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
+		return nil, err
 	}
-	cert, err := tls.LoadX509KeyPair(configPath(path, raw.Agent.Cert), configPath(path, raw.Agent.Key))
-	if err != nil {
-		return nil, fmt.Errorf("load agent listener certificate: %w", err)
+	if cfg.pingIdle, err = configfile.Duration("agent_listener.ping_idle", agent.PingIdle, 30*time.Second); err != nil {
+		return nil, err
 	}
-	cfg.certificate = &cert
-	if cfg.shutdown, err = duration(raw.Agent.ShutdownTimeout, 5*time.Second); err != nil {
-		return nil, fmt.Errorf("shutdown_timeout: %w", err)
+	if cfg.pingTimeout, err = configfile.Duration("agent_listener.ping_timeout", agent.PingTimeout, 15*time.Second); err != nil {
+		return nil, err
 	}
-	if cfg.pingIdle, err = duration(raw.Agent.PingIdle, 30*time.Second); err != nil {
-		return nil, fmt.Errorf("ping_idle: %w", err)
-	}
-	if cfg.pingTimeout, err = duration(raw.Agent.PingTimeout, 15*time.Second); err != nil {
-		return nil, fmt.Errorf("ping_timeout: %w", err)
-	}
-	cfg.proxy, err = proxy.ParseReverseConfig(raw.Proxy, path)
-	if err != nil {
-		return nil, fmt.Errorf("proxy: %w", err)
+	if cfg.proxy, err = proxy.ParseConfig(raw.Proxy, path, proxy.Reverse); err != nil {
+		return nil, err
 	}
 	return cfg, nil
 }

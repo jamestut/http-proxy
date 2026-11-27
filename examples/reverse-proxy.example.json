@@ -1,5 +1,5 @@
 {
-  "client_listen": "127.0.0.1:8080",
+  "listen": "127.0.0.1:8080",
   "agent_listener": {
     "listen": "0.0.0.0:8443",
     "cert": "agent-server.crt",
@@ -24,7 +24,7 @@
     "defaults": {
       "ip": "remote",
       "domain": "remote",
-      "unqualified-domain": "remote"
+      "unqualified_domain": "remote"
     }
   }
 }

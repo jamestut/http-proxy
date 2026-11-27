@@ -113,7 +113,7 @@ func newRuntime(path string) (_ *runtimeServer, err error) {
 	}
 	cfg, err := loadConfig(path)
 	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
+		return nil, err
 	}
 	r := &runtimeServer{path: path}
 	r.current.Store(cfg)
@@ -128,7 +128,7 @@ func newRuntime(path string) (_ *runtimeServer, err error) {
 			r.lock.Close()
 		}
 	}()
-	r.clientListener, err = net.Listen("tcp", cfg.clientListen)
+	r.clientListener, err = net.Listen("tcp", cfg.listen)
 	if err != nil {
 		return nil, fmt.Errorf("client listener: %w", err)
 	}
@@ -172,7 +172,7 @@ func (r *runtimeServer) reload() error {
 		return err
 	}
 	old := r.current.Load()
-	if cfg.clientListen != old.clientListen || cfg.agentListen != old.agentListen {
+	if cfg.listen != old.listen || cfg.agentListen != old.agentListen {
 		return errors.New("changing listener addresses requires a restart")
 	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
