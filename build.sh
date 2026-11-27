@@ -20,17 +20,17 @@ case "$#" in
     ;;
 esac
 
-commit=unknown
-date_value=$(date +%Y-%m-%dT%H:%M:%S%z)
+version=unknown
+build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if [ -n "$(git status --porcelain)" ]; then
-    commit=$(git rev-parse --short HEAD)-dev
+    version=$(git rev-parse --short HEAD)-dev
   else
-    commit=$(git describe --tags --exact-match HEAD 2>/dev/null || git rev-parse --short HEAD)
+    version=$(git describe --tags --exact-match HEAD 2>/dev/null || git rev-parse --short HEAD)
   fi
 fi
 
-ldflags="-X main.commit=${commit} -X main.date=${date_value}"
+ldflags="-X http-proxy/internal/cli.version=${version} -X http-proxy/internal/cli.buildDate=${build_date}"
 mkdir -p dist
 
 build() {

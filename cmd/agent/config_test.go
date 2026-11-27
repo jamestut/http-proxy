@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"http-proxy/internal/control"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -95,23 +97,26 @@ func TestReloadPreservesOldConfigurationOnFailure(t *testing.T) {
 		}
 	}
 	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"old"}},"proxy":{}}`)
-	r, err := newRuntime(path)
+	instance, err := control.Acquire(program.Name, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.lock.Close()
-	defer r.control.Close()
-	go r.serveControl()
+	defer instance.Close()
+	r, err := newService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go instance.Serve(r.Reload)
 	before := r.current.Load()
 	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"new"}},"proxy":{"unknown":true}}`)
-	if err := sendReload(path); err == nil {
+	if err := control.SendReload(program.Name, path); err == nil {
 		t.Fatal("reload accepted invalid proxy configuration")
 	}
 	if r.current.Load() != before || r.options.Load().Password != "old" {
 		t.Fatal("failed reload changed configuration")
 	}
 	write(`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"agent1","password":"new"}},"proxy":{}}`)
-	if err := sendReload(path); err != nil {
+	if err := control.SendReload(program.Name, path); err != nil {
 		t.Fatal(err)
 	}
 	if r.current.Load() == before || r.options.Load().Password != "new" {

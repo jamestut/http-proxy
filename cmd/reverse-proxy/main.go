@@ -2,34 +2,34 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
-	"path/filepath"
-	"runtime/debug"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"http-proxy/internal/cli"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
 
-var commit = "dev"
-var date = "unknown"
+var program = cli.Program{
+	Name:        "reverse-proxy",
+	Description: "Reverse proxy that accepts proxy clients and forwards their traffic through connected agents.",
+	RunSummary:  "Start the reverse proxy",
+	Start:       start,
+}
 
-type runtimeServer struct {
+func main() {
+	program.Main()
+}
+
+type service struct {
 	path           string
 	current        atomic.Pointer[config]
 	proxyConfig    atomic.Pointer[proxy.Config]
@@ -38,124 +38,59 @@ type runtimeServer struct {
 	agentHTTP      *http.Server
 	clientListener net.Listener
 	agentListener  net.Listener
-	control        net.Listener
-	lock           *os.File
 	mu             sync.Mutex
 }
 
-type controlResponse struct {
-	Error string `json:"error,omitempty"`
+func start(path string) (cli.Service, error) {
+	return newService(path)
 }
 
-func controlPaths(path string) (string, string) {
-	dir := os.Getenv("XDG_RUNTIME_DIR")
-	if dir == "" {
-		dir = filepath.Join(os.TempDir(), fmt.Sprintf("http-proxy-%d", os.Getuid()))
-	} else {
-		dir = filepath.Join(dir, "http-proxy")
-	}
-	sum := sha256.Sum256([]byte("reverse-proxy:" + path))
-	name := hex.EncodeToString(sum[:8])
-	return filepath.Join(dir, name+".sock"), filepath.Join(dir, name+".lock")
-}
-
-func listenControl(path string) (net.Listener, *os.File, error) {
-	socket, lockPath := controlPaths(path)
-	dir := filepath.Dir(socket)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, nil, err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return nil, nil, err
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ok || stat.Uid != uint32(os.Getuid()) {
-		return nil, nil, errors.New("runtime directory is not a private directory owned by the current user")
-	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		return nil, nil, err
-	}
-	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		return nil, nil, err
-	}
-	lock := os.NewFile(uintptr(fd), lockPath)
-	if err := lock.Chmod(0600); err != nil {
-		lock.Close()
-		return nil, nil, err
-	}
-	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, nil, errors.New("instance is already running")
-	}
-	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		lock.Close()
-		return nil, nil, err
-	}
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
-		lock.Close()
-		return nil, nil, err
-	}
-	if err := os.Chmod(socket, 0600); err != nil {
-		ln.Close()
-		lock.Close()
-		return nil, nil, err
-	}
-	return ln, lock, nil
-}
-
-func newRuntime(path string) (_ *runtimeServer, err error) {
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
+func newService(path string) (_ *service, err error) {
 	cfg, err := loadConfig(path)
 	if err != nil {
 		return nil, err
 	}
-	r := &runtimeServer{path: path}
-	r.current.Store(cfg)
-	r.proxyConfig.Store(cfg.proxy)
-	r.control, r.lock, err = listenControl(path)
+	s := &service{path: path}
+	s.current.Store(cfg)
+	s.proxyConfig.Store(cfg.proxy)
+	s.clientListener, err = net.Listen("tcp", cfg.listen)
 	if err != nil {
-		return nil, fmt.Errorf("control socket: %w", err)
+		return nil, fmt.Errorf("listen: %w", err)
 	}
 	defer func() {
 		if err != nil {
-			r.control.Close()
-			r.lock.Close()
+			s.clientListener.Close()
 		}
 	}()
-	r.clientListener, err = net.Listen("tcp", cfg.listen)
+	s.agentListener, err = net.Listen("tcp", cfg.agentListen)
 	if err != nil {
-		return nil, fmt.Errorf("client listener: %w", err)
+		return nil, fmt.Errorf("agent_listener.listen: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			r.clientListener.Close()
-		}
-	}()
-	r.agentListener, err = net.Listen("tcp", cfg.agentListen)
-	if err != nil {
-		return nil, fmt.Errorf("agent listener: %w", err)
-	}
-	r.reverse = reverse.NewServer(r.authenticate, cfg.shutdown)
-	r.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
-	r.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&r.proxyConfig, r.reverse.Dial), ReadHeaderTimeout: 10 * time.Second}
+	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown)
+	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial), ReadHeaderTimeout: 10 * time.Second}
 	if cfg.proxy.Certificate != nil {
-		r.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return r.current.Load().proxy.Certificate, nil }}
+		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
-	r.agentHTTP = &http.Server{Handler: r.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return r.current.Load().certificate, nil }}}
-	if cfg.proxy.Auth != nil && cfg.proxy.Certificate == nil {
-		log.Print("warning: proxy authentication is enabled on a plain HTTP listener")
+	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}}
+	clientScheme := "HTTP"
+	if cfg.proxy.Certificate != nil {
+		clientScheme = "HTTPS"
 	}
-	return r, nil
+	log.Printf("listening for clients on %s (%s)", s.clientListener.Addr(), clientScheme)
+	log.Printf("listening for agents on %s (HTTPS)", s.agentListener.Addr())
+	logWarnings(cfg.proxy)
+	return s, nil
 }
 
-func (r *runtimeServer) authenticate(username, password string) (string, bool) {
-	for name, up := range r.current.Load().proxy.Upstreams {
+func logWarnings(cfg *proxy.Config) {
+	for _, warning := range cfg.Warnings() {
+		log.Printf("warning: %s", warning)
+	}
+}
+
+func (s *service) authenticate(username, password string) (string, bool) {
+	for name, up := range s.current.Load().proxy.Upstreams {
 		cred := up.Auth
 		if cred != nil && subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username))&subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password)) == 1 {
 			return name, true
@@ -164,154 +99,58 @@ func (r *runtimeServer) authenticate(username, password string) (string, bool) {
 	return "", false
 }
 
-func (r *runtimeServer) reload() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cfg, err := loadConfig(r.path)
+func (s *service) Reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := loadConfig(s.path)
 	if err != nil {
 		return err
 	}
-	old := r.current.Load()
-	if cfg.listen != old.listen || cfg.agentListen != old.agentListen {
-		return errors.New("changing listener addresses requires a restart")
+	old := s.current.Load()
+	if cfg.listen != old.listen {
+		return errors.New("listen: changing the listen address requires a restart")
+	}
+	if cfg.agentListen != old.agentListen {
+		return errors.New("agent_listener.listen: changing the listen address requires a restart")
 	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
-		return errors.New("changing the client listener between HTTP and HTTPS requires a restart")
+		return errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart")
 	}
-	r.current.Store(cfg)
-	r.proxyConfig.Store(cfg.proxy)
-	r.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
-	r.reverse.SetShutdownTimeout(cfg.shutdown)
+	s.current.Store(cfg)
+	s.proxyConfig.Store(cfg.proxy)
+	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.reverse.SetShutdownTimeout(cfg.shutdown)
 	for name := range old.proxy.Upstreams {
 		if _, ok := cfg.proxy.Upstreams[name]; !ok {
-			r.reverse.Remove(name)
+			s.reverse.Remove(name)
 		}
 	}
-	if cfg.proxy.Auth != nil && cfg.proxy.Certificate == nil {
-		log.Print("warning: proxy authentication is enabled on a plain HTTP listener")
-	}
+	logWarnings(cfg.proxy)
 	return nil
 }
 
-func (r *runtimeServer) serveControl() {
-	for {
-		conn, err := r.control.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-			var request struct {
-				Action string `json:"action"`
-			}
-			if err := json.NewDecoder(conn).Decode(&request); err != nil || request.Action != "reload" {
-				_ = json.NewEncoder(conn).Encode(controlResponse{Error: "invalid control request"})
-				return
-			}
-			if err := r.reload(); err != nil {
-				_ = json.NewEncoder(conn).Encode(controlResponse{Error: err.Error()})
-				return
-			}
-			_ = json.NewEncoder(conn).Encode(controlResponse{})
-		}()
-	}
-}
-
-func sendReload(path string) error {
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	socket, _ := controlPaths(path)
-	conn, err := net.DialTimeout("unix", socket, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	if err := json.NewEncoder(conn).Encode(map[string]string{"action": "reload"}); err != nil {
-		return err
-	}
-	var response controlResponse
-	if err := json.NewDecoder(conn).Decode(&response); err != nil {
-		return err
-	}
-	if response.Error != "" {
-		return errors.New(response.Error)
-	}
-	return nil
-}
-
-func (r *runtimeServer) run(ctx context.Context) error {
-	defer r.lock.Close()
-	defer r.control.Close()
-	defer r.clientListener.Close()
-	defer r.agentListener.Close()
-	defer r.reverse.Close()
-	go r.serveControl()
+func (s *service) Serve(ctx context.Context) error {
+	defer s.clientListener.Close()
+	defer s.agentListener.Close()
+	defer s.reverse.Close()
 	errs := make(chan error, 2)
 	go func() {
-		if r.current.Load().proxy.Certificate != nil {
-			errs <- r.clientHTTP.ServeTLS(r.clientListener, "", "")
+		if s.proxyConfig.Load().Certificate != nil {
+			errs <- s.clientHTTP.ServeTLS(s.clientListener, "", "")
 		} else {
-			errs <- r.clientHTTP.Serve(r.clientListener)
+			errs <- s.clientHTTP.Serve(s.clientListener)
 		}
 	}()
-	go func() { errs <- r.agentHTTP.ServeTLS(r.agentListener, "", "") }()
+	go func() { errs <- s.agentHTTP.ServeTLS(s.agentListener, "", "") }()
 	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-errs:
 	}
-	_ = r.clientHTTP.Close()
-	_ = r.agentHTTP.Close()
+	_ = s.clientHTTP.Close()
+	_ = s.agentHTTP.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
-}
-
-func command(args []string) error {
-	if len(args) == 1 && args[0] == "version" {
-		fmt.Printf("version: %s\nbuild date: %s\n", commit, date)
-		if info, ok := debug.ReadBuildInfo(); ok {
-			fmt.Printf("go version: %s\n", info.GoVersion)
-		}
-		return nil
-	}
-	if len(args) == 0 || (args[0] != "run" && args[0] != "reload") {
-		return errors.New("usage: reverse-proxy {run|reload} --config <path> | reverse-proxy version")
-	}
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	var path string
-	flags.StringVar(&path, "config", "", "path to JSON configuration")
-	flags.StringVar(&path, "c", "", "path to JSON configuration")
-	if err := flags.Parse(args[1:]); err != nil {
-		return err
-	}
-	if path == "" || flags.NArg() != 0 {
-		return errors.New("--config is required")
-	}
-	if args[0] == "reload" {
-		if err := sendReload(path); err != nil {
-			return err
-		}
-		fmt.Println("configuration reloaded")
-		return nil
-	}
-	r, err := newRuntime(path)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	return r.run(ctx)
-}
-
-func main() {
-	if err := command(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "reverse-proxy:", err)
-		os.Exit(1)
-	}
 }

@@ -43,12 +43,12 @@ func integrationConnect(t *testing.T, proxy, target, credential string) (net.Con
 func TestIntegrationTunnelSurvivesReload(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
+	addr := runtimeTestAddress(t)
 	config := func(password string) string {
-		return fmt.Sprintf(`{"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}}`, password)
+		return runtimeConfig(addr, fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, password))
 	}
 	runtimeWrite(t, path, config("first"))
-	addr := runtimeTestAddress(t)
-	runtimeStart(t, addr, path)
+	runtimeStart(t, path)
 	echo, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestIntegrationTunnelSurvivesReload(t *testing.T) {
 	}
 	check("before")
 	runtimeWrite(t, path, config("second"))
-	if err := runtimeReload(t, addr); err != nil {
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	check("after")
@@ -125,12 +125,12 @@ func TestIntegrationUpstreamCAReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "config.json")
+	addr := runtimeTestAddress(t)
 	writeConfig := func(ca string) {
-		runtimeWrite(t, path, fmt.Sprintf(`{"proxy":{"tls":{"upstream_ca":%q},"upstreams":{"u":{"host":"https://localhost:%s"}},"defaults":{"ip":"u"}}}`, ca, port))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"upstream_ca":%q},"upstreams":{"u":{"host":"https://localhost:%s"}},"defaults":{"ip":"u"}}`, ca, port)))
 	}
 	writeConfig(certPath)
-	addr := runtimeTestAddress(t)
-	runtimeStart(t, addr, path)
+	runtimeStart(t, path)
 	connect := func() int {
 		conn, _, status := integrationConnect(t, addr, "127.0.0.1:12345", "")
 		conn.Close()
@@ -140,14 +140,14 @@ func TestIntegrationUpstreamCAReload(t *testing.T) {
 		t.Fatalf("trusted upstream status %d", status)
 	}
 	writeConfig(otherCert)
-	if err := runtimeReload(t, addr); err != nil {
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	if status := connect(); status != http.StatusBadGateway {
 		t.Fatalf("removed trust status %d", status)
 	}
 	writeConfig(certPath)
-	if err := runtimeReload(t, addr); err != nil {
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	if status := connect(); status != http.StatusOK {

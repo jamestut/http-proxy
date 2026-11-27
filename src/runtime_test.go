@@ -18,10 +18,11 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"http-proxy/internal/control"
 )
 
 func runtimeTestDir(t *testing.T) string {
@@ -45,19 +46,6 @@ func runtimeTestAddress(t *testing.T) string {
 	addr := ln.Addr().String()
 	ln.Close()
 	return addr
-}
-
-func runtimeTestBindPort(t *testing.T, address string) (string, int) {
-	t.Helper()
-	host, portText, err := net.SplitHostPort(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return host, port
 }
 
 func runtimeWrite(t *testing.T, path, value string) {
@@ -96,16 +84,30 @@ func runtimeCert(t *testing.T, dir, name string) (string, string) {
 	return certPath, keyPath
 }
 
-func runtimeStart(t *testing.T, addr, path string) *runtimeServer {
+func runtimeConfig(addr, proxy string) string {
+	return fmt.Sprintf(`{"listen":%q,"proxy":%s}`, addr, proxy)
+}
+
+// runtimeStart starts a service with its control socket, as the run command does.
+func runtimeStart(t *testing.T, path string) *service {
 	t.Helper()
-	bind, port := runtimeTestBindPort(t, addr)
-	r, err := newRuntime(bind, port, path)
+	path, err := filepath.Abs(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	instance, err := control.Acquire(program.Name, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newService(path)
+	if err != nil {
+		instance.Close()
+		t.Fatal(err)
+	}
+	go instance.Serve(s.Reload)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- r.run(ctx) }()
+	go func() { done <- s.Serve(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -116,54 +118,42 @@ func runtimeStart(t *testing.T, addr, path string) *runtimeServer {
 		case <-time.After(5 * time.Second):
 			t.Error("server did not stop")
 		}
+		instance.Close()
 	})
-	return r
+	return s
 }
 
-func runtimeReload(t *testing.T, address string) error {
+func runtimeReload(t *testing.T, path string) error {
 	t.Helper()
-	bind, port := runtimeTestBindPort(t, address)
-	return sendReload(bind, port)
+	return control.SendReload(program.Name, path)
 }
 
-func runtimeNewRuntime(t *testing.T, address, path string) (*runtimeServer, error) {
-	t.Helper()
-	bind, port := runtimeTestBindPort(t, address)
-	return newRuntime(bind, port, path)
-}
-
-func runtimeControlPaths(t *testing.T, address string) (string, string) {
-	t.Helper()
-	bind, port := runtimeTestBindPort(t, address)
-	_, _, key, err := normalizeBindPort(bind, port)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return controlPaths(key)
-}
-
-func TestRuntimeWildcardBindAndReload(t *testing.T) {
+func TestRuntimeWildcardListenAndReload(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	runtimeWrite(t, path, `{"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}}}`)
 	ipv6, err := net.Listen("tcp6", "[::1]:0")
 	hasIPv6 := err == nil
 	if hasIPv6 {
 		ipv6.Close()
 	}
 
-	for _, bind := range []string{"all", "0.0.0.0", "::"} {
-		t.Run(bind, func(t *testing.T) {
-			_, port := runtimeTestBindPort(t, runtimeTestAddress(t))
-			r := runtimeStart(t, net.JoinHostPort(bind, strconv.Itoa(port)), path)
-			for _, host := range []string{"127.0.0.1", "::1"} {
-				if host == "::1" && !hasIPv6 {
+	for _, host := range []string{"", "0.0.0.0", "::"} {
+		t.Run("host="+host, func(t *testing.T) {
+			_, port, err := net.SplitHostPort(runtimeTestAddress(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			listen := net.JoinHostPort(host, port)
+			runtimeWrite(t, path, runtimeConfig(listen, `{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}}`))
+			s := runtimeStart(t, path)
+			for _, client := range []string{"127.0.0.1", "::1"} {
+				if client == "::1" && !hasIPv6 {
 					continue
 				}
-				address := net.JoinHostPort(host, strconv.Itoa(port))
+				address := net.JoinHostPort(client, port)
 				transport := &http.Transport{}
-				client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-				resp, err := client.Get("http://" + address + "/")
+				httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+				resp, err := httpClient.Get("http://" + address + "/")
 				if err != nil {
 					t.Fatalf("connect to %s: %v", address, err)
 				}
@@ -173,11 +163,12 @@ func TestRuntimeWildcardBindAndReload(t *testing.T) {
 					t.Errorf("%s: status = %d, want %d", address, resp.StatusCode, http.StatusProxyAuthRequired)
 				}
 			}
-			old := r.current.Load()
-			if err := command([]string{"reload", "-b", bind, "-p", strconv.Itoa(port)}); err != nil {
-				t.Fatal(err)
+			old := s.current.Load()
+			var stdout, stderr strings.Builder
+			if code := program.Exec([]string{"reload", "-c", path}, &stdout, &stderr); code != 0 || stdout.String() != "configuration reloaded\n" {
+				t.Fatalf("reload exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 			}
-			if r.current.Load() == old {
+			if s.current.Load() == old {
 				t.Fatal("reload did not replace configuration")
 			}
 		})
@@ -187,46 +178,38 @@ func TestRuntimeWildcardBindAndReload(t *testing.T) {
 func TestRuntimeWildcardPortConflict(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	runtimeWrite(t, path, `{"proxy":{}}`)
 	occupied, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
 	port := occupied.Addr().(*net.TCPAddr).Port
-	if r, err := newRuntime("all", port, path); err == nil {
-		r.listener.Close()
-		r.control.Close()
-		r.lock.Close()
-		t.Fatal("wildcard bind succeeded with wildcard port occupied")
+	runtimeWrite(t, path, runtimeConfig(fmt.Sprintf(":%d", port), `{}`))
+	if s, err := newService(path); err == nil {
+		s.listener.Close()
+		t.Fatal("wildcard listen succeeded with wildcard port occupied")
+	} else if !strings.HasPrefix(err.Error(), "listen: ") {
+		t.Fatalf("error = %v", err)
 	}
 }
 
-func TestNormalizeBindPort(t *testing.T) {
-	for _, port := range []int{-1, 0, 65536} {
-		if _, _, _, err := normalizeBindPort("all", port); err == nil {
-			t.Errorf("port %d accepted", port)
-		}
-	}
-	if _, _, _, err := normalizeBindPort("", 8080); err == nil {
-		t.Error("empty bind accepted")
-	}
-	bind, _, key, err := normalizeBindPort("0:0:0:0:0:0:0:1", 8080)
-	if err != nil || bind != "::1" || key != "[::1]:8080" {
-		t.Errorf("IPv6 normalization = %q, %q, %v", bind, key, err)
+func TestExampleConfig(t *testing.T) {
+	if _, err := loadConfig("../examples/config.example.json"); err != nil {
+		t.Fatal(err)
 	}
 }
 
 func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	runtimeWrite(t, path, `{"proxy":{}}`)
 	addr := runtimeTestAddress(t)
-	r := runtimeStart(t, addr, path)
+	runtimeWrite(t, path, runtimeConfig(addr, `{}`))
+	r := runtimeStart(t, path)
+	socket, lock := control.Paths(program.Name, path)
 	for _, item := range []struct {
 		path string
 		mode os.FileMode
-	}{{filepath.Dir(r.controlPath), 0o700}, {r.controlPath, 0o600}} {
+	}{{filepath.Dir(socket), 0o700}, {socket, 0o600}, {lock, 0o600}} {
 		info, err := os.Stat(item.path)
 		if err != nil {
 			t.Fatal(err)
@@ -235,40 +218,42 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 			t.Errorf("%s mode = %o, want %o", item.path, got, item.mode)
 		}
 	}
-	_, lock := runtimeControlPaths(t, addr)
-	info, err := os.Stat(lock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("lock mode = %o", info.Mode().Perm())
-	}
-	if _, err := runtimeNewRuntime(t, addr, path); err == nil {
-		t.Fatal("expected duplicate instance error")
+	if _, err := control.Acquire(program.Name, path); err == nil || err.Error() != "another instance is already running with config "+path {
+		t.Fatalf("duplicate instance error = %v", err)
 	}
 	old := r.current.Load()
-	runtimeWrite(t, path, `{"proxy":{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}}`)
-	if err := runtimeReload(t, addr); err != nil {
+	runtimeWrite(t, path, runtimeConfig(addr, `{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}`))
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	active := r.current.Load()
-	if active == old || active.Auth == nil || active.Auth.Credentials[0].Username != "newuser" {
+	if active == old || active.proxy.Auth == nil || active.proxy.Auth.Credentials[0].Username != "newuser" {
 		t.Fatal("valid config not loaded")
 	}
-	runtimeWrite(t, path, `{"proxy":{"bad": true}}`)
-	if err := runtimeReload(t, addr); err == nil {
+	runtimeWrite(t, path, runtimeConfig(addr, `{"bad": true}`))
+	if err := runtimeReload(t, path); err == nil {
 		t.Fatal("invalid config reload succeeded")
 	}
 	if r.current.Load() != active {
 		t.Fatal("invalid reload replaced configuration")
 	}
 	cert, key := runtimeCert(t, dir, "switch")
-	runtimeWrite(t, path, fmt.Sprintf(`{"proxy":{"tls":{"cert":%q,"key":%q}}}`, cert, key))
-	if err := runtimeReload(t, addr); err == nil || !strings.Contains(err.Error(), "restart") {
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, cert, key)))
+	if err := runtimeReload(t, path); err == nil || err.Error() != "proxy.tls: switching the listener between HTTP and HTTPS requires a restart" {
 		t.Fatalf("mode change: %v", err)
 	}
 	if r.current.Load() != active {
 		t.Fatal("TLS mode change replaced configuration")
+	}
+	runtimeWrite(t, path, runtimeConfig(runtimeTestAddress(t), `{}`))
+	if err := runtimeReload(t, path); err == nil || err.Error() != "listen: changing the listen address requires a restart" {
+		t.Fatalf("listen change: %v", err)
+	}
+	if r.current.Load() != active {
+		t.Fatal("listen change replaced configuration")
+	}
+	if err := runtimeReload(t, filepath.Join(dir, "other.json")); err == nil || err.Error() != "no running instance uses config "+filepath.Join(dir, "other.json") {
+		t.Fatalf("reload without instance: %v", err)
 	}
 }
 
@@ -277,9 +262,9 @@ func TestRuntimeTLSCertificateReload(t *testing.T) {
 	firstCert, firstKey := runtimeCert(t, dir, "first")
 	secondCert, secondKey := runtimeCert(t, dir, "second")
 	path := filepath.Join(dir, "config.json")
-	runtimeWrite(t, path, fmt.Sprintf(`{"proxy":{"tls":{"cert":%q,"key":%q}}}`, firstCert, firstKey))
 	addr := runtimeTestAddress(t)
-	r := runtimeStart(t, addr, path)
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, firstCert, firstKey)))
+	r := runtimeStart(t, path)
 	getCert := func() string {
 		t.Helper()
 		c, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}})
@@ -296,18 +281,18 @@ func TestRuntimeTLSCertificateReload(t *testing.T) {
 	if got := getCert(); got != "first" {
 		t.Fatalf("initial cert = %s", got)
 	}
-	runtimeWrite(t, path, fmt.Sprintf(`{"proxy":{"tls":{"cert":%q,"key":%q}}}`, secondCert, secondKey))
-	if err := runtimeReload(t, addr); err != nil {
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, secondCert, secondKey)))
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	if got := getCert(); got != "second" {
 		t.Fatalf("reloaded cert = %s", got)
 	}
-	if r.current.Load().Certificate == nil {
+	if r.proxyConfig.Load().Certificate == nil {
 		t.Fatal("certificate missing")
 	}
-	runtimeWrite(t, path, `{"proxy":{}}`)
-	if err := runtimeReload(t, addr); err == nil {
+	runtimeWrite(t, path, runtimeConfig(addr, `{}`))
+	if err := runtimeReload(t, path); err == nil {
 		t.Fatal("removing TLS should require restart")
 	}
 	if got := getCert(); got != "second" {
@@ -319,12 +304,12 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 	dir := runtimeTestDir(t)
 	cert, key := runtimeCert(t, dir, "http2")
 	path := filepath.Join(dir, "config.json")
+	addr := runtimeTestAddress(t)
 	writeConfig := func(password string) {
-		runtimeWrite(t, path, fmt.Sprintf(`{"proxy":{"tls":{"cert":%q,"key":%q},"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}}`, cert, key, password))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q},"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, cert, key, password)))
 	}
 	writeConfig("first")
-	addr := runtimeTestAddress(t)
-	runtimeStart(t, addr, path)
+	runtimeStart(t, path)
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: true}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
@@ -352,7 +337,7 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 		t.Fatal("initial credentials rejected")
 	}
 	writeConfig("second")
-	if err := runtimeReload(t, addr); err != nil {
+	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	if status, reused := request("first"); status != http.StatusProxyAuthRequired || !reused {

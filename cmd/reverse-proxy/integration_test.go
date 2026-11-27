@@ -97,13 +97,13 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		}
 	}
 	writeConfig("old", true)
-	r, err := newRuntime(path)
+	r, err := newService(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	serverDone := make(chan error, 1)
-	go func() { serverDone <- r.run(ctx) }()
+	go func() { serverDone <- r.Serve(ctx) }()
 	defer func() {
 		cancel()
 		if err := <-serverDone; err != nil {
@@ -171,7 +171,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	}
 
 	writeConfig("new", true)
-	if err := r.reload(); err != nil {
+	if err := r.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	if value, err := request(); err != nil || value != "through agent" {
@@ -179,7 +179,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	}
 
 	writeConfig("", false)
-	if err := r.reload(); err != nil {
+	if err := r.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -189,5 +189,24 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("removed agent did not exit")
+	}
+
+	for _, change := range []struct {
+		listen, agentListen, want string
+	}{
+		{freeAddress(t), agentAddress, "listen: changing the listen address requires a restart"},
+		{clientAddress, freeAddress(t), "agent_listener.listen: changing the listen address requires a restart"},
+	} {
+		value := map[string]any{"listen": change.listen, "agent_listener": map[string]any{"listen": change.agentListen, "cert": cert, "key": key}, "proxy": map[string]any{}}
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Reload(); err == nil || err.Error() != change.want {
+			t.Errorf("reload error = %v, want %q", err, change.want)
+		}
 	}
 }
