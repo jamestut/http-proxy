@@ -1,133 +1,286 @@
 # HTTP proxy
 
-HTTP Proxy forwards HTTP requests and TCP CONNECT tunnels directly or through named HTTP proxies. Destination rules select the route. HTTPS proxy connections can use HTTP/2 and multiplex tunnels over one connection.
+An HTTP proxy that forwards HTTP requests and CONNECT tunnels, either directly or through other HTTP proxies. Rules based on the destination select the route.
 
-The repository also provides `reverse-proxy` and `agent` for networks where the upstream side must initiate the connection. The reverse proxy accepts normal proxy clients, and an agent connects to it and routes traffic using the same rules as the standard proxy.
+The repository contains three programs:
+
+| Program | Purpose |
+| --- | --- |
+| `http-proxy` | A standalone proxy for your clients. |
+| `reverse-proxy` | A proxy for your clients that sends traffic through connected agents. |
+| `agent` | Connects out to a `reverse-proxy` and forwards its traffic. |
+
+Use `http-proxy` if the proxy can reach the destinations itself. Use [`reverse-proxy` with `agent`](#reverse-proxy-and-agent) if the network that reaches them can only make outgoing connections.
 
 ## Get started
 
-Go 1.26 or later is required. Build the program on macOS or Linux:
+You need Go 1.26 or later on macOS or Linux.
+
+### 1. Build
 
 ```sh
 go build -o http-proxy ./src
 ```
 
-Copy [examples/config.example.json](examples/config.example.json) and edit `config.json` for your setup:
+### 2. Configure
+
+Copy the example configuration:
 
 ```sh
 cp examples/config.example.json config.json
 ```
 
-Replace the example credentials and upstream address before use. The proxy settings belong in the `proxy` object. To connect directly without an upstream, remove its `upstreams`, `defaults`, and `domain` sections.
+Edit `config.json`:
 
-Start the proxy:
+- `listen` is the `host:port` that clients connect to. Use `:8080` to accept connections on all interfaces.
+- `proxy.auth` lists the users allowed to use the proxy. Replace the example password, or remove the section to allow anyone who can connect.
+- `proxy.upstreams` names the proxies that traffic can go through. Replace the example address and credentials.
 
-```sh
-./http-proxy run --config config.json
-```
+To connect to every destination directly, remove `upstreams`, `defaults`, and `domain`. See [Routing](#routing) to choose a route per destination.
 
-Run `./http-proxy version` to show version, build, and source information.
-
-The default bind is `127.0.0.1` and the default port is `8080`. Set `--bind` and `--port` separately to change them. Use `--bind all` to listen on all interfaces. The wildcard addresses `0.0.0.0` and `::` also normally listen on both IPv4 and IPv6 interfaces when the system supports dual-stack sockets. The proxy fails to start if it cannot bind the port. You can pass a specific IPv6 address such as `::1` without brackets. The short forms are `-b` for `--bind`, `-p` for `--port`, and `-c` for `--config`. Configure a client to use the proxy's address and port and enter the configured username and password. For example, replace the credentials in this command with your own:
+### 3. Run
 
 ```sh
-curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-password https://example.com/
+./http-proxy run -c config.json
 ```
 
-Omit `proxy.auth` to accept requests without authentication. Credentials on a plain HTTP proxy connection are exposed to the network, and the server warns when authentication is enabled without HTTPS. Usernames must contain only lowercase ASCII letters and digits. Passwords must be nonempty UTF-8 strings without control characters and may contain colons. Some clients and upstream proxies may not support non-ASCII passwords.
+The proxy logs the address it listens on. It runs in the foreground until you press Ctrl+C or send `SIGTERM`.
+
+### 4. Verify
+
+Send a request through the proxy, using your own username and password:
+
+```sh
+curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-password -I https://example.com/
+```
+
+Point other clients at the same address and credentials. A `407` response means the client credentials are wrong or missing. A `502` response means the proxy could not connect to the destination or the upstream.
+
+Client credentials are not encrypted on a plain HTTP listener. [Enable HTTPS](#https) if clients connect over an untrusted network.
 
 ## Reverse proxy and agent
 
-Build the other programs and prepare their configuration:
+Clients send requests to `reverse-proxy`, which applies its routing rules. For traffic routed to an upstream, the agent registered for that upstream makes the connection. The agent then applies its own routing rules.
+
+### 1. Build
+
+Build each program on, or for, the machine that runs it:
 
 ```sh
 go build -o reverse-proxy ./cmd/reverse-proxy
 go build -o agent ./cmd/agent
+```
+
+### 2. Create a certificate
+
+Agents connect to the reverse proxy over HTTPS, so it needs a certificate that matches the address they use. If you don't have one, create a self-signed certificate. Replace `proxy.example.net` with your host name:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout agent-server.key -out agent-server.crt \
+  -subj /CN=proxy.example.net \
+  -addext subjectAltName=DNS:proxy.example.net
+```
+
+For an IP address, use `subjectAltName=IP:<address>`. Keep the key on the reverse proxy machine, and copy only the certificate to the agent machine.
+
+### 3. Configure the reverse proxy
+
+```sh
 cp examples/reverse-proxy.example.json reverse-proxy.json
+```
+
+- `listen` is the address for proxy clients.
+- `agent_listener` sets the address that agents connect to, and the certificate and key.
+- `proxy.auth` lists the client users.
+- Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
+- `proxy.defaults` and the routing rules decide which destinations go to which agent.
+
+Replace the example passwords.
+
+### 4. Configure the agent
+
+```sh
 cp examples/agent.example.json agent.json
 ```
 
-Configure `agent_listener.cert` and `agent_listener.key` with a certificate and key for the address the agent uses. Replace the example passwords and `agent.address`, and make the agent credentials match one of the reverse proxy's named upstreams. The example binds the agent listener to all interfaces. Choose a reachable address for your network. Set `client_listen` independently for normal proxy clients.
-
-Start the reverse proxy and agent on their respective machines:
-
-```sh
-./reverse-proxy run --config reverse-proxy.json
-./agent run --config agent.json
-```
-
-Configure clients to use the reverse proxy's client listener. The reverse proxy applies its routing rules first. A selected agent then applies its own routing rules, which may connect directly or use a standard HTTP proxy. The example agent connects directly. Put standard upstreams and routing rules inside its `proxy` object using the same format as the `proxy` object in [examples/config.example.json](examples/config.example.json). An agent does not accept independent proxy clients, so do not configure downstream `auth` or listener TLS certificates in its `proxy` object.
-
-The agent validates the reverse proxy certificate against the system trust store. For a private CA, set `agent.ca` to its PEM file. To connect through an HTTP CONNECT proxy, set `agent.proxy_url` to an HTTP proxy URL such as `http://proxy.example.net:3128`. The URL may include Basic credentials. Relative certificate and CA paths are resolved from the respective configuration file's directory. The agent listener always uses HTTPS and HTTP/2. Set `proxy.tls.cert` and `proxy.tls.key` separately if clients should use HTTPS on the client listener.
-
-Each reverse upstream requires unique Basic credentials and does not have a `host` field. An agent authenticates with those credentials when it connects. Only one agent is active per upstream. A newly authenticated agent replaces the old one and asks it to exit, ending its active tunnels. Run the agent under a service manager configured to restart it after a crash or kill, but not after a successful exit. A selected upstream that has no agent fails the request without falling back to a direct connection.
-
-Reload the reverse proxy or agent using the same configuration path used to start it:
-
-```sh
-./reverse-proxy reload --config reverse-proxy.json
-./agent reload --config agent.json
-```
-
-Changing agent credentials on the reverse proxy does not disconnect a healthy agent. The agent must use the new credentials when it reconnects. Removing an upstream asks its agent to exit. Agent routing changes apply to new requests, while changes to its connection settings apply at the next reconnect. Existing tunnels retain their routing settings. Changing listener addresses or switching the client listener between HTTP and HTTPS requires restarting the reverse proxy. Updated certificates apply to new TLS connections.
-
-The agent settings `connect_timeout`, `retry_delay`, `ping_idle`, and `ping_timeout` accept Go duration strings such as `5s`. Their defaults are `30s`, `5s`, `30s`, and `15s`. The reverse proxy's `agent_listener` accepts `ping_idle`, `ping_timeout`, and `shutdown_timeout`, with defaults of `30s`, `15s`, and `5s`. Health check changes apply to new agent connections. The shutdown timeout limits how long the proxy waits for a replaced or removed agent to close its connection.
-
-## HTTPS and HTTP/2
-
-Add a `tls` section inside `proxy` to serve HTTPS and offer HTTP/2 via TLS ALPN on the standalone proxy or reverse proxy client listener:
+- `agent.address` is the HTTPS URL of the agent listener.
+- `agent.auth` must be identical to the `auth` object of one upstream on the reverse proxy.
+- `agent.tls.ca` is needed if the certificate is self-signed or from a private CA. Add it inside `agent`:
 
 ```json
-{
-  "proxy": {
-    "tls": {
-      "cert": "server.crt",
-      "key": "server.key"
-    }
-  }
+"tls": {"ca": "agent-server.crt"}
+```
+
+The example agent connects to destinations directly. To route through other proxies, add upstreams and rules to its `proxy` object, in the same format as for `http-proxy`. The agent has no clients of its own, so `proxy.auth` and a server certificate are not allowed there.
+
+If the agent can reach the reverse proxy only through an HTTP proxy, add this inside `agent`. Omit `auth` if that proxy needs none:
+
+```json
+"connect_proxy": {
+  "host": "http://proxy.example.net:3128",
+  "auth": {"type": "basic", "username": "proxyuser", "password": "proxy-password"}
 }
 ```
 
-`cert` and `key` must be supplied together. Configure clients to trust the server certificate. The optional `proxy.tls.upstream_ca` adds certificates to the system trust pool for HTTPS upstream proxies. It can be supplied without a server certificate, including in an agent's `proxy` object. Relative TLS paths are resolved from the configuration file's directory. HTTPS upstream connections negotiate HTTP/2 when supported and otherwise use HTTP/1.1. Cleartext connections use HTTP/1.1.
+### 5. Run and verify
 
-HTTP/2 CONNECT supports client-side half-close. If the target closes its write side first, the proxy closes the HTTP/2 tunnel instead of keeping the client-to-target side open. Use HTTP/1.1 for protocols that require the target to half-close first and continue receiving data.
+Run each program on its machine:
 
-## Routing
+```sh
+./reverse-proxy run -c reverse-proxy.json
+./agent run -c agent.json
+```
 
-The routing settings below belong in the `proxy` object. For the standalone proxy and agent, upstream `host` values are `http://` or `https://` proxy URLs. Their `auth` section is optional and uses the same Basic credential rules as downstream authentication. A selected upstream receives a CONNECT request for each target. Upstream failures return an error to the client without falling back to a direct connection. Reverse proxy upstreams identify agents instead, as described above.
+The agent logs `connected to ...`, and the reverse proxy logs `agent "remote" connected from ...`. If the agent cannot connect, it logs the reason and retries.
 
-The `defaults.ip`, `defaults.domain`, and `defaults.unqualified-domain` values name an upstream or are `null`. Omitted defaults are `null`. IP rules support IPv4 and IPv6 CIDRs and choose the longest matching prefix. Domain rules choose the most specific match. An exact name matches only that name, while `*.example.com` matches subdomains but not `example.com` itself. Matching is case-insensitive and ignores a trailing dot.
+On the reverse proxy machine, send a test request:
 
-Scoped IPv6 destinations, such as `fe80::1%eth0`, are not supported in client requests.
+```sh
+curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I https://example.com/
+```
 
-For an IP destination, `null` means connect directly. For a domain destination, `null` means resolve it locally and apply the IP rules and IP default to the results. A selected domain upstream receives the hostname without local resolution. An unqualified domain is a name without a dot, such as `localhost`.
+### Agent connections
+
+- Each upstream has one active agent. A new agent with the same credentials replaces the old one, which exits. The old agent's tunnels are closed.
+- Removing an upstream and reloading the reverse proxy also makes its agent exit.
+- Changing an upstream's credentials does not disconnect its agent. Update the agent before its next reconnect.
+- A request routed to an upstream with no connected agent fails. It never falls back to a direct connection.
+
+Run the agent under a service manager that restarts it after a failure, but not after a successful exit. Otherwise, a replaced agent restarts and takes the connection back.
+
+## Command line
+
+All three programs use the same commands:
+
+```text
+<program> run -c <path>     Start the program with a configuration file
+<program> reload -c <path>  Reload the configuration of the instance started with <path>
+<program> version           Show the version and build date
+<program> help              Show the help
+```
+
+`--config` is the long form of `-c`. The exit status is `0` on success, `1` if a command fails, and `2` for invalid usage.
+
+Each program can run one instance per configuration file.
+
+### Logs and errors
+
+Logs go to standard error. They cover listening addresses, insecure settings, reloads, shutdown, and agent connections. Individual proxy requests are not logged.
+
+Configuration errors name the file and, where possible, the field:
+
+```text
+http-proxy: run: config /etc/http-proxy/config.json: proxy.defaults.domain: unknown upstream "office"
+```
 
 ## Reload configuration
 
-Edit the same config file and run:
+Edit the configuration file, then run `reload` with the same file:
 
 ```sh
-./http-proxy reload
+./http-proxy reload -c config.json
 ```
 
-Pass the same `--bind` and `--port` values used by `run` if they differ from the defaults. For example, use `./http-proxy reload --bind all --port 8080` to reload an instance started with those values. The server validates the complete replacement before applying it. An invalid replacement leaves the active configuration unchanged. New HTTP requests and HTTP/2 streams use the new configuration, and existing tunnels continue with their original settings. Updated server certificates and upstream CA settings apply to new TLS connections. Switching a listener between HTTP and HTTPS requires a restart.
+Sending `SIGHUP` does the same. `reverse-proxy` and `agent` reload the same way.
 
-The per-user control socket and instance lock live under `$XDG_RUNTIME_DIR/http-proxy/`, or `os.TempDir()/http-proxy-<UID>/` when `XDG_RUNTIME_DIR` is unset. The directory is private to the user, and each bind and port pair has its own socket and lock.
+An invalid configuration is rejected and the current one stays active. These changes are also rejected because they need a restart:
+
+- A listen address.
+- Switching the client listener between HTTP and HTTPS.
+
+New requests use the new settings. Open tunnels keep their old settings. New certificates apply to new TLS connections, and an agent's connection settings apply when it next reconnects.
+
+`reload` finds the running instance through a private socket in `$XDG_RUNTIME_DIR/http-proxy/`, or in `http-proxy-<UID>/` under the temporary directory if that variable is unset. Run `reload` as the same user and with the same environment as the running program, which matters when a service manager starts it.
+
+## Configuration
+
+Each program reads one JSON object. Unknown keys are rejected. The `proxy` object is required, even if empty. Relative certificate and key paths start from the configuration file's directory.
+
+### Listen addresses
+
+Write addresses as `host:port`, with brackets around IPv6 addresses, such as `[::1]:8080`. An empty host listens on all interfaces. So do `0.0.0.0` and `[::]`, which normally accept both IPv4 and IPv6.
+
+| Key | Program | Default |
+| --- | --- | --- |
+| `listen` | `http-proxy`, `reverse-proxy` | `127.0.0.1:8080` |
+| `agent_listener.listen` | `reverse-proxy` | `127.0.0.1:8443` |
+
+### Credentials
+
+Every `auth` object uses `"type": "basic"`. Usernames may contain only lowercase ASCII letters and digits. Passwords must not be empty or contain control characters. Some clients and proxies do not support non-ASCII passwords.
+
+### Routing
+
+Routing keys belong in the `proxy` object:
+
+| Key | Applies to |
+| --- | --- |
+| `ip` | IPv4 and IPv6 CIDR prefixes. The longest matching prefix wins. |
+| `domain` | Domain names. The most specific match wins. |
+| `defaults.ip` | IP addresses with no matching rule. |
+| `defaults.domain` | Domain names with no matching rule. |
+| `defaults.unqualified_domain` | Names without a dot, such as `localhost`, with no matching rule. |
+
+Each value is an upstream name or `null`. Omitted defaults are `null`.
+
+- For an IP address, `null` means connect directly.
+- For a domain name, `null` means resolve the name locally, then route the resulting addresses by the IP rules.
+- A domain routed to an upstream is passed to it without local resolution.
+
+`example.com` matches only that name. `*.example.com` matches its subdomains but not `example.com`. Matching ignores case and a trailing dot.
+
+In `http-proxy` and `agent`, each upstream has a `host`, which is an `http://` or `https://` proxy URL, and an optional `auth`. The upstream must support CONNECT. If it fails, the request fails without falling back to a direct connection.
+
+Scoped IPv6 destinations, such as `fe80::1%eth0`, are not supported.
+
+### HTTPS
+
+To serve clients over HTTPS, with HTTP/2 support, add a certificate to the `proxy` object of `http-proxy` or `reverse-proxy`. Set both keys:
+
+```json
+"tls": {
+  "cert": "server.crt",
+  "key": "server.key"
+}
+```
+
+Clients must trust the certificate and use an `https://` proxy URL.
+
+For `https://` upstreams with a private CA, set `proxy.tls.upstream_ca` to its PEM file. It adds to the system's trusted certificates, and also works in an agent's configuration.
+
+Over HTTP/2, a tunnel closes when the destination stops sending. Use HTTP/1.1 for protocols that keep sending to the destination after that.
+
+### Timeouts
+
+Values are durations such as `500ms`, `5s`, or `1m`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `agent.connect_timeout` | `30s` | Time limit for connecting to the reverse proxy. |
+| `agent.retry_delay` | `5s` | Wait before reconnecting. |
+| `agent.ping_idle` | `30s` | Idle time before the agent checks the connection. |
+| `agent.ping_timeout` | `15s` | Time the agent waits for a reply to that check. |
+| `agent_listener.ping_idle` | `30s` | Idle time before the reverse proxy checks the connection. |
+| `agent_listener.ping_timeout` | `15s` | Time the reverse proxy waits for a reply to that check. |
+| `agent_listener.shutdown_timeout` | `5s` | Time a replaced or removed agent has to disconnect. |
 
 ## Development
 
-Build all three programs for macOS ARM64, Linux ARM64, and Linux x64 with:
+Run the tests:
+
+```sh
+go test ./...
+```
+
+Build all programs for macOS ARM64, Linux ARM64, and Linux x64 into `dist/`:
 
 ```sh
 ./build.sh
 ```
 
-The script writes the binaries under `dist/` folder, and disables CGO for cross-compilation. These binaries use Go's DNS resolver, which can differ from the system resolver on some networks.
+Add `--archive` to compress the binaries with `xz`.
 
-The build script embeds the current tag or commit and the build time. A regular `go build` reports `dev` and an unknown build time, while Go's source metadata is available when the build environment supports it.
+The script embeds the build time in UTC and a version: the current commit's tag, or its short hash if it has none. A `-dev` suffix means the working tree had uncommitted changes. Binaries from a plain `go build` report `dev` and an unknown build date.
 
-Run the test suite with:
-
-```sh
-go test ./...
-```
+The Linux binaries from `build.sh` use Go's DNS resolver, which can behave differently from the system resolver on some networks.
