@@ -422,3 +422,37 @@ func (b *safeBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+func TestClientVerifiesServerCertificate(t *testing.T) {
+	var registrations atomic.Int32
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { registrations.Add(1) }))
+	ts.EnableHTTP2 = true
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.StartTLS()
+	defer ts.Close()
+	trusted := x509.NewCertPool()
+	trusted.AddCert(ts.Certificate())
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	for _, tc := range []struct {
+		name    string
+		address string
+		roots   *x509.CertPool
+		want    any
+	}{
+		{"system CAs only", ts.URL, nil, &unknownAuthority},
+		{"other CA", ts.URL, x509.NewCertPool(), &unknownAuthority},
+		// The test certificate is valid for 127.0.0.1 and example.com, not localhost.
+		{"wrong host name", strings.Replace(ts.URL, "127.0.0.1", "localhost", 1), trusted, &hostname},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := runOnce(context.Background(), ClientOptions{Address: tc.address, Username: "agent", Password: "secret", Roots: tc.roots, ConnectTimeout: time.Second})
+			if !errors.As(err, tc.want) {
+				t.Fatalf("error = %v, want %T", err, tc.want)
+			}
+		})
+	}
+	if n := registrations.Load(); n != 0 {
+		t.Fatalf("server received %d registrations from an unverified client", n)
+	}
+}

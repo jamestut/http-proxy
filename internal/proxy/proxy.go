@@ -347,7 +347,7 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		return nil, err
 	}
 	if up.URL.Scheme == "https" {
-		tlsConn := tls.Client(conn, &tls.Config{RootCAs: cfg.Roots, ServerName: up.URL.Hostname(), NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12})
+		tlsConn := tls.Client(conn, &tls.Config{RootCAs: up.Roots, ServerName: up.URL.Hostname(), NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12})
 		if err = tlsConn.HandshakeContext(dialCtx); err != nil {
 			conn.Close()
 			pool.mu.Unlock()

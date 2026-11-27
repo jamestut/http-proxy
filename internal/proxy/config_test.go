@@ -98,7 +98,7 @@ func TestConfigValidation(t *testing.T) {
 		{"unbracketed IPv6", `{"upstreams":{"a":{"host":"http://::1:80"}}}`},
 		{"multiple ports", `{"upstreams":{"a":{"host":"http://proxy:80:90"}}}`},
 		{"unpaired cert", `{"tls":{"cert":"cert.pem"}}`},
-		{"missing CA", `{"tls":{"upstream_ca":"missing.pem"}}`},
+		{"missing CA", `{"upstreams":{"a":{"host":"https://proxy","ca":"missing.pem"}}}`},
 		{"missing host", `{"upstreams":{"a":{}}}`},
 		{"old defaults key", `{"defaults":{"unqualified-domain":null}}`},
 	} {
@@ -142,13 +142,13 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 	dir := t.TempDir()
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	for name, data := range map[string][]byte{"cert.pem": certPEM, "key.pem": keyPEM} {
+	for name, data := range map[string][]byte{"cert.pem": certPEM, "key.pem": keyPEM, "ca.pem": certPEM} {
 		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	path := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(path, []byte(`{"tls":{"cert":"cert.pem","key":"key.pem","upstream_ca":"cert.pem"}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"tls":{"cert":"cert.pem","key":"key.pem"},"upstreams":{"a":{"host":"https://proxy","ca":"ca.pem"},"b":{"host":"https://proxy"}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadTestFile(t, path)
@@ -158,8 +158,11 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 	if err := AddCACertificates(x509.NewCertPool(), append(certPEM, []byte("junk")...)); err == nil {
 		t.Fatal("invalid trailing CA content accepted")
 	}
-	if cfg.Certificate == nil || cfg.Roots == nil {
+	if cfg.Certificate == nil || cfg.Upstreams["a"].Roots == nil {
 		t.Fatal("expected certificate and CA pool")
+	}
+	if cfg.Upstreams["b"].Roots != nil {
+		t.Fatal("upstream without ca must use the system trust pool")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), []byte("invalid"), 0600); err != nil {
 		t.Fatal(err)
@@ -185,7 +188,10 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"ip":{"10.0.0.0/33":null}}`, `proxy.ip["10.0.0.0/33"]: must be an IPv4 or IPv6 CIDR prefix`},
 		{`{"domain":{"a*.example.com":null}}`, `proxy.domain["a*.example.com"]: must be a domain name or *.domain pattern`},
 		{`{"tls":{"cert":"cert.pem"}}`, "proxy.tls: cert and key must be set together"},
-		{`{"tls":{"upstream_ca":"/nonexistent/ca.pem"}}`, "proxy.tls.upstream_ca: open /nonexistent/ca.pem: no such file or directory"},
+		{`{"upstreams":{"a":{"host":"https://proxy","ca":"/nonexistent/ca.pem"}}}`, "proxy.upstreams.a.ca: open /nonexistent/ca.pem: no such file or directory"},
+		{`{"upstreams":{"a":{"host":"https://proxy","ca":""}}}`, "proxy.upstreams.a.ca: must not be empty"},
+		{`{"upstreams":{"a":{"host":"http://proxy","ca":"ca.pem"}}}`, "proxy.upstreams.a.ca: requires an https:// host"},
+		{`{"tls":{"upstream_ca":"ca.pem"}}`, `proxy: unknown field "upstream_ca"`},
 		{`{"auth":{"type":1}}`, "proxy.auth.type: must be a string, not a number"},
 		{`{"mystery":1}`, `proxy: unknown field "mystery"`},
 	} {

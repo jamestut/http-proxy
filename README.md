@@ -106,10 +106,10 @@ cp examples/agent.example.json agent.json
 
 - `agent.address` is the HTTPS URL of the agent listener.
 - `agent.auth` must be identical to the `auth` object of one upstream on the reverse proxy.
-- `agent.tls.ca` is needed if the certificate is self-signed or from a private CA. Add it inside `agent`:
+- `agent.ca` is needed if the certificate is self-signed or from a private CA. See [Trusted certificates](#trusted-certificates). Add it inside `agent`:
 
 ```json
-"tls": {"ca": "agent-server.crt"}
+"ca": "agent-server.crt"
 ```
 
 The example agent connects to destinations directly. To route through other proxies, add upstreams and rules to its `proxy` object, in the same format as for `http-proxy`. The agent has no clients of its own, so `proxy.auth` and a server certificate are not allowed there.
@@ -195,7 +195,7 @@ New requests use the new settings. Open tunnels keep their old settings. New cer
 
 ## Configuration
 
-Each program reads one JSON object. Unknown keys are rejected. The `proxy` object is required, even if empty. Relative certificate and key paths start from the configuration file's directory.
+Each program reads one JSON object. Unknown keys are rejected. The `proxy` object is required, even if empty. Relative certificate, key, and CA paths start from the configuration file's directory.
 
 ### Listen addresses
 
@@ -247,9 +247,24 @@ To serve clients over HTTPS, with HTTP/2 support, add a certificate to the `prox
 
 Clients must trust the certificate and use an `https://` proxy URL.
 
-For `https://` upstreams with a private CA, set `proxy.tls.upstream_ca` to its PEM file. It adds to the system's trusted certificates, and also works in an agent's configuration.
-
 Over HTTP/2, a tunnel closes when the destination stops sending. Use HTTP/1.1 for protocols that keep sending to the destination after that.
+
+### Trusted certificates
+
+The programs check the certificate of each HTTPS server they connect to: the reverse proxy, and `https://` upstreams. The certificate must match the host name in the URL and come from a trusted CA. Otherwise the connection fails before any credentials are sent. TLS inside a client's tunnel is between the client and the destination, so the client checks that certificate.
+
+By default, only the system's trusted CAs are used. For a self-signed certificate or a private CA, set `ca` to the path of its PEM file, next to the URL it applies to:
+
+- `agent.ca` for the reverse proxy at `agent.address`.
+- `ca` in an upstream, for its `https://` host. Each upstream has its own `ca`:
+
+```json
+"upstreams": {
+  "office": {"host": "https://proxy.example.net:8443", "ca": "office-ca.crt"}
+}
+```
+
+The file adds to the system's trusted CAs and does not replace them. A certificate from a public CA for the same host name is also accepted.
 
 ### Timeouts
 

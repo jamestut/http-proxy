@@ -36,7 +36,6 @@ type Config struct {
 	Auth        *AuthConfig
 	Upstreams   map[string]*Upstream
 	Certificate *tls.Certificate
-	Roots       *x509.CertPool
 	policy      policy
 }
 
@@ -53,6 +52,8 @@ type AuthConfig struct {
 type Upstream struct {
 	URL  *url.URL
 	Auth *Credential
+	// Roots verifies an HTTPS upstream; nil means the system trust pool.
+	Roots *x509.CertPool
 }
 
 // BasicAuth is the configuration of a single Basic credential, used for
@@ -66,12 +67,12 @@ type BasicAuth struct {
 type rawUpstream struct {
 	Host *string    `json:"host"`
 	Auth *BasicAuth `json:"auth"`
+	CA   *string    `json:"ca"`
 }
 
 type rawTLS struct {
-	Cert       string `json:"cert"`
-	Key        string `json:"key"`
-	UpstreamCA string `json:"upstream_ca"`
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
 }
 
 type rawDefaults struct {
@@ -127,6 +128,9 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 			if up.Host != nil {
 				return nil, fmt.Errorf("%s.host: is not supported by the reverse proxy, where agents connect instead", field)
 			}
+			if up.CA != nil {
+				return nil, fmt.Errorf("%s.ca: is not supported by the reverse proxy, where agents connect instead", field)
+			}
 			if up.Auth == nil {
 				return nil, fmt.Errorf("%s.auth: is required to identify the agent", field)
 			}
@@ -139,6 +143,12 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 				return nil, fmt.Errorf("%s.host: %w", field, err)
 			}
 			compiled.URL = u
+			if up.CA != nil && u.Scheme != "https" {
+				return nil, fmt.Errorf("%s.ca: requires an https:// host", field)
+			}
+			if compiled.Roots, err = LoadCA(path, up.CA); err != nil {
+				return nil, fmt.Errorf("%s.ca: %w", field, err)
+			}
 		}
 		if up.Auth != nil {
 			cred, err := ParseBasicAuth(field+".auth", up.Auth)
@@ -167,13 +177,6 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 			}
 			cfg.Certificate = cert
 		}
-		if raw.TLS.UpstreamCA != "" {
-			pool, err := LoadCAFile(configfile.Resolve(path, raw.TLS.UpstreamCA))
-			if err != nil {
-				return nil, fmt.Errorf("proxy.tls.upstream_ca: %w", err)
-			}
-			cfg.Roots = pool
-		}
 	}
 	p, err := compilePolicy(raw, cfg.Upstreams)
 	if err != nil {
@@ -200,9 +203,20 @@ func LoadCertificate(certFile, keyFile string) (*tls.Certificate, error) {
 	return &cert, nil
 }
 
-// LoadCAFile returns the system trust pool with the certificates in a PEM
-// file added.
-func LoadCAFile(path string) (*x509.CertPool, error) {
+// LoadCA loads a "ca" setting of the configuration file at path. It returns
+// nil, meaning the system trust pool, when the setting is absent, and
+// otherwise the system trust pool with the file's certificates added.
+func LoadCA(path string, file *string) (*x509.CertPool, error) {
+	if file == nil {
+		return nil, nil
+	}
+	if *file == "" {
+		return nil, errors.New("must not be empty")
+	}
+	return loadCAFile(configfile.Resolve(path, *file))
+}
+
+func loadCAFile(path string) (*x509.CertPool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err

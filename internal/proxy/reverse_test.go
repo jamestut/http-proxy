@@ -24,6 +24,10 @@ func TestReverseConfig(t *testing.T) {
 			t.Errorf("accepted invalid config %s", input)
 		}
 	}
+	_, err = ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"},"ca":"ca.pem"}}}`), "config.json", Reverse)
+	if want := "proxy.upstreams.a.ca: is not supported by the reverse proxy"; err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("ca on a reverse proxy upstream: error = %v, want prefix %q", err, want)
+	}
 	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"one"}},"b":{"auth":{"type":"basic","username":"alice","password":"two"}}}}`), "config.json", Reverse); err != nil {
 		t.Fatalf("same username with different passwords: %v", err)
 	}

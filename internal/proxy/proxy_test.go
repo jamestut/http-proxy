@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -199,7 +201,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(up.Certificate())
 	name := "proxy"
-	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u}}, Roots: roots, policy: policy{defaults: rawDefaults{IP: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current).(*proxyHandler)
@@ -231,11 +233,60 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	if connections.Load() != 1 || streams.Load() != 2 {
 		t.Fatalf("connections=%d streams=%d", connections.Load(), streams.Load())
 	}
-	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: u}}, Roots: x509.NewCertPool(), policy: policy{defaults: rawDefaults{IP: &name}}}
+	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: x509.NewCertPool()}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	current.Store(bad)
-	if conn, err := p.dialTarget(ctx, bad, "127.0.0.1:1234"); err == nil {
+	conn, err := p.dialTarget(ctx, bad, "127.0.0.1:1234")
+	if err == nil {
 		conn.Close()
 		t.Fatal("new snapshot reused old trusted connection")
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuthority) {
+		t.Fatalf("error = %v, want an unknown authority error", err)
+	}
+}
+
+func TestUpstreamVerifiesCertificate(t *testing.T) {
+	var requests atomic.Int32
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1) }))
+	up.EnableHTTP2 = true
+	up.Config.ErrorLog = log.New(io.Discard, "", 0)
+	up.StartTLS()
+	defer up.Close()
+	trusted := x509.NewCertPool()
+	trusted.AddCert(up.Certificate())
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	for _, tc := range []struct {
+		name  string
+		url   string
+		roots *x509.CertPool
+		want  any
+	}{
+		{"system CAs only", up.URL, nil, &unknownAuthority},
+		{"other CA", up.URL, x509.NewCertPool(), &unknownAuthority},
+		// The test certificate is valid for 127.0.0.1 and example.com, not localhost.
+		{"wrong host name", strings.Replace(up.URL, "127.0.0.1", "localhost", 1), trusted, &hostname},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, _ := url.Parse(tc.url)
+			name := "proxy"
+			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "user", Password: "secret"}, Roots: tc.roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+			var current atomic.Pointer[Config]
+			current.Store(cfg)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := NewProxyHandler(&current).(*proxyHandler).dialTarget(ctx, cfg, "127.0.0.1:1234")
+			if err == nil {
+				conn.Close()
+			}
+			if !errors.As(err, tc.want) {
+				t.Fatalf("error = %v, want %T", err, tc.want)
+			}
+		})
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("upstream received %d requests from an unverified client", n)
 	}
 }
 
@@ -386,7 +437,7 @@ func TestUpstreamHTTPSFallbackAndSuccess2xx(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(up.Certificate())
 	name := "proxy"
-	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u}}, Roots: roots, policy: policy{defaults: rawDefaults{IP: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current).(*proxyHandler)

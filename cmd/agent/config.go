@@ -17,15 +17,11 @@ type rawConnectProxy struct {
 	Auth *proxy.BasicAuth `json:"auth"`
 }
 
-type rawAgentTLS struct {
-	CA string `json:"ca"`
-}
-
 type rawAgent struct {
 	Address        string           `json:"address"`
 	Auth           *proxy.BasicAuth `json:"auth"`
 	ConnectProxy   *rawConnectProxy `json:"connect_proxy"`
-	TLS            *rawAgentTLS     `json:"tls"`
+	CA             *string          `json:"ca"`
 	ConnectTimeout string           `json:"connect_timeout"`
 	RetryDelay     string           `json:"retry_delay"`
 	PingIdle       string           `json:"ping_idle"`
@@ -88,10 +84,8 @@ func parseConfig(path string) (*snapshot, error) {
 		}
 		opts.ProxyURL = proxyURL
 	}
-	if a.TLS != nil && a.TLS.CA != "" {
-		if opts.Roots, err = proxy.LoadCAFile(configfile.Resolve(path, a.TLS.CA)); err != nil {
-			return nil, configfile.At("agent.tls.ca", err)
-		}
+	if opts.Roots, err = proxy.LoadCA(path, a.CA); err != nil {
+		return nil, configfile.At("agent.ca", err)
 	}
 	for _, d := range []struct {
 		field, value string

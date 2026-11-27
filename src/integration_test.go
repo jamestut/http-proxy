@@ -127,7 +127,7 @@ func TestIntegrationUpstreamCAReload(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
 	writeConfig := func(ca string) {
-		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"upstream_ca":%q},"upstreams":{"u":{"host":"https://localhost:%s"}},"defaults":{"ip":"u"}}`, ca, port)))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"upstreams":{"u":{"host":"https://localhost:%s","ca":%q}},"defaults":{"ip":"u"}}`, port, ca)))
 	}
 	writeConfig(certPath)
 	runtimeStart(t, path)
