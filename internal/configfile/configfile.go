@@ -1,6 +1,11 @@
 // Package configfile implements the JSON configuration rules shared by all
 // programs: strict decoding, error wording, durations, listen settings, and
 // paths relative to the configuration file.
+//
+// Configuration files are JSON with comments (JSONC): // line comments,
+// /* block comments */, and trailing commas are accepted in every file,
+// whatever its extension. Comments are replaced by spaces before decoding, so
+// the line and column in an error are those of the file as written.
 package configfile
 
 import (
@@ -18,6 +23,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tailscale/hujson"
 )
 
 // Wrap prefixes an error from loading the configuration file at path.
@@ -26,7 +33,8 @@ func Wrap(path string, err error) error {
 }
 
 // Load reads the configuration file at path and strictly decodes its single
-// JSON object into v. Errors do not include the path; see Wrap.
+// JSON object into v. The file may contain comments and trailing commas, see
+// the package documentation. Errors do not include the path; see Wrap.
 func Load(path string, v any) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -39,8 +47,9 @@ func Load(path string, v any) error {
 	return Decode(data, "", v)
 }
 
-// Decode strictly decodes the single JSON object in data into v. Field names
-// the object's location in the configuration file, such as "proxy", and
+// Decode strictly decodes the single JSON object in data into v. Like a
+// configuration file, data may contain comments and trailing commas. Field
+// names the object's location in the configuration file, such as "proxy", and
 // prefixes every error. An empty field means the root of the file.
 func Decode(data []byte, field string, v any) error {
 	if err := decode(data, field, v); err != nil {
@@ -71,22 +80,25 @@ type memberError struct {
 func (e *memberError) Error() string { return e.path + ": " + e.err.Error() }
 
 func decode(data []byte, field string, v any) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 {
-		if field == "" {
-			return errors.New("must contain a JSON object")
-		}
-		return errors.New("is required")
+	if len(bytes.TrimSpace(data)) == 0 {
+		return missingObject(field)
 	}
 	if !utf8.Valid(data) {
 		return errors.New("contains invalid UTF-8")
 	}
+	// Standardizing replaces comments and trailing commas with spaces, which
+	// keeps every byte offset. The surrogate check follows it so that
+	// comments are not mistaken for strings.
+	data, err := standardize(data, field)
+	if err != nil {
+		return err
+	}
 	if err := validateSurrogates(data); err != nil {
 		return err
 	}
-	if trimmed[0] != '{' {
-		if err := json.Unmarshal(trimmed, new(any)); err != nil {
-			return describeJSONError(data, err)
+	if data[firstNonSpace(data)] != '{' {
+		if err := json.Unmarshal(data, new(any)); err != nil {
+			return describeJSONError(err)
 		}
 		return errors.New("must be a JSON object")
 	}
@@ -96,12 +108,127 @@ func decode(data []byte, field string, v any) error {
 		if member := locate(data, reflect.TypeOf(v)); member != nil {
 			return member
 		}
-		return describeJSONError(data, err)
+		return describeJSONError(err)
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		return errors.New("must contain exactly one JSON object")
 	}
 	return nil
+}
+
+func firstNonSpace(data []byte) int {
+	return len(data) - len(bytes.TrimLeft(data, " \t\r\n"))
+}
+
+func missingObject(field string) error {
+	if field == "" {
+		return errors.New("must contain a JSON object")
+	}
+	return errors.New("is required")
+}
+
+// standardize turns JSON with comments and trailing commas into standard
+// JSON of the same length. A file that holds nothing but whitespace and
+// comments is missing its object, as an empty file is.
+func standardize(data []byte, field string) ([]byte, error) {
+	// A line comment ends at a line break, which the last line may lack.
+	terminated := append(bytes.Clone(data), '\n')
+	standard, err := hujson.Standardize(terminated)
+	if err == nil {
+		return standard[:len(data)], nil
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) && onlyExtra(terminated) {
+		return nil, missingObject(field)
+	}
+	return nil, describeHujsonError(data, err)
+}
+
+// onlyExtra reports whether data holds nothing but whitespace and comments.
+func onlyExtra(data []byte) bool {
+	value, err := hujson.Parse(append(bytes.Clone(data), '0'))
+	return err == nil && value.StartOffset == len(data)
+}
+
+// hujsonError is the position and message of a hujson syntax error, which
+// reads "hujson: line 3, column 3: invalid character ...". The message of a
+// malformed string spans lines when the string does.
+var hujsonError = regexp.MustCompile(`(?s)^hujson: line (\d+), column (\d+): (.*)$`)
+
+// describeHujsonError words a syntax error in data like those of
+// encoding/json, so that users never see the name of the library: "invalid
+// JSON at line 3, column 3: invalid character ...". A document that ends too
+// soon is "invalid JSON: unexpected end of file", except inside a comment,
+// which names the line and column where the comment starts.
+//
+// The message never repeats a string from the file, which may be a password.
+// hujson reports a malformed string as `invalid literal: "..."` with the
+// whole string, so describeString words those errors instead.
+func describeHujsonError(data []byte, err error) error {
+	match := hujsonError.FindStringSubmatch(err.Error())
+	if match == nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return errors.New("invalid JSON: unexpected end of file")
+		}
+		return errors.New("invalid JSON")
+	}
+	line, column, message := match[1], match[2], match[3]
+	switch {
+	case strings.HasPrefix(message, "parsing comment:") && errors.Is(err, io.ErrUnexpectedEOF):
+		message = "comment is not closed"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("invalid JSON: unexpected end of file")
+	case strings.Contains(message, "after top-level value"):
+		return errors.New("must contain exactly one JSON object")
+	case strings.HasPrefix(message, "invalid literal: \""):
+		line, column, message = describeString(data, line, column)
+	case strings.HasPrefix(message, "invalid literal: "):
+		// A bare word or number, which has only letters, digits, and signs.
+	case strings.ContainsAny(message, "\r\n"):
+		message = "invalid syntax"
+	}
+	return fmt.Errorf("invalid JSON at line %s, column %s: %s", line, column, message)
+}
+
+// describeString words an error in the string literal that starts at the given
+// line and column of data, as encoding/json does: "invalid character 'c' in
+// string escape code", at the position of that character. It returns the
+// position of the string and "invalid string" if the string cannot be found or
+// has no error of its own.
+func describeString(data []byte, line, column string) (string, string, string) {
+	start := offset(data, line, column)
+	if start < 0 || start >= len(data) || data[start] != '"' {
+		return line, column, "invalid string"
+	}
+	end := start + 1
+	for escaped := false; end < len(data) && (escaped || data[end] != '"'); end++ {
+		escaped = !escaped && data[end] == '\\'
+	}
+	var syntax *json.SyntaxError
+	if end >= len(data) || !errors.As(json.Unmarshal(data[start:end+1], new(string)), &syntax) {
+		return line, column, "invalid string"
+	}
+	at := start + int(max(syntax.Offset-1, 0))
+	before := data[:at]
+	return strconv.Itoa(bytes.Count(before, []byte("\n")) + 1), strconv.Itoa(at - bytes.LastIndexByte(before, '\n')), syntax.Error()
+}
+
+// offset returns the index in data of the byte at the 1-based line and column
+// that hujson reports, or -1.
+func offset(data []byte, line, column string) int {
+	l, err1 := strconv.Atoi(line)
+	c, err2 := strconv.Atoi(column)
+	if err1 != nil || err2 != nil || l < 1 || c < 1 {
+		return -1
+	}
+	index := 0
+	for ; l > 1; l-- {
+		i := bytes.IndexByte(data[index:], '\n')
+		if i < 0 {
+			return -1
+		}
+		index += i + 1
+	}
+	return index + c - 1
 }
 
 // At prefixes err with a configuration field path such as "proxy.tls".
@@ -124,15 +251,9 @@ func Key(parent, name string) string {
 	return parent + "[" + strconv.Quote(name) + "]"
 }
 
-func describeJSONError(data []byte, err error) error {
-	var syntax *json.SyntaxError
-	if errors.As(err, &syntax) {
-		line, column := position(data, syntax.Offset)
-		return fmt.Errorf("invalid JSON at line %d, column %d: %s", line, column, syntax.Error())
-	}
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return errors.New("invalid JSON: unexpected end of file")
-	}
+// describeJSONError words an error from decoding standard JSON that has been
+// checked to be well formed, so it is never a syntax error.
+func describeJSONError(err error) error {
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
 		message := fmt.Errorf("must be %s, not %s", jsonType(typeErr.Type), article(typeErr.Value))
@@ -145,16 +266,6 @@ func describeJSONError(data []byte, err error) error {
 		return errors.New(string(message))
 	}
 	return err
-}
-
-// position returns the 1-based line and column of the byte that caused a
-// syntax error. The decoder's offset counts the bytes read, including it.
-func position(data []byte, offset int64) (int, int) {
-	index := int(min(max(offset-1, 0), int64(len(data))))
-	before := data[:index]
-	line := bytes.Count(before, []byte("\n")) + 1
-	column := index - bytes.LastIndexByte(before, '\n')
-	return line, column
 }
 
 func jsonType(t reflect.Type) string {

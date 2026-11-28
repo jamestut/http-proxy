@@ -120,7 +120,7 @@ Usage:
   %[1]s help              Show this help
 
 Options:
-  -c, --config <path>  JSON configuration file
+  -c, --config <path>  JSON configuration file (comments allowed)
 
 Signals:
   SIGHUP               Reload the configuration
