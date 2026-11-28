@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -14,6 +12,7 @@ import (
 
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 )
@@ -22,7 +21,7 @@ type service struct {
 	path        string
 	current     atomic.Pointer[config]
 	proxyConfig atomic.Pointer[proxy.Config]
-	listener    net.Listener
+	listeners   *listen.Group
 	http        *http.Server
 	log         *logging.Logger
 	mu          sync.Mutex
@@ -50,9 +49,9 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.listener, err = net.Listen("tcp", cfg.listen)
+	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy)}, cfg.listen, s.log)
 	if err != nil {
-		return nil, fmt.Errorf("listen: %w", err)
+		return nil, err
 	}
 	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
 	if cfg.proxy.Certificate != nil {
@@ -63,7 +62,7 @@ func newService(path string) (_ *service, err error) {
 			},
 		}
 	}
-	s.log.Infof("listening on %s (%s)", s.listener.Addr(), scheme(cfg.proxy))
+	s.listeners.LogListening()
 	cfg.proxy.LogWarnings(s.log)
 	return s, nil
 }
@@ -83,9 +82,6 @@ func (s *service) Reload() error {
 		return err
 	}
 	old := s.current.Load()
-	if cfg.listen != old.listen {
-		return configfile.Wrap(s.path, errors.New("listen: changing the listen address requires a restart"))
-	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
@@ -96,26 +92,15 @@ func (s *service) Reload() error {
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	cfg.proxy.LogWarnings(s.log)
+	// Opening the listen addresses is the only step that can fail without
+	// rejecting the reload.
+	listen.ReloadGroups(listen.Change{Group: s.listeners, Listen: cfg.listen})
 	return nil
 }
 
 func (s *service) Serve(ctx context.Context) error {
-	defer s.listener.Close()
-	stopped := make(chan struct{})
-	defer close(stopped)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = s.http.Close()
-		case <-stopped:
-		}
-	}()
-	var err error
-	if s.proxyConfig.Load().Certificate != nil {
-		err = s.http.ServeTLS(s.listener, "", "")
-	} else {
-		err = s.http.Serve(s.listener)
-	}
+	defer s.listeners.Close()
+	err := s.listeners.Serve(ctx, s.http, s.proxyConfig.Load().Certificate != nil)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

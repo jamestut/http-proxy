@@ -1,12 +1,19 @@
 package main
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"http-proxy/internal/listen/listentest"
 )
 
 type logTestEnv struct {
@@ -18,6 +25,10 @@ type logTestEnv struct {
 	key     string
 	clients string
 	agents  string
+	// clientAddrs and agentAddrs are the listen addresses that write puts in
+	// the configuration. They default to clients and agents.
+	clientAddrs []string
+	agentAddrs  []string
 }
 
 func newLogTestEnv(t *testing.T) *logTestEnv {
@@ -37,11 +48,18 @@ func newLogTestEnv(t *testing.T) *logTestEnv {
 // object.
 func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	e.t.Helper()
-	listener := map[string]any{"listen": e.agents, "cert": e.cert, "key": e.key}
+	agentAddrs, clientAddrs := e.agentAddrs, e.clientAddrs
+	if agentAddrs == nil {
+		agentAddrs = []string{e.agents}
+	}
+	if clientAddrs == nil {
+		clientAddrs = []string{e.clients}
+	}
+	listener := map[string]any{"listen": listenObject(e.t, agentAddrs...), "cert": e.cert, "key": e.key}
 	for k, v := range agentListener {
 		listener[k] = v
 	}
-	value := map[string]any{"listen": e.clients, "agent_listener": listener, "log": log, "proxy": map[string]any{}}
+	value := map[string]any{"listen": listenObject(e.t, clientAddrs...), "agent_listener": listener, "log": log, "proxy": map[string]any{}}
 	data, err := json.Marshal(value)
 	if err != nil {
 		e.t.Fatal(err)
@@ -168,9 +186,9 @@ func TestRejectedReloadDoesNotWarn(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.write(nil, map[string]any{"file": e.mainLog})
 	s := e.start()
-	e.write(map[string]any{"ping_idle": "10s", "listen": freeAddress(t)}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": "10s", "listen": []any{}}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err == nil {
-		t.Fatal("changed agent listen address accepted")
+		t.Fatal("empty agent listen list accepted")
 	}
 	e.write(map[string]any{"ping_idle": "bogus"}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err == nil {
@@ -181,5 +199,272 @@ func TestRejectedReloadDoesNotWarn(t *testing.T) {
 	}
 	if s.current.Load().pingIdle == 10*time.Second {
 		t.Error("rejected reload changed the ping setting")
+	}
+}
+
+func TestAgentListenerFailureClosesClientListeners(t *testing.T) {
+	e := newLogTestEnv(t)
+	occupied, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	e.agents = net.JoinHostPort("0.0.0.0", strconv.Itoa(occupied.Addr().(*net.TCPAddr).Port))
+	e.write(nil, map[string]any{"file": e.mainLog})
+	s, err := newService(e.path)
+	if err == nil {
+		s.clientListener.Close()
+		s.agentListener.Close()
+		s.log.Close()
+		t.Fatal("service started with the agent port in use")
+	}
+	if want := "agent_listener.listen[0]: listen tcp4 0.0.0.0:"; !strings.HasPrefix(err.Error(), want) || !strings.Contains(err.Error(), "address already in use") {
+		t.Errorf("error = %v, want prefix %q", err, want)
+	}
+	// The client listener opened first must have been closed again.
+	ln, err := net.Listen("tcp4", e.clients)
+	if err != nil {
+		t.Fatalf("client listener was left open: %v", err)
+	}
+	ln.Close()
+}
+
+// serve runs the service until the test ends, so that its listeners accept
+// connections.
+func (e *logTestEnv) serve(s *service) {
+	e.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	e.t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				e.t.Errorf("Serve: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			e.t.Error("Serve did not return")
+		}
+	})
+}
+
+func localAddr(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) }
+
+// dialClient and dialAgent open the connections that a client and an agent
+// make: plain HTTP and TLS with HTTP/2.
+func dialClient(t *testing.T, address string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func dialAgent(t *testing.T, address string) net.Conn {
+	t.Helper()
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", address, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+// connClosed reads until the peer closes the connection, or fails if that
+// takes longer than a few seconds.
+func connClosed(conn net.Conn) bool {
+	buf := make([]byte, 512)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := conn.Read(buf); err != nil {
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// connAlive reports whether the peer keeps the connection open for a moment.
+func connAlive(conn net.Conn) bool {
+	buf := make([]byte, 512)
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		conn.SetReadDeadline(deadline)
+		if _, err := conn.Read(buf); err != nil {
+			var netErr net.Error
+			return errors.As(err, &netErr) && netErr.Timeout()
+		}
+	}
+	return true
+}
+
+func TestReloadAddsAndRemovesAddressesInBothGroups(t *testing.T) {
+	e := newLogTestEnv(t)
+	ports := listentest.FreePorts(t, 4)
+	c1, c2, a1, a2 := localAddr(ports[0]), localAddr(ports[1]), localAddr(ports[2]), localAddr(ports[3])
+	logObject := map[string]any{"file": e.mainLog}
+	e.clientAddrs, e.agentAddrs = []string{c1}, []string{a1}
+	e.write(nil, logObject)
+	s := e.start()
+	e.serve(s)
+
+	// Adding addresses to both groups leaves the existing connections alone.
+	client1, agent1 := dialClient(t, c1), dialAgent(t, a1)
+	e.clientAddrs, e.agentAddrs = []string{c1, c2}, []string{a1, a2}
+	e.write(nil, logObject)
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		" [info] listening for clients on " + c2 + " (HTTP)\n",
+		" [info] listening for agents on " + a2 + " (HTTPS)\n",
+	} {
+		if !strings.Contains(e.log(), want) {
+			t.Errorf("log lacks %q:\n%s", want, e.log())
+		}
+	}
+	client2, agent2 := dialClient(t, c2), dialAgent(t, a2)
+	if !connAlive(client1) || !connAlive(agent1) {
+		t.Error("a reload that only added addresses closed a connection")
+	}
+
+	// Removing the first address of each group closes its connections only.
+	e.clientAddrs, e.agentAddrs = []string{c2}, []string{a2}
+	e.write(nil, logObject)
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if !connClosed(client1) {
+		t.Error("client connection of the removed address stayed open")
+	}
+	if !connClosed(agent1) {
+		t.Error("agent connection of the removed address stayed open")
+	}
+	if !connAlive(client2) || !connAlive(agent2) {
+		t.Error("a connection on an unchanged address was closed")
+	}
+	for _, want := range []string{
+		" [info] stopped listening for clients on " + c1 + " (HTTP) because it was removed from the config; closed 1 open connection\n",
+		" [info] stopped listening for agents on " + a1 + " (HTTPS) because it was removed from the config; closed 1 open connection\n",
+	} {
+		if !strings.Contains(e.log(), want) {
+			t.Errorf("log lacks %q:\n%s", want, e.log())
+		}
+	}
+	for _, address := range []string{c1, a1} {
+		if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
+			conn.Close()
+			t.Errorf("%s still accepts connections", address)
+		}
+	}
+
+	// An agent address that cannot be opened is logged with its entry, the
+	// reload still applies, and a group without any address is reported.
+	occupied, err := net.Listen("tcp4", a1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	e.clientAddrs, e.agentAddrs = []string{c2}, []string{a1}
+	e.write(map[string]any{"ping_idle": "10s"}, logObject)
+	before := s.current.Load()
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if s.current.Load() == before {
+		t.Error("reload did not replace configuration")
+	}
+	for _, want := range []string{
+		" [error] agent_listener.listen[0]: listen tcp4 " + a1 + ": bind: address already in use\n",
+		" [error] agent_listener.listen: not listening on any address\n",
+	} {
+		if !strings.Contains(e.log(), want) {
+			t.Errorf("log lacks %q:\n%s", want, e.log())
+		}
+	}
+	if strings.Contains(e.log(), "[error] listen") {
+		t.Errorf("client group reported an error:\n%s", e.log())
+	}
+	occupied.Close()
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.agentListener.Addrs(); len(got) != 1 || got[0].String() != a1 {
+		t.Errorf("agent addresses after the retry = %v", got)
+	}
+}
+
+func TestReloadMovesAnAddressBetweenGroups(t *testing.T) {
+	e := newLogTestEnv(t)
+	ports := listentest.FreePorts(t, 3)
+	c1, a1, a2 := localAddr(ports[0]), localAddr(ports[1]), localAddr(ports[2])
+	logObject := map[string]any{"file": e.mainLog}
+	e.clientAddrs, e.agentAddrs = []string{c1}, []string{a1, a2}
+	e.write(nil, logObject)
+	s := e.start()
+	e.serve(s)
+
+	// The agent address moves to the clients and the client address to the
+	// agents in one reload. Both are closed before either is opened.
+	e.clientAddrs, e.agentAddrs = []string{a1}, []string{c1, a2}
+	e.write(nil, logObject)
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(e.log(), "[error]") {
+		t.Errorf("unexpected error:\n%s", e.log())
+	}
+	if got := s.clientListener.Addrs(); len(got) != 1 || got[0].String() != a1 {
+		t.Errorf("client addresses = %v, want only %s", got, a1)
+	}
+	if got := s.agentListener.Addrs(); len(got) != 2 {
+		t.Errorf("agent addresses = %v, want %s and %s", got, c1, a2)
+	}
+	conn := dialClient(t, a1)
+	if !connAlive(conn) {
+		t.Errorf("%s does not keep a client connection open", a1)
+	}
+	agent := dialAgent(t, c1)
+	if !connAlive(agent) {
+		t.Errorf("%s does not keep an agent connection open", c1)
+	}
+}
+
+func TestListenListsMustNotOverlap(t *testing.T) {
+	e := newLogTestEnv(t)
+	ports := listentest.FreePorts(t, 2)
+	c1, a1 := localAddr(ports[0]), localAddr(ports[1])
+	logObject := map[string]any{"file": e.mainLog}
+	e.clientAddrs, e.agentAddrs = []string{c1}, []string{a1}
+	e.write(nil, logObject)
+	s := e.start()
+	e.serve(s)
+	before := s.current.Load()
+
+	// A reload with an address in both lists is rejected, and changes nothing.
+	e.agentAddrs = []string{c1}
+	e.write(map[string]any{"ping_idle": "10s"}, logObject)
+	err := s.Reload()
+	if want := "config " + e.path + ": agent_listener.listen[0]: " + strconv.Quote(c1) + " is already listed in listen"; err == nil || err.Error() != want {
+		t.Errorf("reload error = %v, want %q", err, want)
+	}
+	if got := s.agentListener.Addrs(); s.current.Load() != before || len(got) != 1 || got[0].String() != a1 {
+		t.Errorf("rejected reload changed something: %v", got)
+	}
+
+	// So is the same overlap at startup.
+	if s2, err := newService(e.path); err == nil {
+		s2.clientListener.Close()
+		s2.agentListener.Close()
+		s2.log.Close()
+		t.Fatal("service started with overlapping listen lists")
+	} else if want := "config " + e.path + ": agent_listener.listen[0]: " + strconv.Quote(c1) + " is already listed in listen"; err.Error() != want {
+		t.Errorf("startup error = %v, want %q", err, want)
 	}
 }

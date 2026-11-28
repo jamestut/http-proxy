@@ -8,16 +8,16 @@ import (
 	"http-proxy/internal/proxy"
 )
 
-const defaultListen = "127.0.0.1:8080"
+const defaultPort = 8080
 
 type fileConfig struct {
-	Listen string            `json:"listen"`
-	Log    *logging.Settings `json:"log"`
-	Proxy  json.RawMessage   `json:"proxy"`
+	Listen []configfile.ListenEntry `json:"listen"`
+	Log    *logging.Settings        `json:"log"`
+	Proxy  json.RawMessage          `json:"proxy"`
 }
 
 type config struct {
-	listen string
+	listen configfile.Listen
 	log    logging.Config
 	proxy  *proxy.Config
 }
@@ -39,7 +39,7 @@ func parseConfig(path string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	listen, err := configfile.ListenAddress("listen", raw.Listen, defaultListen)
+	listen, err := configfile.ParseListen("listen", raw.Listen, defaultPort)
 	if err != nil {
 		return nil, err
 	}

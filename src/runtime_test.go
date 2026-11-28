@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -18,11 +20,13 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"http-proxy/internal/control"
+	"http-proxy/internal/listen/listentest"
 )
 
 func runtimeTestDir(t *testing.T) string {
@@ -37,15 +41,11 @@ func runtimeTestDir(t *testing.T) string {
 	return dir
 }
 
+func local(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
+
 func runtimeTestAddress(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	ln.Close()
-	return addr
+	return listentest.FreeAddress(t)
 }
 
 func runtimeWrite(t *testing.T, path, value string) {
@@ -84,8 +84,21 @@ func runtimeCert(t *testing.T, dir, name string) (string, string) {
 	return certPath, keyPath
 }
 
+// runtimeListen returns the "listen" list for "host:port" addresses.
+func runtimeListen(addrs ...string) string {
+	entries := make([]string, len(addrs))
+	for i, addr := range addrs {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			panic(err)
+		}
+		entries[i] = fmt.Sprintf(`{"host":%q,"port":%s}`, host, port)
+	}
+	return "[" + strings.Join(entries, ",") + "]"
+}
+
 func runtimeConfig(addr, proxy string) string {
-	return fmt.Sprintf(`{"listen":%q,"proxy":%s}`, addr, proxy)
+	return fmt.Sprintf(`{"listen":%s,"proxy":%s}`, runtimeListen(addr), proxy)
 }
 
 // runtimeStart starts a service with its control socket, as the run command does.
@@ -129,37 +142,70 @@ func runtimeReload(t *testing.T, path string) error {
 	return control.SendReload(program.Name, path)
 }
 
-func TestRuntimeWildcardListenAndReload(t *testing.T) {
+func TestRuntimeListenDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	runtimeWrite(t, path, `{"proxy":{}}`)
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.listen.Strings(), " "); got != "127.0.0.1:8080 [::1]:8080" || !cfg.listen.Default {
+		t.Errorf("default listen = %s", got)
+	}
+}
+
+func TestRuntimeListenAddresses(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	ipv6, err := net.Listen("tcp6", "[::1]:0")
-	hasIPv6 := err == nil
-	if hasIPv6 {
-		ipv6.Close()
-	}
+	hasIPv6 := listentest.HasIPv6()
 
-	for _, host := range []string{"", "0.0.0.0", "::"} {
-		t.Run("host="+host, func(t *testing.T) {
-			_, port, err := net.SplitHostPort(runtimeTestAddress(t))
-			if err != nil {
-				t.Fatal(err)
+	// Each address listens only for its own address family, so the wildcards
+	// of the two families never conflict and neither one covers the other.
+	for _, tc := range []struct {
+		name  string
+		hosts []string
+		v4    bool
+		v6    bool
+	}{
+		{"loopback", []string{"127.0.0.1", "::1"}, true, true},
+		{"all IPv4", []string{"0.0.0.0"}, true, false},
+		{"all IPv6", []string{"::"}, false, true},
+		{"all", []string{"0.0.0.0", "::"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !hasIPv6 && (tc.v6 || len(tc.hosts) > 1) {
+				t.Skip("IPv6 is not available")
 			}
-			listen := net.JoinHostPort(host, port)
-			runtimeWrite(t, path, runtimeConfig(listen, `{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}}`))
+			port := listentest.FreePort(t)
+			var addrs []string
+			for _, host := range tc.hosts {
+				addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(port)))
+			}
+			runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}}}`, runtimeListen(addrs...)))
 			s := runtimeStart(t, path)
-			for _, client := range []string{"127.0.0.1", "::1"} {
-				if client == "::1" && !hasIPv6 {
+			for _, client := range []struct {
+				host string
+				open bool
+			}{{"127.0.0.1", tc.v4}, {"::1", tc.v6}} {
+				if client.host == "::1" && !hasIPv6 {
 					continue
 				}
-				address := net.JoinHostPort(client, port)
+				address := net.JoinHostPort(client.host, strconv.Itoa(port))
 				transport := &http.Transport{}
 				httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 				resp, err := httpClient.Get("http://" + address + "/")
+				transport.CloseIdleConnections()
+				if !client.open {
+					if err == nil {
+						resp.Body.Close()
+						t.Errorf("%s: connected, but no listener should accept it", address)
+					}
+					continue
+				}
 				if err != nil {
 					t.Fatalf("connect to %s: %v", address, err)
 				}
 				resp.Body.Close()
-				transport.CloseIdleConnections()
 				if resp.StatusCode != http.StatusProxyAuthRequired {
 					t.Errorf("%s: status = %d, want %d", address, resp.StatusCode, http.StatusProxyAuthRequired)
 				}
@@ -176,21 +222,179 @@ func TestRuntimeWildcardListenAndReload(t *testing.T) {
 	}
 }
 
-func TestRuntimeWildcardPortConflict(t *testing.T) {
+func TestRuntimeListenConflict(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	occupied, err := net.Listen("tcp", ":0")
+	occupied, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer occupied.Close()
 	port := occupied.Addr().(*net.TCPAddr).Port
-	runtimeWrite(t, path, runtimeConfig(fmt.Sprintf(":%d", port), `{}`))
+	runtimeWrite(t, path, fmt.Sprintf(`{"listen":[{"host":"0.0.0.0","port":%d}],"proxy":{}}`, port))
 	if s, err := newService(path); err == nil {
-		s.listener.Close()
-		t.Fatal("wildcard listen succeeded with wildcard port occupied")
-	} else if !strings.HasPrefix(err.Error(), "listen: ") {
+		s.listeners.Close()
+		t.Fatal("listen succeeded with its port occupied")
+	} else if !strings.HasPrefix(err.Error(), "listen[0]: listen tcp4 0.0.0.0:") || !strings.Contains(err.Error(), "address already in use") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+// runtimeLoggedConfig returns a configuration that logs to file.
+func runtimeLoggedConfig(file string, addrs ...string) string {
+	return fmt.Sprintf(`{"listen":%s,"log":{"file":%q},"proxy":{}}`, runtimeListen(addrs...), file)
+}
+
+// runtimeConn is a keep-alive connection to the proxy.
+func runtimeConn(t *testing.T, address string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", address, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn, bufio.NewReader(conn)
+}
+
+// runtimeRequest sends a request to the proxy, which answers it with an error
+// status and keeps the connection open, and returns the status.
+func runtimeRequest(conn net.Conn, r *bufio.Reader) (int, error) {
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: proxy.test\r\n\r\n"); err != nil {
+		return 0, err
+	}
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+func runtimeConnClosed(conn net.Conn, r *bufio.Reader) bool {
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err := r.ReadByte()
+	var netErr net.Error
+	return err != nil && !(errors.As(err, &netErr) && netErr.Timeout())
+}
+
+func TestRuntimeReloadAddsAndRemovesListenAddresses(t *testing.T) {
+	dir := runtimeTestDir(t)
+	path := filepath.Join(dir, "config.json")
+	mainLog := filepath.Join(dir, "main.log")
+	ports := listentest.FreePorts(t, 3)
+	a, b, c := local(ports[0]), local(ports[1]), local(ports[2])
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, a))
+	s := runtimeStart(t, path)
+	connA, readerA := runtimeConn(t, a)
+	if _, err := runtimeRequest(connA, readerA); err != nil {
+		t.Fatalf("request on %s: %v", a, err)
+	}
+
+	// Adding an address keeps the connections of the others.
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, a, b))
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, mainLog, " [info] listening on "+b+" (HTTP)\n")
+	connB, readerB := runtimeConn(t, b)
+	if _, err := runtimeRequest(connB, readerB); err != nil {
+		t.Fatalf("request on the added address: %v", err)
+	}
+	if _, err := runtimeRequest(connA, readerA); err != nil {
+		t.Fatalf("connection on the unchanged address: %v", err)
+	}
+
+	// Removing one closes its connections, and the program keeps serving.
+	old := s.current.Load()
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, b))
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	if s.current.Load() == old {
+		t.Fatal("reload did not replace configuration")
+	}
+	if !runtimeConnClosed(connA, readerA) {
+		t.Error("connection of the removed address stayed open")
+	}
+	waitLog(t, mainLog, " [info] stopped listening on "+a+" (HTTP) because it was removed from the config; closed 1 open connection\n")
+	if _, err := runtimeRequest(connB, readerB); err != nil {
+		t.Errorf("connection on the unchanged address: %v", err)
+	}
+	if conn, err := net.DialTimeout("tcp", a, time.Second); err == nil {
+		conn.Close()
+		t.Error("the removed address still accepts connections")
+	}
+
+	// A failed open is logged, the reload still applies, and the next reload
+	// tries again.
+	occupied, err := net.Listen("tcp4", c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, b, c, a))
+	old = s.current.Load()
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatalf("reload with an address in use: %v", err)
+	}
+	if s.current.Load() == old {
+		t.Fatal("reload did not replace configuration")
+	}
+	waitLog(t, mainLog, " [error] listen[1]: listen tcp4 "+c+": bind: address already in use\n")
+	waitLog(t, mainLog, " [info] listening on "+a+" (HTTP)\n")
+	occupied.Close()
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	conn, reader := runtimeConn(t, c)
+	if _, err := runtimeRequest(conn, reader); err != nil {
+		t.Errorf("request on the retried address: %v", err)
+	}
+	if got := strings.Count(readLog(t, mainLog), "[error]"); got != 1 {
+		t.Errorf("%d errors, want 1:\n%s", got, readLog(t, mainLog))
+	}
+}
+
+func TestRuntimeReloadReplacesWildcardAndLogsNoListener(t *testing.T) {
+	dir := runtimeTestDir(t)
+	path := filepath.Join(dir, "config.json")
+	mainLog := filepath.Join(dir, "main.log")
+	ports := listentest.FreePorts(t, 2)
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, fmt.Sprintf("0.0.0.0:%d", ports[0])))
+	runtimeStart(t, path)
+
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, local(ports[0])))
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	conn, reader := runtimeConn(t, local(ports[0]))
+	if _, err := runtimeRequest(conn, reader); err != nil {
+		t.Fatalf("request after replacing 0.0.0.0 with 127.0.0.1: %v", err)
+	}
+	if strings.Contains(readLog(t, mainLog), "[error]") {
+		t.Errorf("unexpected error:\n%s", readLog(t, mainLog))
+	}
+
+	// No address can be opened: the program logs it and keeps running.
+	occupied, err := net.Listen("tcp4", local(ports[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	runtimeWrite(t, path, runtimeLoggedConfig(mainLog, local(ports[1])))
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	waitLog(t, mainLog, " [error] listen: not listening on any address\n")
+	occupied.Close()
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+	conn, reader = runtimeConn(t, local(ports[1]))
+	if _, err := runtimeRequest(conn, reader); err != nil {
+		t.Errorf("request after the retry: %v", err)
 	}
 }
 
@@ -245,13 +449,6 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 	}
 	if r.current.Load() != active {
 		t.Fatal("TLS mode change replaced configuration")
-	}
-	runtimeWrite(t, path, runtimeConfig(runtimeTestAddress(t), `{}`))
-	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": listen: changing the listen address requires a restart" {
-		t.Fatalf("listen change: %v", err)
-	}
-	if r.current.Load() != active {
-		t.Fatal("listen change replaced configuration")
 	}
 	if err := runtimeReload(t, filepath.Join(dir, "other.json")); err == nil || err.Error() != "no running instance uses config "+filepath.Join(dir, "other.json") {
 		t.Fatalf("reload without instance: %v", err)

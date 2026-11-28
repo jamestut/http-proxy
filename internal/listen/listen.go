@@ -1,0 +1,346 @@
+// Package listen opens, serves, and reloads the TCP listeners of a "listen"
+// setting, which lists the addresses to listen on.
+package listen
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+
+	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
+)
+
+// Options describe a group of listeners.
+type Options struct {
+	// Field is the path of the setting in the configuration file, such as
+	// "listen" or "agent_listener.listen".
+	Field string
+	// For names who connects to the listeners, such as "clients". It may be
+	// empty.
+	For string
+	// Scheme is "HTTP" or "HTTPS". It only appears in log lines.
+	Scheme string
+}
+
+// Group is the listeners of one "listen" setting. Its addresses change when
+// the configuration is reloaded.
+type Group struct {
+	opts Options
+	log  *logging.Logger
+	// listen opens one listener. Tests replace it.
+	listen func(network, address string) (net.Listener, error)
+
+	mu        sync.Mutex
+	listeners map[netip.AddrPort]*listener
+	shutdown  bool
+	srv       *http.Server
+	tls       bool
+	serving   bool
+	stopped   bool
+	result    error
+	stop      chan struct{}
+	wg        sync.WaitGroup
+}
+
+// listener is one open address.
+type listener struct {
+	*trackedListener
+	// removed is set, with the group's lock held, before a listener is closed
+	// on purpose, so that its serving loop is not taken for a failure.
+	removed bool
+}
+
+// Open listens on every address of cfg. Each address binds only its own
+// family, so 0.0.0.0 never conflicts with ::. If a listed address fails to
+// open, Open closes the others and returns an error naming the entry, such as
+// "listen[1]: listen tcp4 0.0.0.0:8080: bind: address already in use".
+//
+// When cfg holds the defaults, an address that is unavailable on this machine,
+// such as [::1] without IPv6, is skipped with a warning as long as one listener
+// opens.
+func Open(opts Options, cfg configfile.Listen, log *logging.Logger) (*Group, error) {
+	return open(opts, cfg, log, net.Listen)
+}
+
+func open(opts Options, cfg configfile.Listen, log *logging.Logger, listen func(network, address string) (net.Listener, error)) (*Group, error) {
+	g := &Group{opts: opts, log: log, listen: listen, listeners: map[netip.AddrPort]*listener{}, stop: make(chan struct{})}
+	if err := g.open(cfg); err != nil {
+		g.Close()
+		return nil, err
+	}
+	return g, nil
+}
+
+// open opens the addresses of cfg. A failure to open a listed address, or all
+// of the default addresses, is returned.
+func (g *Group) open(cfg configfile.Listen) error {
+	var skipped []error
+	for i, addr := range cfg.Addrs {
+		if err := g.add(addr); err != nil {
+			if cfg.Default && unavailable(err) {
+				g.warnSkipped(addr, err)
+				skipped = append(skipped, err)
+				continue
+			}
+			return g.entryError(cfg, i, err)
+		}
+	}
+	if len(g.listeners) == 0 {
+		return &unavailableError{field: g.opts.Field, errs: skipped}
+	}
+	return nil
+}
+
+func (g *Group) entryError(cfg configfile.Listen, i int, err error) error {
+	if cfg.Default {
+		return fmt.Errorf("%s: %w", g.opts.Field, err)
+	}
+	return fmt.Errorf("%s[%d]: %w", g.opts.Field, i, err)
+}
+
+func (g *Group) warnSkipped(addr netip.AddrPort, err error) {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		err = opErr.Err
+	}
+	g.log.Warnf("%s: skipping default address %s: %v", g.opts.Field, addr, err)
+}
+
+// add opens addr and records it, with the lock held or before the group is
+// shared.
+func (g *Group) add(addr netip.AddrPort) error {
+	network := "tcp4"
+	if addr.Addr().Is6() {
+		network = "tcp6"
+	}
+	ln, err := g.listen(network, addr.String())
+	if err != nil {
+		return err
+	}
+	l := &listener{trackedListener: newTrackedListener(ln)}
+	g.listeners[addr] = l
+	if g.serving {
+		g.start(l)
+	}
+	return nil
+}
+
+// unavailableError reports that none of the default addresses could be opened.
+// It gives every cause and unwraps to each of them.
+type unavailableError struct {
+	field string
+	errs  []error
+}
+
+func (e *unavailableError) Error() string {
+	messages := make([]string, len(e.errs))
+	for i, err := range e.errs {
+		messages[i] = err.Error()
+	}
+	return e.field + ": " + strings.Join(messages, "; ")
+}
+
+func (e *unavailableError) Unwrap() []error { return e.errs }
+
+// unavailable reports whether err says that the machine cannot listen on the
+// address at all, instead of that something else is using it.
+func unavailable(err error) bool {
+	return errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)
+}
+
+func (g *Group) listening() string {
+	if g.opts.For == "" {
+		return "listening"
+	}
+	return "listening for " + g.opts.For
+}
+
+// Addrs returns the addresses of the open listeners, in order.
+func (g *Group) Addrs() []netip.AddrPort {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.sortedAddrs()
+}
+
+func (g *Group) sortedAddrs() []netip.AddrPort {
+	addrs := make([]netip.AddrPort, 0, len(g.listeners))
+	for addr := range g.listeners {
+		addrs = append(addrs, addr)
+	}
+	slices.SortFunc(addrs, netip.AddrPort.Compare)
+	return addrs
+}
+
+// LogListening logs one info line for each open listener, such as "listening
+// on 127.0.0.1:8080 (HTTP)".
+func (g *Group) LogListening() {
+	for _, addr := range g.Addrs() {
+		g.log.Infof("%s on %s (%s)", g.listening(), addr, g.opts.Scheme)
+	}
+}
+
+// Change is the new listen list of a group, for ReloadGroups.
+type Change struct {
+	Group  *Group
+	Listen configfile.Listen
+}
+
+// Reload makes the open addresses of g match cfg, which must be valid. See
+// ReloadGroups.
+func (g *Group) Reload(cfg configfile.Listen) {
+	ReloadGroups(Change{g, cfg})
+}
+
+// ReloadGroups makes the open addresses of each group match its new listen
+// list, which must be valid. Addresses that are open and in the list keep
+// their listener and connections. The addresses that are open and not in the
+// list are closed first, with their connections, and logged at info. This
+// happens in every group before any group opens an address, so that an address
+// can move from one wildcard to a specific host, or from one group to another.
+// Then the addresses that are not open are opened. A failure to open an
+// address is logged at error and does not stop the others. The next reload
+// tries again, because it compares with the open addresses.
+func ReloadGroups(changes ...Change) {
+	for _, c := range changes {
+		c.Group.closeRemoved(c.Listen)
+	}
+	for _, c := range changes {
+		c.Group.openAdded(c.Listen)
+	}
+}
+
+func (g *Group) closeRemoved(cfg configfile.Listen) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shutdown {
+		return
+	}
+	for _, addr := range g.sortedAddrs() {
+		if slices.Contains(cfg.Addrs, addr) {
+			continue
+		}
+		l := g.listeners[addr]
+		delete(g.listeners, addr)
+		l.removed = true
+		closed := l.closeAll()
+		g.log.Infof("stopped %s on %s (%s) because it was removed from the config; closed %d open %s", g.listening(), addr, g.opts.Scheme, closed, plural(closed, "connection"))
+	}
+}
+
+func (g *Group) openAdded(cfg configfile.Listen) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shutdown {
+		return
+	}
+	for i, addr := range cfg.Addrs {
+		if _, open := g.listeners[addr]; open {
+			continue
+		}
+		if err := g.add(addr); err != nil {
+			if cfg.Default && unavailable(err) {
+				g.warnSkipped(addr, err)
+			} else {
+				g.log.Errorf("%v", g.entryError(cfg, i, err))
+			}
+			continue
+		}
+		g.log.Infof("%s on %s (%s)", g.listening(), addr, g.opts.Scheme)
+	}
+	if len(g.listeners) == 0 {
+		g.log.Errorf("%s: not listening on any address", g.opts.Field)
+	}
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return word
+	}
+	return word + "s"
+}
+
+// Close closes every listener, and stops Reload from opening more. Open
+// connections stay open.
+func (g *Group) Close() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shutdown = true
+	var errs []error
+	for addr, l := range g.listeners {
+		l.removed = true
+		errs = append(errs, l.Close())
+		delete(g.listeners, addr)
+	}
+	return errors.Join(errs...)
+}
+
+// Serve serves srv on every listener, including the ones that Reload opens
+// later, with TLS if tls is true. It returns when ctx is done, when srv is
+// closed, or when a listener stops that was not closed on purpose. Then it
+// closes srv and every listener. The error is http.ErrServerClosed unless a
+// listener failed.
+func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
+	g.mu.Lock()
+	if g.shutdown {
+		g.mu.Unlock()
+		return http.ErrServerClosed
+	}
+	g.srv, g.tls, g.serving = srv, tls, true
+	for _, l := range g.listeners {
+		g.start(l)
+	}
+	g.mu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		g.finish(http.ErrServerClosed)
+	case <-g.stop:
+	}
+	_ = srv.Close()
+	g.Close()
+	g.wg.Wait()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.result
+}
+
+// start serves l with the group's lock held.
+func (g *Group) start(l *listener) {
+	g.wg.Add(1)
+	go func() {
+		defer g.wg.Done()
+		var err error
+		if g.tls {
+			err = g.srv.ServeTLS(l, "", "")
+		} else {
+			err = g.srv.Serve(l)
+		}
+		g.mu.Lock()
+		removed := l.removed
+		g.mu.Unlock()
+		if !removed {
+			g.finish(err)
+		}
+	}()
+}
+
+// finish records why serving ended. The first error that is not
+// http.ErrServerClosed wins.
+func (g *Group) finish(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.stopped {
+		g.stopped, g.result = true, err
+		close(g.stop)
+	} else if errors.Is(g.result, http.ErrServerClosed) && !errors.Is(err, http.ErrServerClosed) {
+		g.result = err
+	}
+}

@@ -18,11 +18,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"http-proxy/internal/listen/listentest"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
@@ -60,12 +62,25 @@ func testCertificate(t *testing.T, dir string) (string, string, *x509.CertPool) 
 
 func freeAddress(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	return listentest.FreeAddress(t)
+}
+
+// listenObject returns the "listen" list for "host:port" addresses.
+func listenObject(t *testing.T, addresses ...string) []any {
+	t.Helper()
+	list := []any{}
+	for _, address := range addresses {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, map[string]any{"host": host, "port": n})
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return list
 }
 
 func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
@@ -87,7 +102,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
 			defaults["ip"] = "edge"
 		}
-		value := map[string]any{"listen": clientAddress, "agent_listener": map[string]any{"listen": agentAddress, "cert": cert, "key": key, "shutdown_timeout": "1s"}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
+		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "cert": cert, "key": key, "shutdown_timeout": "1s"}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -139,10 +154,10 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	agentDone := make(chan error, 1)
 	go func() {
 		agentDone <- reverse.Run(ctx, func() reverse.ClientOptions {
-			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addr().String(), Username: "edge", Password: agentPassword.Load().(string), ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, PingIdle: time.Second, PingTimeout: time.Second, Handler: proxy.NewProxyHandler(&agentCurrent, nil)}
+			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addrs()[0].String(), Username: "edge", Password: agentPassword.Load().(string), ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, PingIdle: time.Second, PingTimeout: time.Second, Handler: proxy.NewProxyHandler(&agentCurrent, nil)}
 		})
 	}()
-	proxyAddress, _ := url.Parse("http://" + r.clientListener.Addr().String())
+	proxyAddress, _ := url.Parse("http://" + r.clientListener.Addrs()[0].String())
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyAddress)}, Timeout: 2 * time.Second}
 	request := func() (string, error) {
 		resp, err := client.Get(backend.URL)
@@ -218,13 +233,9 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		t.Fatal("removed agent did not exit")
 	}
 
-	for _, change := range []struct {
-		listen, agentListen, want string
-	}{
-		{freeAddress(t), agentAddress, "listen: changing the listen address requires a restart"},
-		{clientAddress, freeAddress(t), "agent_listener.listen: changing the listen address requires a restart"},
-	} {
-		value := map[string]any{"listen": change.listen, "agent_listener": map[string]any{"listen": change.agentListen, "cert": cert, "key": key}, "proxy": map[string]any{}}
+	reloadWith := func(listen, agent []any) error {
+		t.Helper()
+		value := map[string]any{"listen": listen, "agent_listener": map[string]any{"listen": agent, "cert": cert, "key": key}, "proxy": map[string]any{}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -232,9 +243,26 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		err = r.Reload()
-		if want := "config " + path + ": " + change.want; err == nil || err.Error() != want {
-			t.Errorf("reload error = %v, want %q", err, want)
-		}
+		return r.Reload()
+	}
+	// Each group adds and removes its own addresses on reload.
+	extraClient, extraAgent := freeAddress(t), freeAddress(t)
+	if err := reloadWith(listenObject(t, clientAddress, extraClient), listenObject(t, agentAddress, extraAgent)); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.clientListener.Addrs()); got != 2 {
+		t.Errorf("client addresses = %v", r.clientListener.Addrs())
+	}
+	if got := len(r.agentListener.Addrs()); got != 2 {
+		t.Errorf("agent addresses = %v", r.agentListener.Addrs())
+	}
+	if err := reloadWith(listenObject(t, extraClient), listenObject(t, agentAddress)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.clientListener.Addrs(); len(got) != 1 || got[0].String() != extraClient {
+		t.Errorf("client addresses = %v, want only %s", got, extraClient)
+	}
+	if got := r.agentListener.Addrs(); len(got) != 1 || got[0].String() != agentAddress {
+		t.Errorf("agent addresses = %v, want only %s", got, agentAddress)
 	}
 }

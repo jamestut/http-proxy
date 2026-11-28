@@ -12,29 +12,29 @@ import (
 )
 
 const (
-	defaultListen      = "127.0.0.1:8080"
-	defaultAgentListen = "127.0.0.1:8443"
+	defaultPort      = 8080
+	defaultAgentPort = 8443
 )
 
 type agentListenerConfig struct {
-	Listen          string `json:"listen"`
-	Cert            string `json:"cert"`
-	Key             string `json:"key"`
-	ShutdownTimeout string `json:"shutdown_timeout"`
-	PingIdle        string `json:"ping_idle"`
-	PingTimeout     string `json:"ping_timeout"`
+	Listen          []configfile.ListenEntry `json:"listen"`
+	Cert            string                   `json:"cert"`
+	Key             string                   `json:"key"`
+	ShutdownTimeout string                   `json:"shutdown_timeout"`
+	PingIdle        string                   `json:"ping_idle"`
+	PingTimeout     string                   `json:"ping_timeout"`
 }
 
 type fileConfig struct {
-	Listen        string               `json:"listen"`
-	AgentListener *agentListenerConfig `json:"agent_listener"`
-	Log           *logging.Settings    `json:"log"`
-	Proxy         json.RawMessage      `json:"proxy"`
+	Listen        []configfile.ListenEntry `json:"listen"`
+	AgentListener *agentListenerConfig     `json:"agent_listener"`
+	Log           *logging.Settings        `json:"log"`
+	Proxy         json.RawMessage          `json:"proxy"`
 }
 
 type config struct {
-	listen      string
-	agentListen string
+	listen      configfile.Listen
+	agentListen configfile.Listen
 	certificate *tls.Certificate
 	shutdown    time.Duration
 	pingIdle    time.Duration
@@ -61,14 +61,17 @@ func parseConfig(path string) (*config, error) {
 	if cfg.log, err = logging.Parse(raw.Log, path); err != nil {
 		return nil, err
 	}
-	if cfg.listen, err = configfile.ListenAddress("listen", raw.Listen, defaultListen); err != nil {
+	if cfg.listen, err = configfile.ParseListen("listen", raw.Listen, defaultPort); err != nil {
 		return nil, err
 	}
 	agent := raw.AgentListener
 	if agent == nil {
 		return nil, errors.New("agent_listener: is required")
 	}
-	if cfg.agentListen, err = configfile.ListenAddress("agent_listener.listen", agent.Listen, defaultAgentListen); err != nil {
+	if cfg.agentListen, err = configfile.ParseListen("agent_listener.listen", agent.Listen, defaultAgentPort); err != nil {
+		return nil, err
+	}
+	if err = configfile.CheckListenOverlap("listen", cfg.listen, "agent_listener.listen", cfg.agentListen); err != nil {
 		return nil, err
 	}
 	if agent.Cert == "" {

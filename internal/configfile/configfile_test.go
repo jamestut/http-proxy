@@ -65,26 +65,6 @@ func TestKey(t *testing.T) {
 	}
 }
 
-func TestListenAddress(t *testing.T) {
-	for _, tc := range []struct{ value, want string }{
-		{"", "127.0.0.1:8080"},
-		{":8080", ":8080"},
-		{"0.0.0.0:80", "0.0.0.0:80"},
-		{"[0:0:0:0:0:0:0:1]:80", "[::1]:80"},
-		{"localhost:80", "localhost:80"},
-	} {
-		got, err := ListenAddress("listen", tc.value, "127.0.0.1:8080")
-		if err != nil || got != tc.want {
-			t.Errorf("ListenAddress(%q) = %q, %v, want %q", tc.value, got, err, tc.want)
-		}
-	}
-	for _, value := range []string{"127.0.0.1", "::1:80", "host:0", "host:65536", "host:http"} {
-		if _, err := ListenAddress("listen", value, ""); err == nil || !strings.HasPrefix(err.Error(), "listen: ") {
-			t.Errorf("ListenAddress(%q) error = %v", value, err)
-		}
-	}
-}
-
 func TestDuration(t *testing.T) {
 	if d, err := Duration("x", "", time.Second); err != nil || d != time.Second {
 		t.Errorf("default = %v, %v", d, err)

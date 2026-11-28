@@ -1,5 +1,5 @@
 // Package configfile implements the JSON configuration rules shared by all
-// programs: strict decoding, error wording, durations, listen addresses, and
+// programs: strict decoding, error wording, durations, listen settings, and
 // paths relative to the configuration file.
 package configfile
 
@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -205,27 +203,6 @@ func Duration(field, value string, fallback time.Duration) (time.Duration, error
 		return 0, fmt.Errorf("%s: must be a positive duration such as \"5s\", not %q", field, value)
 	}
 	return d, nil
-}
-
-// ListenAddress validates an optional "host:port" listen address and returns
-// its canonical form. An empty host listens on all interfaces. An empty value
-// selects fallback.
-func ListenAddress(field, value, fallback string) (string, error) {
-	if value == "" {
-		value = fallback
-	}
-	host, port, err := net.SplitHostPort(value)
-	if err != nil {
-		return "", fmt.Errorf("%s: must be \"host:port\", such as \"127.0.0.1:8080\" or \":8080\" for all interfaces, not %q", field, value)
-	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
-		return "", fmt.Errorf("%s: port must be a number from 1 to 65535, not %q", field, port)
-	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.String()
-	}
-	return net.JoinHostPort(host, strconv.Itoa(n)), nil
 }
 
 // Resolve returns path relative to the directory of the configuration file at

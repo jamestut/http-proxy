@@ -15,10 +15,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"http-proxy/internal/listen/listentest"
 )
 
 // TestLogConfigErrors checks that all programs reject the same invalid log
@@ -49,14 +52,27 @@ func TestLogConfigErrors(t *testing.T) {
 	}
 }
 
+// listenObject returns the "listen" list for "host:port" addresses.
+func listenObject(t *testing.T, addresses ...string) []any {
+	t.Helper()
+	list := []any{}
+	for _, address := range addresses {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, map[string]any{"host": host, "port": n})
+	}
+	return list
+}
+
 func freeAddress(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return listentest.FreeAddress(t)
 }
 
 func writeCertificate(t *testing.T, dir string) (cert, key string) {
@@ -101,10 +117,10 @@ func TestLogFilesAndReload(t *testing.T) {
 	// What each program needs besides the log object.
 	configs := map[string]func(log map[string]any) map[string]any{
 		"http-proxy": func(log map[string]any) map[string]any {
-			return map[string]any{"listen": freeAddress(t), "log": log, "proxy": map[string]any{}}
+			return map[string]any{"listen": listenObject(t, freeAddress(t)), "log": log, "proxy": map[string]any{}}
 		},
 		"reverse-proxy": func(log map[string]any) map[string]any {
-			return map[string]any{"listen": freeAddress(t), "log": log, "agent_listener": map[string]any{"listen": freeAddress(t), "cert": cert, "key": key}, "proxy": map[string]any{}}
+			return map[string]any{"listen": listenObject(t, freeAddress(t)), "log": log, "agent_listener": map[string]any{"listen": listenObject(t, freeAddress(t)), "cert": cert, "key": key}, "proxy": map[string]any{}}
 		},
 		"agent": func(log map[string]any) map[string]any {
 			return map[string]any{"log": log, "agent": map[string]any{"address": "https://" + freeAddress(t), "auth": map[string]any{"type": "basic", "username": "agent1", "password": "secret"}}, "proxy": map[string]any{}}

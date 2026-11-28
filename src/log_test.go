@@ -14,7 +14,7 @@ import (
 )
 
 func logConfig(addr, log string) string {
-	return fmt.Sprintf(`{"listen":%q,"log":%s,"proxy":{}}`, addr, log)
+	return fmt.Sprintf(`{"listen":%s,"log":%s,"proxy":{}}`, runtimeListen(addr), log)
 }
 
 func readLog(t *testing.T, path string) string {
@@ -106,11 +106,11 @@ func TestRuntimeLogReload(t *testing.T) {
 
 	// Moving a log file is rejected, and nothing else in the file applies.
 	active := r.current.Load()
-	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%q,"log":{"level":"error","file":%q},"proxy":{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}}`, addr, filepath.Join(dir, "moved.log")))
+	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"level":"error","file":%q},"proxy":{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}}`, runtimeListen(addr), filepath.Join(dir, "moved.log")))
 	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": log.file: changing the log file requires a restart" {
 		t.Fatalf("log.file change: %v", err)
 	}
-	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%q,"log":{"level":"error","file":%q,"access":{"file":%q}},"proxy":{}}`, addr, mainLog, filepath.Join(dir, "moved.log")))
+	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"level":"error","file":%q,"access":{"file":%q}},"proxy":{}}`, runtimeListen(addr), mainLog, filepath.Join(dir, "moved.log")))
 	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": log.access.file: changing the access log file requires a restart" {
 		t.Fatalf("log.access.file change: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestRuntimeStdlibServerErrorsAreDebug(t *testing.T) {
 	addr := runtimeTestAddress(t)
 	cert, key := runtimeCert(t, dir, "server")
 	config := func(level string) string {
-		return fmt.Sprintf(`{"listen":%q,"log":{"level":%q,"file":%q},"proxy":{"tls":{"cert":%q,"key":%q}}}`, addr, level, mainLog, cert, key)
+		return fmt.Sprintf(`{"listen":%s,"log":{"level":%q,"file":%q},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), level, mainLog, cert, key)
 	}
 	runtimeWrite(t, path, config("info"))
 	runtimeStart(t, path)

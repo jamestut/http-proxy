@@ -32,7 +32,7 @@ cp examples/config.example.json config.json
 
 Edit `config.json`:
 
-- `listen` is the `host:port` that clients connect to. Use `:8080` to accept connections on all interfaces.
+- `listen` is the list of addresses that clients connect to. By default the proxy accepts connections only from the same machine. To accept connections from other machines, see [Listen addresses](#listen-addresses).
 - `proxy.auth` lists the users allowed to use the proxy. Replace the example password, or remove the section to allow anyone who can connect.
 - `proxy.upstreams` names the proxies that traffic can go through. Replace the example address and credentials.
 
@@ -44,7 +44,7 @@ To connect to every destination directly, remove `upstreams`, `defaults`, and `d
 ./http-proxy run -c config.json
 ```
 
-The proxy logs the address it listens on. It runs in the foreground until you press Ctrl+C or send `SIGTERM`.
+The proxy logs each address it listens on. It runs in the foreground until you press Ctrl+C or send `SIGTERM`.
 
 ### 4. Verify
 
@@ -90,8 +90,8 @@ For an IP address, use `subjectAltName=IP:<address>`. Keep the key on the revers
 cp examples/reverse-proxy.example.json reverse-proxy.json
 ```
 
-- `listen` is the address for proxy clients.
-- `agent_listener` sets the address that agents connect to, and the certificate and key.
+- `listen` is the list of addresses for proxy clients.
+- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and the certificate and key. The example accepts agents on all IPv4 and IPv6 addresses. See [Listen addresses](#listen-addresses).
 - `proxy.auth` lists the client users.
 - Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
 - `proxy.defaults` and the routing rules decide which destinations go to which agent.
@@ -172,16 +172,17 @@ Main log lines have a timestamp, a level, and a message:
 
 ```text
 2026-11-28T10:15:02.123+07:00 [info] listening on 127.0.0.1:8080 (HTTP)
+2026-11-28T10:15:02.123+07:00 [info] listening on [::1]:8080 (HTTP)
 2026-11-28T10:15:02.124+07:00 [warn] proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted
 2026-11-28T10:15:11.020+07:00 [warn] request failed: 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 route=direct error="dial tcp 10.0.0.5:80: i/o timeout"
-2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: listen: changing the listen address requires a restart
+2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
 ```
 
 | Level | What it covers |
 | --- | --- |
-| `error` | A failed reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
-| `warn` | Insecure settings, failed agent logins, a lost or failed agent connection, and failed proxy requests. |
-| `info` | Listening addresses, agent connections, reloads, and shutdown. |
+| `error` | A failed reload, a listen address that cannot be opened during a reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
+| `warn` | Insecure settings, default listen addresses that are skipped, failed agent logins, a lost or failed agent connection, and failed proxy requests. |
+| `info` | Each listening address, addresses that stop listening, agent connections, reloads, and shutdown. |
 | `debug` | Detail for diagnosing problems, such as TLS handshake errors from clients and tunnels through an agent. |
 
 A failed proxy request is always logged as a warning with its error, even when the access log is off. A request that the client abandoned is not a failure, so it appears only in the access log.
@@ -221,7 +222,7 @@ The tables show what happens to each setting when you reload:
 - **Restart**: restart the program to make the change.
 - **Next connection**: used by connections made after the reload. Connections that are already open keep the old value.
 
-Listen addresses are compared as text, so changing `:8080` to `0.0.0.0:8080` is rejected even though both listen on all interfaces.
+Listen addresses change on reload without a restart. See [Changing addresses on reload](#changing-addresses-on-reload).
 
 The `log` keys behave the same in all three programs:
 
@@ -234,7 +235,7 @@ The `log` keys behave the same in all three programs:
 
 | Key | On reload |
 | --- | --- |
-| `listen` | Restart. |
+| `listen` | Applies. Added addresses open, and removed addresses close with their connections. See [Changing addresses on reload](#changing-addresses-on-reload). |
 | `proxy.tls` added or removed | Restart. |
 | `proxy.tls.cert`, `proxy.tls.key` | Next connection. New TLS handshakes use the new certificate. |
 | `proxy.auth`, `proxy.upstreams`, `proxy.defaults`, `proxy.ip`, `proxy.domain` | Applies to new requests. |
@@ -243,7 +244,7 @@ The `log` keys behave the same in all three programs:
 
 | Key | On reload |
 | --- | --- |
-| `listen`, `agent_listener.listen` | Restart. |
+| `listen`, `agent_listener.listen` | Applies. Added addresses open, and removed addresses close with their connections. An agent connected through a removed address disconnects. See [Changing addresses on reload](#changing-addresses-on-reload). |
 | `proxy.tls` added or removed | Restart. |
 | `proxy.tls.cert`, `proxy.tls.key` | Next connection. New client TLS handshakes use the new certificate. |
 | `agent_listener.cert`, `agent_listener.key` | Next connection. Agents that connect after the reload see the new certificate. |
@@ -270,12 +271,53 @@ Each program reads one JSON object. Unknown keys are rejected. The `proxy` objec
 
 ### Listen addresses
 
-Write addresses as `host:port`, with brackets around IPv6 addresses, such as `[::1]:8080`. An empty host listens on all interfaces. So do `0.0.0.0` and `[::]`, which normally accept both IPv4 and IPv6.
+`listen` is the list of addresses that clients connect to. In `reverse-proxy`, `agent_listener.listen` is the list that agents connect to. Both work the same way. Each entry has a `host` and a `port`, and both are required:
 
-| Key | Program | Default |
-| --- | --- | --- |
-| `listen` | `http-proxy`, `reverse-proxy` | `127.0.0.1:8080` |
-| `agent_listener.listen` | `reverse-proxy` | `127.0.0.1:8443` |
+```json
+"listen": [
+  {"host": "127.0.0.1", "port": 8080},
+  {"host": "::1", "port": 8080}
+]
+```
+
+`host` is an IP address, not a host name such as `localhost`. `port` is a number from 1 to 65535. Each address can have its own port. An empty list, a repeated address, and a specific address next to the catch-all address of its family on the same port are rejected.
+
+In `reverse-proxy`, `listen` and `agent_listener.listen` must not share an address, or overlap in the same way. The default addresses of a list that you leave out count too, so `127.0.0.1` on port `8443` in `listen` is rejected when `agent_listener.listen` is not set. The program checks this at startup and on reload.
+
+If you leave the key out, the program listens on `127.0.0.1` and `::1`, so that only the same machine can connect. The default port is `8080` for `listen` and `8443` for `agent_listener.listen`.
+
+#### IPv4 and IPv6
+
+**Each address listens for its own IP family only.** An IPv4 address accepts no IPv6 connections, and an IPv6 address accepts no IPv4 connections. One entry never covers both. To accept connections on both, list an IPv4 entry and an IPv6 entry.
+
+To listen on every address of both families, list the two catch-all addresses:
+
+```json
+"listen": [
+  {"host": "0.0.0.0", "port": 8080},
+  {"host": "::", "port": 8080}
+]
+```
+
+#### Startup
+
+The program logs one `info` line for each address it opens, such as `listening on 127.0.0.1:8080 (HTTP)`. In `reverse-proxy`, the lines say `listening for clients` and `listening for agents`.
+
+If you leave the key out and the machine cannot use one of the default addresses, for example because it has no IPv6, the program skips that address and logs a `warn`, such as `listen: skipping default address [::1]:8080: bind: cannot assign requested address`. If none of the defaults is usable, the program does not start.
+
+An address that you list is never skipped. If one cannot be opened, for example because another program uses its port, the program does not start.
+
+#### Changing addresses on reload
+
+[Reloading](#reload-configuration) applies changes to `listen` and `agent_listener.listen` without a restart. The reload first checks the whole configuration, and an invalid one changes nothing. Then:
+
+1. Addresses that are open and still in the configuration keep their connections.
+2. Addresses that you removed stop listening, and their open connections are closed. Each is logged at `info`, such as `stopped listening on 127.0.0.1:8080 (HTTP) because it was removed from the config; closed 2 open connections`. An agent that connected through a removed address disconnects and keeps retrying.
+3. Addresses that you added open. An address can move from `listen` to `agent_listener.listen`, or the other way, in one reload.
+
+An added address that cannot be opened is logged at `error`, such as `listen[1]: listen tcp4 0.0.0.0:8080: bind: address already in use`. The rest of the reload still applies, and the `reload` command still succeeds, so check the log after a reload that adds an address. The next reload tries again to open every address in the configuration that is not open, including default addresses that were skipped.
+
+If no address is open, the program logs the `error` `listen: not listening on any address` and keeps running, so that a later reload can fix it. Switching the client listener between HTTP and HTTPS with `proxy.tls` still needs a restart.
 
 ### Credentials
 

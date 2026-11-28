@@ -5,8 +5,6 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"errors"
-	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -15,6 +13,7 @@ import (
 
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
@@ -38,8 +37,8 @@ type service struct {
 	reverse        *reverse.Server
 	clientHTTP     *http.Server
 	agentHTTP      *http.Server
-	clientListener net.Listener
-	agentListener  net.Listener
+	clientListener *listen.Group
+	agentListener  *listen.Group
 	log            *logging.Logger
 	mu             sync.Mutex
 }
@@ -66,19 +65,28 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.clientListener, err = net.Listen("tcp", cfg.listen)
+	clientScheme := "HTTP"
+	if cfg.proxy.Certificate != nil {
+		clientScheme = "HTTPS"
+	}
+	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme}, cfg.listen, s.log)
 	if err != nil {
-		return nil, fmt.Errorf("listen: %w", err)
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
 			s.clientListener.Close()
 		}
 	}()
-	s.agentListener, err = net.Listen("tcp", cfg.agentListen)
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: "HTTPS"}, cfg.agentListen, s.log)
 	if err != nil {
-		return nil, fmt.Errorf("agent_listener.listen: %w", err)
+		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			s.agentListener.Close()
+		}
+	}()
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
 	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
@@ -86,12 +94,8 @@ func newService(path string) (_ *service, err error) {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
 	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog(), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}}
-	clientScheme := "HTTP"
-	if cfg.proxy.Certificate != nil {
-		clientScheme = "HTTPS"
-	}
-	s.log.Infof("listening for clients on %s (%s)", s.clientListener.Addr(), clientScheme)
-	s.log.Infof("listening for agents on %s (HTTPS)", s.agentListener.Addr())
+	s.clientListener.LogListening()
+	s.agentListener.LogListening()
 	cfg.proxy.LogWarnings(s.log)
 	return s, nil
 }
@@ -114,12 +118,6 @@ func (s *service) Reload() error {
 		return err
 	}
 	old := s.current.Load()
-	if cfg.listen != old.listen {
-		return configfile.Wrap(s.path, errors.New("listen: changing the listen address requires a restart"))
-	}
-	if cfg.agentListen != old.agentListen {
-		return configfile.Wrap(s.path, errors.New("agent_listener.listen: changing the listen address requires a restart"))
-	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
@@ -141,6 +139,12 @@ func (s *service) Reload() error {
 	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
 	s.warnAgentListenerChanges(old, cfg)
 	cfg.proxy.LogWarnings(s.log)
+	// Opening the listen addresses is the only step that can fail without
+	// rejecting the reload.
+	listen.ReloadGroups(
+		listen.Change{Group: s.clientListener, Listen: cfg.listen},
+		listen.Change{Group: s.agentListener, Listen: cfg.agentListen},
+	)
 	return nil
 }
 
@@ -158,25 +162,26 @@ func (s *service) warnAgentListenerChanges(old, cfg *config) {
 }
 
 func (s *service) Serve(ctx context.Context) error {
-	defer s.clientListener.Close()
-	defer s.agentListener.Close()
 	defer s.reverse.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errs := make(chan error, 2)
 	go func() {
-		if s.proxyConfig.Load().Certificate != nil {
-			errs <- s.clientHTTP.ServeTLS(s.clientListener, "", "")
-		} else {
-			errs <- s.clientHTTP.Serve(s.clientListener)
-		}
+		errs <- s.clientListener.Serve(ctx, s.clientHTTP, s.proxyConfig.Load().Certificate != nil)
 	}()
-	go func() { errs <- s.agentHTTP.ServeTLS(s.agentListener, "", "") }()
+	go func() { errs <- s.agentListener.Serve(ctx, s.agentHTTP, true) }()
 	var err error
+	stopped := 0
 	select {
 	case <-ctx.Done():
 	case err = <-errs:
+		stopped++
 	}
-	_ = s.clientHTTP.Close()
-	_ = s.agentHTTP.Close()
+	// Either group stopping, or the shutdown, ends both.
+	cancel()
+	for ; stopped < 2; stopped++ {
+		<-errs
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

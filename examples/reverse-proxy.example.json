@@ -1,7 +1,13 @@
 {
-  "listen": "127.0.0.1:8080",
+  "listen": [
+    {"host": "127.0.0.1", "port": 8080},
+    {"host": "::1", "port": 8080}
+  ],
   "agent_listener": {
-    "listen": "0.0.0.0:8443",
+    "listen": [
+      {"host": "0.0.0.0", "port": 8443},
+      {"host": "::", "port": 8443}
+    ],
     "cert": "agent-server.crt",
     "key": "agent-server.key"
   },
