@@ -2,6 +2,12 @@
 
 This repository has three programs: `http-proxy` (`./src`), `reverse-proxy` (`./cmd/reverse-proxy`), and `agent` (`./cmd/agent`). Users must experience them as one product.
 
+## Project stage
+
+This project is in alpha. Breaking changes to config keys, commands and flags are fine. Drop old names without adding aliases.
+
+Docs, examples and comments describe the current behaviour as if it had always worked that way. Do not write "previously", "changed from", or migration notes.
+
 ## Consistency
 
 - When changing user-facing behaviour in one program, check the other two and apply the change wherever it makes sense.
@@ -15,7 +21,7 @@ This repository has three programs: `http-proxy` (`./src`), `reverse-proxy` (`./
 
 ## Config
 
-- Load files with `internal/configfile`, and use its helpers for listen addresses, durations, relative paths, and field paths in errors.
+- Load files with `internal/configfile`, and use its helpers for listen addresses, time values, relative paths, and field paths in errors.
 - Use `snake_case` keys. The same concept has the same key, shape, default, and validation in every program.
 - Reuse the shared types and validators for credentials, proxy URLs, certificates, and CA files. Credentials go in an `auth` object, never in a URL.
 

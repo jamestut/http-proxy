@@ -51,7 +51,7 @@ The same errors appear when you [reload](reload.md). Then the command is `reload
 ]
 ```
 
-`host` is an IP address, not a host name such as `localhost`. `port` is a number from 1 to 65535. Each address can have its own port. An empty list, a repeated address, and a specific address next to the catch-all address of its family on the same port are rejected.
+`host` is an IP address, not a host name such as `localhost`. `port` is a whole number from 1 to 65535. Each address can have its own port. An empty list, a repeated address, and a specific address next to the catch-all address of its family on the same port are rejected.
 
 In `reverse-proxy`, `listen` and `agent_listener.listen` must not share an address, or overlap in the same way. The default addresses of a list that you leave out count too, so an address in `listen` that is one of the default agent addresses is rejected when `agent_listener.listen` is not set. The program checks this at startup and on reload.
 
@@ -92,6 +92,6 @@ Credentials always go in an `auth` object and never in a URL. A URL with a user 
 
 The programs never log passwords.
 
-## Durations
+## Time values
 
-A duration is a string such as `500ms`, `5s`, or `1m`, and it must be positive. Anything else is rejected with an error such as `must be a positive duration such as "5s", not "soon"`.
+Every time value in the configuration is a whole number of seconds greater than 0, written as a JSON number, such as `30`. Anything else is rejected with an error such as `agent.retry_delay: must be a number of seconds greater than 0, not -1`.

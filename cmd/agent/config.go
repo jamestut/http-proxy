@@ -23,10 +23,10 @@ type rawAgent struct {
 	Auth           *proxy.BasicAuth `json:"auth"`
 	ConnectProxy   *rawConnectProxy `json:"connect_proxy"`
 	CA             *string          `json:"ca"`
-	ConnectTimeout string           `json:"connect_timeout"`
-	RetryDelay     string           `json:"retry_delay"`
-	PingIdle       string           `json:"ping_idle"`
-	PingTimeout    string           `json:"ping_timeout"`
+	ConnectTimeout *int             `json:"connect_timeout"`
+	RetryDelay     *int             `json:"retry_delay"`
+	PingIdle       *int             `json:"ping_idle"`
+	PingTimeout    *int             `json:"ping_timeout"`
 }
 
 type fileConfig struct {
@@ -95,16 +95,17 @@ func parseConfig(path string) (*snapshot, error) {
 		return nil, configfile.At("agent.ca", err)
 	}
 	for _, d := range []struct {
-		field, value string
-		fallback     time.Duration
-		dest         *time.Duration
+		field    string
+		value    *int
+		fallback time.Duration
+		dest     *time.Duration
 	}{
 		{"agent.connect_timeout", a.ConnectTimeout, 30 * time.Second, &opts.ConnectTimeout},
 		{"agent.retry_delay", a.RetryDelay, 5 * time.Second, &opts.RetryDelay},
 		{"agent.ping_idle", a.PingIdle, 30 * time.Second, &opts.PingIdle},
 		{"agent.ping_timeout", a.PingTimeout, 15 * time.Second, &opts.PingTimeout},
 	} {
-		if *d.dest, err = configfile.Duration(d.field, d.value, d.fallback); err != nil {
+		if *d.dest, err = configfile.Seconds(d.field, d.value, d.fallback); err != nil {
 			return nil, err
 		}
 	}

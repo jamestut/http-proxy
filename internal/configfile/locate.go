@@ -98,6 +98,19 @@ func locateValue(decoder *json.Decoder, t reflect.Type, path string) (*memberErr
 			return mismatch()
 		}
 		return nil, nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		number, ok := token.(json.Number)
+		if !ok {
+			return mismatch()
+		}
+		// encoding/json rejects a fraction, an exponent, or a value that
+		// overflows, and reports it only as a number such as "number 1.5".
+		if _, err := strconv.ParseInt(number.String(), 10, t.Bits()); errors.Is(err, strconv.ErrRange) {
+			return &memberError{path: path, err: errors.New("is too large")}, nil
+		} else if err != nil {
+			return &memberError{path: path, err: fmt.Errorf("must be a whole number, not %s", number)}, nil
+		}
+		return nil, nil
 	default:
 		if _, ok := token.(json.Number); !ok {
 			return mismatch()

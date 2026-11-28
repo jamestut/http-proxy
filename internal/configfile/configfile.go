@@ -1,5 +1,5 @@
 // Package configfile implements the JSON configuration rules shared by all
-// programs: strict decoding, error wording, durations, listen settings, and
+// programs: strict decoding, error wording, time values, listen settings, and
 // paths relative to the configuration file.
 //
 // Configuration files are JSON with comments (JSONC): // line comments,
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -303,17 +304,20 @@ func article(value string) string {
 	}
 }
 
-// Duration parses an optional positive duration such as "5s". An empty value
-// selects fallback.
-func Duration(field, value string, fallback time.Duration) (time.Duration, error) {
-	if value == "" {
+// Seconds converts an optional whole number of seconds, such as 30, to a
+// duration. A nil value selects fallback. The value must be greater than 0 and
+// small enough to be a duration.
+func Seconds(field string, value *int, fallback time.Duration) (time.Duration, error) {
+	if value == nil {
 		return fallback, nil
 	}
-	d, err := time.ParseDuration(value)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("%s: must be a positive duration such as \"5s\", not %q", field, value)
+	if *value <= 0 {
+		return 0, fmt.Errorf("%s: must be a number of seconds greater than 0, not %d", field, *value)
 	}
-	return d, nil
+	if int64(*value) > int64(math.MaxInt64/time.Second) {
+		return 0, fmt.Errorf("%s: is too large", field)
+	}
+	return time.Duration(*value) * time.Second, nil
 }
 
 // Resolve returns path relative to the directory of the configuration file at

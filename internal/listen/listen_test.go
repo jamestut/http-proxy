@@ -55,7 +55,7 @@ func listed(t *testing.T, addrs ...string) configfile.Listen {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, err := strconv.ParseFloat(port, 64)
+		n, err := strconv.Atoi(port)
 		if err != nil {
 			t.Fatal(err)
 		}

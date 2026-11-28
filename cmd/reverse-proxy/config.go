@@ -20,9 +20,9 @@ type agentListenerConfig struct {
 	Listen          []configfile.ListenEntry `json:"listen"`
 	Cert            string                   `json:"cert"`
 	Key             string                   `json:"key"`
-	ShutdownTimeout string                   `json:"shutdown_timeout"`
-	PingIdle        string                   `json:"ping_idle"`
-	PingTimeout     string                   `json:"ping_timeout"`
+	ShutdownTimeout *int                     `json:"shutdown_timeout"`
+	PingIdle        *int                     `json:"ping_idle"`
+	PingTimeout     *int                     `json:"ping_timeout"`
 }
 
 type fileConfig struct {
@@ -83,13 +83,13 @@ func parseConfig(path string) (*config, error) {
 	if cfg.certificate, err = proxy.LoadCertificate(configfile.Resolve(path, agent.Cert), configfile.Resolve(path, agent.Key)); err != nil {
 		return nil, configfile.At("agent_listener.cert", err)
 	}
-	if cfg.shutdown, err = configfile.Duration("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
+	if cfg.shutdown, err = configfile.Seconds("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
 		return nil, err
 	}
-	if cfg.pingIdle, err = configfile.Duration("agent_listener.ping_idle", agent.PingIdle, 30*time.Second); err != nil {
+	if cfg.pingIdle, err = configfile.Seconds("agent_listener.ping_idle", agent.PingIdle, 30*time.Second); err != nil {
 		return nil, err
 	}
-	if cfg.pingTimeout, err = configfile.Duration("agent_listener.ping_timeout", agent.PingTimeout, 15*time.Second); err != nil {
+	if cfg.pingTimeout, err = configfile.Seconds("agent_listener.ping_timeout", agent.PingTimeout, 15*time.Second); err != nil {
 		return nil, err
 	}
 	if cfg.proxy, err = proxy.ParseConfig(raw.Proxy, path, proxy.Reverse); err != nil {

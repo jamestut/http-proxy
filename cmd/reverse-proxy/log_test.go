@@ -118,7 +118,7 @@ func TestReloadLogSettingsAndLogFileRejection(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.write(nil, map[string]any{"level": "warn", "file": e.mainLog})
 	s := e.start()
-	e.write(map[string]any{"ping_idle": "10s"}, map[string]any{"level": "info", "file": e.mainLog, "access": map[string]any{"enabled": true}})
+	e.write(map[string]any{"ping_idle": 10}, map[string]any{"level": "info", "file": e.mainLog, "access": map[string]any{"enabled": true}})
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestReloadLogSettingsAndLogFileRejection(t *testing.T) {
 	}
 
 	before := s.current.Load()
-	e.write(map[string]any{"ping_idle": "20s"}, map[string]any{"file": filepath.Join(e.dir, "other.log")})
+	e.write(map[string]any{"ping_idle": 20}, map[string]any{"file": filepath.Join(e.dir, "other.log")})
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": log.file: changing the log file requires a restart" {
 		t.Fatalf("error = %v", err)
 	}
@@ -153,11 +153,11 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatalf("unchanged reload warned:\n%s", e.log())
 	}
 
-	e.write(map[string]any{"ping_idle": "10s"}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	e.write(map[string]any{"ping_idle": "10s", "ping_timeout": "5s"}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert, key, _ := testCertificate(t, otherDir)
-	e.write(map[string]any{"ping_idle": "10s", "ping_timeout": "5s", "shutdown_timeout": "2s", "cert": cert, "key": key}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "cert": cert, "key": key}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestRejectedReloadDoesNotWarn(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.write(nil, map[string]any{"file": e.mainLog})
 	s := e.start()
-	e.write(map[string]any{"ping_idle": "10s", "listen": []any{}}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "listen": []any{}}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err == nil {
 		t.Fatal("empty agent listen list accepted")
 	}
@@ -453,7 +453,7 @@ func TestReloadAddsAndRemovesAddressesInBothGroups(t *testing.T) {
 	}
 	defer occupied.Close()
 	e.clientAddrs, e.agentAddrs = []string{c2}, []string{a1}
-	e.write(map[string]any{"ping_idle": "10s"}, logObject)
+	e.write(map[string]any{"ping_idle": 10}, logObject)
 	before := s.current.Load()
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
@@ -530,7 +530,7 @@ func TestListenListsMustNotOverlap(t *testing.T) {
 
 	// A reload with an address in both lists is rejected, and changes nothing.
 	e.agentAddrs = []string{c1}
-	e.write(map[string]any{"ping_idle": "10s"}, logObject)
+	e.write(map[string]any{"ping_idle": 10}, logObject)
 	err := s.Reload()
 	if want := "config " + e.path + ": agent_listener.listen[0]: " + strconv.Quote(c1) + " is already listed in listen"; err == nil || err.Error() != want {
 		t.Errorf("reload error = %v, want %q", err, want)

@@ -7,8 +7,8 @@
   // Reload: applies. Added addresses open, and removed ones close with their
   // connections. See docs/reload.md#listen-addresses.
   "listen": [
-    // host is an IP address, not a host name such as localhost. port is a number
-    // from 1 to 65535. Both are required in every entry.
+    // host is an IP address, not a host name such as localhost. port is a whole
+    // number from 1 to 65535. Both are required in every entry.
     // Required. Reload: as for listen.
     {"host": "127.0.0.1", "port": 8080},
     {"host": "::1", "port": 8080}
@@ -27,8 +27,8 @@
     // connections, so an agent connected through a removed address disconnects
     // and keeps retrying. See docs/reload.md#listen-addresses.
     "listen": [
-      // host is an IP address, not a host name. port is a number from 1 to 65535.
-      // Both are required in every entry.
+      // host is an IP address, not a host name. port is a whole number from 1 to
+      // 65535. Both are required in every entry.
       // Required. Reload: as for agent_listener.listen.
       {"host": "0.0.0.0", "port": 8443},
       {"host": "::", "port": 8443}
@@ -47,22 +47,22 @@
     // Reload: next connection, as for cert.
     "key": "agent-server.key",
     // Time that an agent has to disconnect after the reverse proxy asks it to
-    // exit, because another agent replaced it or its upstream was removed. A
-    // duration such as 5s. See docs/configuration.md#durations.
-    // Optional. Default: 5s.
+    // exit, because another agent replaced it or its upstream was removed, in
+    // seconds. See docs/configuration.md#time-values.
+    // Optional. Default: 5.
     // Reload: applies to agents that are asked to exit after the reload.
-    "shutdown_timeout": "5s",
+    "shutdown_timeout": 5,
     // Idle time on an agent connection before the reverse proxy checks that the
-    // agent is still there. A duration such as 30s.
-    // Optional. Default: 30s.
+    // agent is still there, in seconds.
+    // Optional. Default: 30.
     // Reload: next connection. Agents that are already connected keep the old
     // value, and the reload logs a warning.
-    "ping_idle": "30s",
+    "ping_idle": 30,
     // Time that the reverse proxy waits for the agent to answer that check
-    // before it closes the connection. A duration such as 15s.
-    // Optional. Default: 15s.
+    // before it closes the connection, in seconds.
+    // Optional. Default: 15.
     // Reload: next connection, as for ping_idle.
-    "ping_timeout": "15s"
+    "ping_timeout": 15
   },
 
   // How and where the program logs. See docs/logging.md.

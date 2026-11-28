@@ -35,7 +35,6 @@ func TestParseListen(t *testing.T) {
 		{`{"listen":[{"host":"0.0.0.0","port":8080},{"host":"127.0.0.1","port":8081}]}`, "0.0.0.0:8080 127.0.0.1:8081", false, 0},
 		{`{"listen":[{"host":"0.0.0.0","port":8080},{"host":"::1","port":8080}]}`, "0.0.0.0:8080 [::1]:8080", false, 0},
 		{`{"listen":[{"host":"127.0.0.1","port":8080},{"host":"127.0.0.1","port":8081}]}`, "127.0.0.1:8080 127.0.0.1:8081", false, 0},
-		{`{"listen":[{"host":"0.0.0.0","port":8080.0}]}`, "0.0.0.0:8080", false, 0},
 	} {
 		l, err := parseListenJSON(t, tc.data, tc.port)
 		if err != nil {
@@ -62,10 +61,12 @@ func TestParseListenErrors(t *testing.T) {
 		{`{"listen":[{"host":"::1","port":1},{"host":"::1"}]}`, "listen[1].port: is required"},
 		{`{"listen":[{"host":1,"port":1}]}`, "listen[0].host: must be a string, not a number"},
 		{`{"listen":[{"host":"::1","port":"8080"}]}`, "listen[0].port: must be a number, not a string"},
-		{`{"listen":[{"host":"::1","port":0}]}`, "listen[0].port: must be a whole number from 1 to 65535, not 0"},
-		{`{"listen":[{"host":"::1","port":65536}]}`, "listen[0].port: must be a whole number from 1 to 65535, not 65536"},
-		{`{"listen":[{"host":"::1","port":-1}]}`, "listen[0].port: must be a whole number from 1 to 65535, not -1"},
-		{`{"listen":[{"host":"::1","port":80.5}]}`, "listen[0].port: must be a whole number from 1 to 65535, not 80.5"},
+		{`{"listen":[{"host":"::1","port":0}]}`, "listen[0].port: must be from 1 to 65535, not 0"},
+		{`{"listen":[{"host":"::1","port":65536}]}`, "listen[0].port: must be from 1 to 65535, not 65536"},
+		{`{"listen":[{"host":"::1","port":-1}]}`, "listen[0].port: must be from 1 to 65535, not -1"},
+		{`{"listen":[{"host":"::1","port":8080.0}]}`, "listen[0].port: must be a whole number, not 8080.0"},
+		{`{"listen":[{"host":"::1","port":99999999999999999999}]}`, "listen[0].port: is too large"},
+		{`{"listen":[{"host":"::1","port":80.5}]}`, "listen[0].port: must be a whole number, not 80.5"},
 		{`{"listen":[{"host":"127.0.0.1","port":1},{"host":"localhost","port":1}]}`, `listen[1].host: must be an IP address such as "127.0.0.1" or "::1", not "localhost"`},
 		{`{"listen":[{"host":"","port":1}]}`, `listen[0].host: must be an IP address such as "127.0.0.1" or "::1", not ""`},
 		{`{"listen":[{"host":"127.0.0.1:8080","port":1}]}`, `listen[0].host: must be an IP address such as "127.0.0.1" or "::1", not "127.0.0.1:8080"`},
@@ -90,7 +91,7 @@ func TestCheckListenOverlap(t *testing.T) {
 		var entries []ListenEntry
 		for _, addr := range addrs {
 			host, port, _ := strings.Cut(addr, "|")
-			p, _ := strconv.ParseFloat(port, 64)
+			p, _ := strconv.Atoi(port)
 			entries = append(entries, ListenEntry{Host: &host, Port: &p})
 		}
 		l, err := ParseListen(field, entries, 1)

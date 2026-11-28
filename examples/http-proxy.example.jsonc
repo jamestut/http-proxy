@@ -6,8 +6,8 @@
   // Reload: applies. Added addresses open, and removed ones close with their
   // connections. See docs/reload.md#listen-addresses.
   "listen": [
-    // host is an IP address, not a host name such as localhost. port is a number
-    // from 1 to 65535. Both are required in every entry.
+    // host is an IP address, not a host name such as localhost. port is a whole
+    // number from 1 to 65535. Both are required in every entry.
     // Required. Reload: as for listen.
     {"host": "127.0.0.1", "port": 8080},
     {"host": "::1", "port": 8080}

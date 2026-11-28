@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"net/http/httptest"
@@ -105,11 +106,15 @@ type reloadEnv struct {
 	address string
 }
 
-func (e *reloadEnv) write(password, address string, agent map[string]string, log string) {
+func (e *reloadEnv) write(password, address string, agent map[string]any, log string) {
 	e.t.Helper()
 	extra := ""
 	for k, v := range agent {
-		extra += fmt.Sprintf(",%q:%q", k, v)
+		value, err := json.Marshal(v)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		extra += fmt.Sprintf(",%q:%s", k, value)
 	}
 	data := fmt.Sprintf(`{"log":%s,"agent":{"address":%q,"ca":%q,"auth":{"type":"basic","username":"agent1","password":%q}%s},"proxy":{}}`, log, address, e.ca, password, extra)
 	if err := os.WriteFile(e.path, []byte(data), 0600); err != nil {
@@ -186,7 +191,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	}
 
 	// Timing settings only apply from the next connection.
-	e.write("one", ts.URL, map[string]string{"connect_timeout": "20s", "ping_idle": "40s", "ping_timeout": "25s", "retry_delay": "9s"}, logObject)
+	e.write("one", ts.URL, map[string]any{"connect_timeout": 20, "ping_idle": 40, "ping_timeout": 25, "retry_delay": 9}, logObject)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +211,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	}
 
 	// Credentials need a new connection to apply.
-	e.write("two", ts.URL, map[string]string{"connect_timeout": "20s", "ping_idle": "40s", "ping_timeout": "25s", "retry_delay": "9s"}, logObject)
+	e.write("two", ts.URL, map[string]any{"connect_timeout": 20, "ping_idle": 40, "ping_timeout": 25, "retry_delay": 9}, logObject)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +219,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	e.waitLog(connected, 2)
 
 	// So does the address, even if it reaches the same server.
-	e.write("two", ts.URL+"/", map[string]string{"connect_timeout": "20s", "ping_idle": "40s", "ping_timeout": "25s", "retry_delay": "9s"}, logObject)
+	e.write("two", ts.URL+"/", map[string]any{"connect_timeout": 20, "ping_idle": 40, "ping_timeout": 25, "retry_delay": 9}, logObject)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +229,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	// A change that needs a reconnect and a timing change reconnects once, and
 	// the timing change applies to the new connection without a warning.
 	warnings := strings.Count(e.logText(), "[warn]")
-	e.write("one", ts.URL+"/", map[string]string{"connect_timeout": "20s", "ping_idle": "50s", "ping_timeout": "25s", "retry_delay": "9s"}, logObject)
+	e.write("one", ts.URL+"/", map[string]any{"connect_timeout": 20, "ping_idle": 50, "ping_timeout": 25, "retry_delay": 9}, logObject)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +246,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": log.file: changing the log file requires a restart" {
 		t.Fatalf("reload error = %v", err)
 	}
-	e.write("two", ts.URL, map[string]string{"ping_idle": "bogus"}, logObject)
+	e.write("two", ts.URL, map[string]any{"ping_idle": "bogus"}, logObject)
 	if err := s.Reload(); err == nil {
 		t.Fatal("invalid reload accepted")
 	}

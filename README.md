@@ -71,7 +71,7 @@ Client credentials are not encrypted on a plain HTTP listener. [Serve clients ov
 ## Documentation
 
 - [Reverse proxy and agent](docs/reverse-proxy.md): set up `reverse-proxy` and `agent`, how agents connect, and how to run them under a service manager.
-- [Configuration](docs/configuration.md): how the configuration file is read, how to read an error, listen addresses, credentials, and durations.
+- [Configuration](docs/configuration.md): how the configuration file is read, how to read an error, listen addresses, credentials, and time values.
 - [Routing](docs/routing.md): choose a route per destination, and set up upstreams.
 - [TLS and certificates](docs/tls.md): serve clients over HTTPS, and trust a private CA.
 - [Logging](docs/logging.md): log levels, the access log, and log rotation.

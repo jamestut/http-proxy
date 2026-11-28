@@ -2,6 +2,8 @@ package configfile
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -68,16 +70,49 @@ func TestKey(t *testing.T) {
 	}
 }
 
-func TestDuration(t *testing.T) {
-	if d, err := Duration("x", "", time.Second); err != nil || d != time.Second {
+func TestSeconds(t *testing.T) {
+	ptr := func(n int) *int { return &n }
+	if d, err := Seconds("x", nil, time.Second); err != nil || d != time.Second {
 		t.Errorf("default = %v, %v", d, err)
 	}
-	if d, err := Duration("x", "1m", time.Second); err != nil || d != time.Minute {
-		t.Errorf("1m = %v, %v", d, err)
+	for _, tc := range []struct {
+		value int
+		want  time.Duration
+	}{
+		{1, time.Second},
+		{90, 90 * time.Second},
+		{int(math.MaxInt64 / time.Second), time.Duration(math.MaxInt64/time.Second) * time.Second},
+	} {
+		if d, err := Seconds("x", ptr(tc.value), time.Hour); err != nil || d != tc.want {
+			t.Errorf("Seconds(%d) = %v, %v; want %v", tc.value, d, err, tc.want)
+		}
 	}
-	for _, value := range []string{"0s", "-1s", "5"} {
-		if _, err := Duration("agent.ping_idle", value, time.Second); err == nil || !strings.HasPrefix(err.Error(), `agent.ping_idle: must be a positive duration such as "5s"`) {
-			t.Errorf("Duration(%q) error = %v", value, err)
+	for _, value := range []int{0, -1} {
+		want := fmt.Sprintf("agent.ping_idle: must be a number of seconds greater than 0, not %d", value)
+		if _, err := Seconds("agent.ping_idle", ptr(value), time.Second); err == nil || err.Error() != want {
+			t.Errorf("Seconds(%d) error = %v, want %q", value, err, want)
+		}
+	}
+	for _, value := range []int{int(math.MaxInt64/time.Second) + 1, math.MaxInt} {
+		if _, err := Seconds("agent.ping_idle", ptr(value), time.Second); err == nil || err.Error() != "agent.ping_idle: is too large" {
+			t.Errorf("Seconds(%d) error = %v, want too large", value, err)
+		}
+	}
+}
+
+func TestDecodeSecondsType(t *testing.T) {
+	type section struct {
+		Delay *int `json:"delay"`
+	}
+	for _, tc := range []struct{ data, want string }{
+		{`{"delay":"30s"}`, "delay: must be a number, not a string"},
+		{`{"delay":1.5}`, "delay: must be a whole number, not 1.5"},
+		{`{"delay":99999999999999999999}`, "delay: is too large"},
+		{`{"delay":true}`, "delay: must be a number, not a boolean"},
+	} {
+		var s section
+		if err := Decode([]byte(tc.data), "", &s); err == nil || err.Error() != tc.want {
+			t.Errorf("%s: error = %v, want %q", tc.data, err, tc.want)
 		}
 	}
 }

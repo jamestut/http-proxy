@@ -12,9 +12,7 @@ import (
 // required.
 type ListenEntry struct {
 	Host *string `json:"host"`
-	// Port is a float so that a fractional value is reported as an invalid
-	// port instead of a type error.
-	Port *float64 `json:"port"`
+	Port *int    `json:"port"`
 }
 
 // Listen is a validated "listen" list: the addresses to listen on.
@@ -63,9 +61,9 @@ func ParseListen(field string, entries []ListenEntry, defaultPort int) (Listen, 
 			return Listen{}, fmt.Errorf("%s.port: is required", at)
 		}
 		port := *entry.Port
-		text := strconv.FormatFloat(port, 'f', -1, 64)
-		if port < 1 || port > 65535 || port != float64(int(port)) {
-			return Listen{}, fmt.Errorf("%s.port: must be a whole number from 1 to 65535, not %s", at, text)
+		text := strconv.Itoa(port)
+		if port < 1 || port > 65535 {
+			return Listen{}, fmt.Errorf("%s.port: must be from 1 to 65535, not %d", at, port)
 		}
 		addrs[i] = netip.AddrPortFrom(host.Unmap(), uint16(port))
 		spelled[i] = net.JoinHostPort(*entry.Host, text)
