@@ -1,52 +1,201 @@
 {
+  // Addresses that proxy clients connect to. Each address accepts connections
+  // for its own IP family only, so list an IPv4 and an IPv6 entry to accept
+  // both. It must not share an address with agent_listener.listen. See
+  // docs/configuration.md#listen-addresses.
+  // Optional. Default: 127.0.0.1 and ::1 on port 8080.
+  // Reload: applies. Added addresses open, and removed ones close with their
+  // connections. See docs/reload.md#listen-addresses.
   "listen": [
+    // host is an IP address, not a host name such as localhost. port is a number
+    // from 1 to 65535. Both are required in every entry.
+    // Required. Reload: as for listen.
     {"host": "127.0.0.1", "port": 8080},
     {"host": "::1", "port": 8080}
   ],
+
+  // Where agents connect, and the certificate they check. See
+  // docs/reverse-proxy.md.
+  // Required.
+  // Reload: see the keys inside.
   "agent_listener": {
+    // Addresses that agents connect to over HTTPS. Each address accepts
+    // connections for its own IP family only. It must not share an address with
+    // listen. See docs/configuration.md#listen-addresses.
+    // Optional. Default: 127.0.0.1 and ::1 on port 8443.
+    // Reload: applies. Added addresses open, and removed ones close with their
+    // connections, so an agent connected through a removed address disconnects
+    // and keeps retrying. See docs/reload.md#listen-addresses.
     "listen": [
+      // host is an IP address, not a host name. port is a number from 1 to 65535.
+      // Both are required in every entry.
+      // Required. Reload: as for agent_listener.listen.
       {"host": "0.0.0.0", "port": 8443},
       {"host": "::", "port": 8443}
     ],
+    // PEM file of the certificate that agents check. It must match the host name
+    // or address in agent.address of each agent. A relative path starts from the
+    // directory of this file. See docs/reverse-proxy.md#2-create-a-certificate.
+    // Required.
+    // Reload: next connection. Agents that connect after the reload see the new
+    // certificate, connected agents keep the old one, and the reload logs a
+    // warning. See docs/reload.md#certificates.
     "cert": "agent-server.crt",
+    // PEM file of the private key for cert. A relative path starts from the
+    // directory of this file.
+    // Required.
+    // Reload: next connection, as for cert.
     "key": "agent-server.key",
+    // Time that an agent has to disconnect after the reverse proxy asks it to
+    // exit, because another agent replaced it or its upstream was removed. A
+    // duration such as 5s. See docs/configuration.md#durations.
+    // Optional. Default: 5s.
+    // Reload: applies to agents that are asked to exit after the reload.
     "shutdown_timeout": "5s",
+    // Idle time on an agent connection before the reverse proxy checks that the
+    // agent is still there. A duration such as 30s.
+    // Optional. Default: 30s.
+    // Reload: next connection. Agents that are already connected keep the old
+    // value, and the reload logs a warning.
     "ping_idle": "30s",
+    // Time that the reverse proxy waits for the agent to answer that check
+    // before it closes the connection. A duration such as 15s.
+    // Optional. Default: 15s.
+    // Reload: next connection, as for ping_idle.
     "ping_timeout": "15s"
   },
+
+  // How and where the program logs. See docs/logging.md.
+  // Optional. Default: level info, both logs on standard error, access log off.
+  // Reload: only level and access.enabled can change. See docs/reload.md#log-files.
   "log": {
+    // Least severe level written to the main log: error, warn, info, or debug.
+    // Optional. Default: info.
+    // Reload: applies.
     "level": "info",
+    // File for the main log. Lines are appended. A relative path starts from
+    // the directory of this file.
+    // Optional. Default: none; the main log goes to standard error.
+    // Reload: restart. A reload that changes it is rejected. Every reload
+    // reopens the file, which is how log rotation works.
     // "file": "reverse-proxy.log",
+    // Settings for the access log, which has one line per proxied request.
+    // Optional. Default: none; the access log is off.
+    // Reload: see the keys inside.
     "access": {
+      // File for the access log. Lines are appended. A relative path starts
+      // from the directory of this file. The file is created at startup even
+      // while the access log is off.
+      // Optional. Default: none; the access log goes to standard error.
+      // Reload: restart. A reload that changes it is rejected. Every reload
+      // reopens the file.
       // "file": "reverse-proxy-access.log",
+      // Write one access log line per request.
+      // Optional. Default: false.
+      // Reload: applies.
       "enabled": false
     }
   },
+
+  // Client credentials, TLS, and routing. See docs/routing.md.
+  // Required, even if it is empty.
+  // Reload: see the keys inside.
   "proxy": {
+    // Certificate and key for serving clients over HTTPS, with HTTP/2. Both are
+    // PEM files and both are required. A relative path starts from the
+    // directory of this file. See docs/tls.md#serving-clients-over-https.
+    // Optional. Default: none; clients connect over plain HTTP.
+    // Reload: restart to add or remove it. A changed cert or key is next
+    // connection: new TLS connections use it, open ones keep the old one, and the
+    // reload logs a warning. See docs/reload.md#certificates.
     // "tls": {"cert": "server.crt", "key": "server.key"},
+
+    // Users allowed to use the proxy. Without it, anyone who can connect can
+    // use the proxy. See docs/configuration.md#credentials.
+    // Optional. Default: none; no client credentials are required.
+    // Reload: applies to new requests.
     "auth": {
+      // Credential type. Only basic is supported.
+      // Required. Reload: applies to new requests.
       "type": "basic",
+      // The users. The list must not be empty.
+      // Required. Reload: applies to new requests.
       "credentials": [
+        // username has only lowercase ASCII letters and digits. password is not
+        // empty and has no control characters. Both are required in every entry.
+        // Required. Reload: applies to new requests.
         {"username": "alice", "password": "example-client-password"}
       ]
     },
+
+    // The agents. Each upstream is one agent, which the reverse proxy finds by
+    // the credentials in auth. Routing keys send traffic to an upstream by its
+    // name. See docs/routing.md#upstreams and docs/reverse-proxy.md.
+    // Optional. Default: none; no agents, so the reverse proxy connects to every
+    // destination directly.
+    // Reload: applies to new requests. Removing or renaming an upstream asks its
+    // agent to exit. Changing its auth disconnects its agent until it logs in
+    // with the new credentials. See docs/reload.md#upstreams-and-their-agents.
     "upstreams": {
+      // The name of an upstream. You choose it.
       "remote": {
+        // Credentials of the agent. They must be unique among the upstreams, and
+        // the agent sets the same values in agent.auth. There is no host here,
+        // because the agent connects to the reverse proxy.
+        // Required.
+        // Reload: applies to new requests, as for upstreams.
         "auth": {
+          // Only basic is supported.
+          // Required. Reload: as for auth.
           "type": "basic",
+          // Lowercase ASCII letters and digits only.
+          // Required. Reload: as for auth.
           "username": "remote",
+          // Not empty, and no control characters.
+          // Required. Reload: as for auth.
           "password": "example-agent-password"
         }
       }
     },
+
+    // Routes for destinations that no rule below matches. Each value is the name
+    // of an upstream, or null. See docs/routing.md#routing-keys.
+    // Optional. Default: none; all three routes are null, so the reverse proxy
+    // connects directly.
+    // Reload: applies to new requests.
     "defaults": {
+      // Route for IP addresses. null means connect directly.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "ip": "remote",
+      // Route for domain names that contain a dot. null means resolve the name
+      // locally and route the addresses by the ip rules.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "domain": "remote",
+      // Route for names without a dot, such as localhost. null means resolve the
+      // name locally and route the addresses by the ip rules, even when domain
+      // is set.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "unqualified_domain": "remote"
     },
+
+    // Routes by destination IP address. Each key is an IPv4 or IPv6 CIDR
+    // prefix, and the longest matching prefix wins. Each value is the name of an
+    // upstream, or null to connect directly.
+    // Optional. Default: none; no rules, so defaults.ip applies.
+    // Reload: applies to new requests.
     "ip": {
       "10.0.0.0/8": "remote"
     },
+
+    // Routes by destination domain name. Each key is a name or a *.name pattern,
+    // and the most specific match wins. Each value is the name of an upstream,
+    // or null. See docs/routing.md#routing-keys.
+    // Optional. Default: none; no rules, so defaults.domain and
+    // defaults.unqualified_domain apply.
+    // Reload: applies to new requests.
     "domain": {
       "*.example.com": "remote"
     }

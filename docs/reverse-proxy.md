@@ -1,0 +1,149 @@
+# Reverse proxy and agent
+
+Use `reverse-proxy` with `agent` when the network that reaches your destinations can only make outgoing connections. Run the `agent` in that network. It connects out to the `reverse-proxy`, which your clients can reach.
+
+Clients send requests to the reverse proxy, which applies its routing rules. For traffic routed to an upstream, the agent registered for that upstream makes the connection. The agent then applies its own routing rules. See [Routing](routing.md).
+
+## Set up
+
+### 1. Download
+
+Download both programs from the [releases page](https://github.com/jamestut/http-proxy/releases), each for the platform that runs it. The asset names are `reverse-proxy-<os>-<arch>.xz` and `agent-<os>-<arch>.xz`, with the same `<os>-<arch>` names as in [Get started](../README.md#1-download). Unpack and prepare them in the same way:
+
+```sh
+xz -d reverse-proxy-linux-x64.xz
+chmod +x reverse-proxy-linux-x64
+mv reverse-proxy-linux-x64 reverse-proxy
+```
+
+### 2. Create a certificate
+
+Agents connect to the reverse proxy over HTTPS, so it needs a certificate that matches the address they use. If you don't have one, create a self-signed certificate. Replace `proxy.example.net` with your host name:
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout agent-server.key -out agent-server.crt \
+  -subj /CN=proxy.example.net \
+  -addext subjectAltName=DNS:proxy.example.net
+```
+
+For an IP address, use `subjectAltName=IP:<address>`. Keep the key on the reverse proxy machine, and copy only the certificate to the agent machine.
+
+### 3. Configure the reverse proxy
+
+Copy [`examples/reverse-proxy.example.jsonc`](../examples/reverse-proxy.example.jsonc) to `reverse-proxy.json`, and edit these keys:
+
+- `listen` is the list of addresses for proxy clients.
+- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and the certificate and key. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
+- `proxy.auth` lists the client users.
+- Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
+- `proxy.defaults` and the routing rules decide which destinations go to which agent.
+
+Replace the example passwords.
+
+### 4. Configure the agent
+
+Copy [`examples/agent.example.jsonc`](../examples/agent.example.jsonc) to `agent.json`, and edit these keys:
+
+- `agent.address` is the HTTPS URL of the agent listener.
+- `agent.auth` must be identical to the `auth` object of one upstream on the reverse proxy.
+- `agent.ca` is needed if the certificate is self-signed or from a private CA. Uncomment it and set it to the certificate file. See [Trusted certificates](tls.md#trusted-certificates).
+- `agent.connect_proxy` is needed only if the agent can reach the reverse proxy through an HTTP proxy only. Uncomment it and set the proxy. Remove its `auth` if that proxy needs none.
+
+The agent applies its own routing rules to the traffic it receives, in the same format as for `http-proxy`. The example has an upstream and a domain rule that you must edit. To connect to every destination directly, remove `upstreams` and `domain` from its `proxy` object. The agent has no clients of its own, so `proxy.auth` and `proxy.tls` are not allowed there.
+
+### 5. Run and verify
+
+Run each program on its machine:
+
+```sh
+./reverse-proxy run -c reverse-proxy.json
+./agent run -c agent.json
+```
+
+The agent logs `connected to ...`, and the reverse proxy logs `agent "remote" connected from ...`. If the agent cannot connect, it logs the reason and retries. See [Agent connection failures](#agent-connection-failures).
+
+On the reverse proxy machine, send a test request:
+
+```sh
+curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I https://example.com/
+```
+
+A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the log says `reverse agent "remote" is not connected`, the agent for that upstream is not connected.
+
+## Agent connections
+
+- Each upstream has one active agent. A new agent with the same credentials replaces the old one, which exits. The old agent's tunnels are closed.
+- Removing an upstream and reloading the reverse proxy also makes its agent exit. Renaming an upstream counts as removing the old name and adding a new one, so the old agent exits and does not come back under the recommended [service manager setup](#run-under-a-service-manager). Start the agent again after you rename an upstream.
+- Changing an upstream's credentials and reloading the reverse proxy disconnects its agent, which keeps retrying. It reconnects once its own `agent.auth` matches. Update the agent right after the reverse proxy, and [reload](reload.md#agent-connection-settings) it.
+- A request routed to an upstream with no connected agent fails. It never falls back to a direct connection.
+
+An agent that exits because it was replaced or removed exits with status `0`, after it logs `the reverse proxy asked this agent to exit`.
+
+## Agent connection failures
+
+When the agent cannot connect, it logs a warning and tries again after `agent.retry_delay`, until it connects or you stop it:
+
+```text
+connection to https://proxy.example.net:8443 failed: <reason>; retrying in 5s
+```
+
+If a connection that worked is lost, the warning says `lost` instead of `failed`, and `reconnecting` instead of `retrying`. The reason after `failed:` tells you what to fix:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `dial tcp <address>: connect: connection refused` or `i/o timeout` | Nothing answers at the address. The reverse proxy is not running, the address or port is wrong, or a firewall blocks it. | Check `agent.address`. Check that the reverse proxy logged `listening for agents on` that port, and that a firewall allows it. |
+| `tls: failed to verify certificate: x509: ...` | The agent does not trust the certificate, the host in `agent.address` is not in it, or it has expired. The text after `x509:` says which, such as `certificate signed by unknown authority`, `certificate is valid for proxy.example.net, not proxy.other.net` for a host name, or `cannot validate certificate for 10.0.0.5 because it doesn't contain any IP SANs` for an IP address that a certificate for names lacks. On macOS it can be a system status code, such as `OSStatus -26276`. | For a self-signed certificate or a private CA, set `agent.ca` to its file. Use a host in `agent.address` that is in the certificate. Make a new certificate if it has expired. |
+| `the reverse proxy rejected the credentials for "<user>" (401 Unauthorized)` | `agent.auth` does not match the `auth` of any upstream. The reverse proxy logs `agent from <address> failed authentication as "<user>"`. | Make `agent.auth` identical to the `auth` of the upstream, including after you change the credentials on the reverse proxy. |
+| `proxy CONNECT: 407 Proxy Authentication Required` | The proxy in `agent.connect_proxy` refused the agent. Another status means that the proxy refused for another reason. | Check `host` and `auth` of `agent.connect_proxy`. |
+| `server did not negotiate HTTP/2` or `registration failed: <status>` | Something answers at the address, but it is not the agent listener of a reverse proxy. | Check that `agent.address` is an address from `agent_listener.listen`. |
+
+A connection that was lost after it worked, with a reason such as `connection closed`, can also be a reload on the reverse proxy that removed the listen address, or changed the credentials. The agent reconnects by itself.
+
+## Run under a service manager
+
+Run both programs under a service manager that starts them at boot and restarts them after a failure. Three settings matter:
+
+- `Restart=on-failure`. Do not use `always`. An agent that another agent replaced, or whose upstream was removed, exits successfully on purpose. With `always`, it would start again, take the connection back, and make the other agent exit.
+- `ExecReload=` runs the `reload` command with the same configuration path as `ExecStart=`. A program is identified by the program name and the absolute path of its file, so write the path in full, in both lines.
+- `reload` must run as the same user and with the same environment as the program. The control socket is in `$XDG_RUNTIME_DIR/http-proxy/` or, when that is not set, in `http-proxy-<UID>/` under the temporary directory. A system service normally has no `XDG_RUNTIME_DIR`, but your login shell does, so a `reload` that you type in a shell can look in another directory than the one the service uses. `systemctl reload` runs `ExecReload=` with the user and environment of the unit, and so finds the socket. See [Control socket](command-line.md#control-socket).
+
+An example unit for the reverse proxy, in `/etc/systemd/system/reverse-proxy.service`:
+
+```ini
+[Unit]
+Description=Reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=http-proxy
+ExecStart=/usr/local/bin/reverse-proxy run -c /etc/http-proxy/reverse-proxy.json
+ExecReload=/usr/local/bin/reverse-proxy reload -c /etc/http-proxy/reverse-proxy.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+An example unit for the agent, in `/etc/systemd/system/agent.service`:
+
+```ini
+[Unit]
+Description=Agent for the reverse proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=http-proxy
+ExecStart=/usr/local/bin/agent run -c /etc/http-proxy/agent.json
+ExecReload=/usr/local/bin/agent reload -c /etc/http-proxy/agent.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+The user must be able to read the configuration file, and the certificate and key files that it names. Enable and start a unit with `systemctl enable --now reverse-proxy`, and reload it after a change to its file with `systemctl reload reverse-proxy`. The programs log to standard error, which the service manager collects, unless the `log` object says otherwise. See [Logging](logging.md).

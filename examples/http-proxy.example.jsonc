@@ -1,44 +1,153 @@
 {
+  // Addresses that clients connect to. Each address accepts connections for its
+  // own IP family only, so list an IPv4 and an IPv6 entry to accept both. See
+  // docs/configuration.md#listen-addresses.
+  // Optional. Default: 127.0.0.1 and ::1 on port 8080.
+  // Reload: applies. Added addresses open, and removed ones close with their
+  // connections. See docs/reload.md#listen-addresses.
   "listen": [
+    // host is an IP address, not a host name such as localhost. port is a number
+    // from 1 to 65535. Both are required in every entry.
+    // Required. Reload: as for listen.
     {"host": "127.0.0.1", "port": 8080},
     {"host": "::1", "port": 8080}
   ],
+
+  // How and where the program logs. See docs/logging.md.
+  // Optional. Default: level info, both logs on standard error, access log off.
+  // Reload: only level and access.enabled can change. See docs/reload.md#log-files.
   "log": {
+    // Least severe level written to the main log: error, warn, info, or debug.
+    // Optional. Default: info.
+    // Reload: applies.
     "level": "info",
+    // File for the main log. Lines are appended. A relative path starts from
+    // the directory of this file.
+    // Optional. Default: none; the main log goes to standard error.
+    // Reload: restart. A reload that changes it is rejected. Every reload
+    // reopens the file, which is how log rotation works.
     // "file": "http-proxy.log",
+    // Settings for the access log, which has one line per proxied request.
+    // Optional. Default: none; the access log is off.
+    // Reload: see the keys inside.
     "access": {
+      // File for the access log. Lines are appended. A relative path starts
+      // from the directory of this file. The file is created at startup even
+      // while the access log is off.
+      // Optional. Default: none; the access log goes to standard error.
+      // Reload: restart. A reload that changes it is rejected. Every reload
+      // reopens the file.
       // "file": "http-proxy-access.log",
+      // Write one access log line per request.
+      // Optional. Default: false.
+      // Reload: applies.
       "enabled": false
     }
   },
+
+  // Client credentials, TLS, and routing. See docs/routing.md.
+  // Required, even if it is empty.
+  // Reload: see the keys inside.
   "proxy": {
+    // Certificate and key for serving clients over HTTPS, with HTTP/2. Both are
+    // PEM files and both are required. A relative path starts from the
+    // directory of this file. See docs/tls.md#serving-clients-over-https.
+    // Optional. Default: none; clients connect over plain HTTP.
+    // Reload: restart to add or remove it. A changed cert or key is next
+    // connection: new TLS connections use it, open ones keep the old one, and the
+    // reload logs a warning. See docs/reload.md#certificates.
     // "tls": {"cert": "server.crt", "key": "server.key"},
+
+    // Users allowed to use the proxy. Without it, anyone who can connect can
+    // use the proxy. See docs/configuration.md#credentials.
+    // Optional. Default: none; no client credentials are required.
+    // Reload: applies to new requests.
     "auth": {
+      // Credential type. Only basic is supported.
+      // Required. Reload: applies to new requests.
       "type": "basic",
+      // The users. The list must not be empty.
+      // Required. Reload: applies to new requests.
       "credentials": [
+        // username has only lowercase ASCII letters and digits. password is not
+        // empty and has no control characters. Both are required in every entry.
+        // Required. Reload: applies to new requests.
         {"username": "alice", "password": "example-password"}
       ]
     },
+
+    // Proxies that traffic can go through, by name. Each must support CONNECT.
+    // The routing keys below use the names. See docs/routing.md#upstreams.
+    // Optional. Default: none; no upstreams, so every destination is direct.
+    // Reload: applies to new requests. Open tunnels keep running.
     "upstreams": {
+      // The name of an upstream. You choose it.
       "office": {
+        // URL of the upstream: http:// or https://, with a host and optional
+        // port, and no credentials, path, or query.
+        // Required. Reload: applies to new requests.
         "host": "https://proxy.example.net:8443",
+        // PEM file of the CA that signed the certificate of an https:// host. It
+        // adds to the system's trusted CAs. A relative path starts from the
+        // directory of this file. See docs/tls.md#trusted-certificates.
+        // Optional. Default: none; only the system's CAs are trusted.
+        // Reload: applies to new requests.
         // "ca": "office-ca.crt",
+        // Credentials sent to the upstream, which are never part of the URL.
+        // Optional. Default: none; no credentials are sent.
+        // Reload: applies to new requests.
         "auth": {
+          // Only basic is supported.
+          // Required. Reload: applies to new requests.
           "type": "basic",
+          // Lowercase ASCII letters and digits only.
+          // Required. Reload: applies to new requests.
           "username": "proxyuser",
+          // Not empty, and no control characters.
+          // Required. Reload: applies to new requests.
           "password": "upstream-password"
         }
       }
     },
+
+    // Routes for destinations that no rule below matches. Each value is the name
+    // of an upstream, or null. See docs/routing.md#routing-keys.
+    // Optional. Default: none; all three routes are null.
+    // Reload: applies to new requests.
     "defaults": {
+      // Route for IP addresses. null means connect directly.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "ip": null,
+      // Route for domain names that contain a dot. null means resolve the name
+      // locally and route the addresses by the ip rules.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "domain": "office",
+      // Route for names without a dot, such as localhost. null means resolve the
+      // name locally and route the addresses by the ip rules, even when domain
+      // is set.
+      // Optional. Default: null.
+      // Reload: applies to new requests.
       "unqualified_domain": null
     },
+
+    // Routes by destination IP address. Each key is an IPv4 or IPv6 CIDR
+    // prefix, and the longest matching prefix wins. Each value is the name of an
+    // upstream, or null to connect directly.
+    // Optional. Default: none; no rules, so defaults.ip applies.
+    // Reload: applies to new requests.
     "ip": {
       "10.0.0.0/8": null,
       "fd00::/8": null
     },
+
+    // Routes by destination domain name. Each key is a name or a *.name pattern,
+    // and the most specific match wins. Each value is the name of an upstream,
+    // or null. See docs/routing.md#routing-keys.
+    // Optional. Default: none; no rules, so defaults.domain and
+    // defaults.unqualified_domain apply.
+    // Reload: applies to new requests.
     "domain": {
       "*.example.com": "office",
       "internal.example.com": null

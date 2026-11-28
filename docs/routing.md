@@ -1,0 +1,84 @@
+# Routing
+
+Routing decides, for each request, whether the program connects to the destination directly or through an upstream. The rules are keys of the `proxy` object. They work the same way in `http-proxy`, `reverse-proxy`, and `agent`. Each example file shows every key, with a comment on each.
+
+## Routing keys
+
+| Key | Applies to |
+| --- | --- |
+| `ip` | IPv4 and IPv6 CIDR prefixes. The longest matching prefix wins. |
+| `domain` | Domain names. The most specific match wins. |
+| `defaults.ip` | IP addresses with no matching rule. |
+| `defaults.domain` | Domain names with no matching rule. |
+| `defaults.unqualified_domain` | Names without a dot, such as `localhost`, with no matching rule. |
+
+Each value is an upstream name or `null`.
+
+- For an IP address, `null` means connect directly.
+- For a domain name, `null` means resolve the name locally, then route the resulting addresses by the IP rules.
+- A domain routed to an upstream is passed to it without local resolution.
+
+`example.com` matches only that name. `*.example.com` matches its subdomains, however deep, but not `example.com`. If several patterns match a name, an exact name wins over a pattern, and a longer pattern wins over a shorter one. Matching ignores case and a trailing dot.
+
+## How a destination is routed
+
+The program looks at the host in the request, which is a CONNECT target or the host of a plain HTTP request:
+
+1. If the host is an IP address, the `ip` rules choose the route, and `defaults.ip` applies when no rule matches. An IPv4 address written in IPv6 form, such as `::ffff:10.0.0.1`, is treated as the IPv4 address.
+2. Otherwise the host is a name. The `domain` rules choose the route. When no rule matches, `defaults.unqualified_domain` applies to a name without a dot, such as `localhost`, and `defaults.domain` applies to any other name. `defaults.unqualified_domain` does not fall back to `defaults.domain`: if it is `null`, the name is resolved locally.
+3. If the route of a name is `null`, the program resolves the name itself and routes each address by the `ip` rules, in the order that the resolver returns them. If an address is routed directly and the connection fails, it tries the next address. If an address is routed to an upstream and that fails, the request fails.
+
+The Linux release binaries use Go's own DNS resolver instead of the system resolver, because [`build.sh`](../build.sh) builds them without cgo. It can behave differently from the system resolver on some networks. This matters on Linux for every name with a `null` route, because the program resolves those names itself. When traffic goes through an agent, the agent routes it with its own rules, so the agent resolves the names that its own rules route locally.
+
+Scoped IPv6 destinations, such as `fe80::1%eth0`, are not supported. The program answers them with `400`.
+
+## Upstreams
+
+In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic can go through. Each upstream has these keys:
+
+- `host` is an `http://` or `https://` proxy URL, with no credentials, path, or query.
+- `auth` holds the credentials for the upstream, if it needs them. See [Credentials](configuration.md#credentials).
+- `ca` is the CA file for an `https://` host. See [Trusted certificates](tls.md#trusted-certificates).
+
+The upstream must support CONNECT, because the program uses it for every request, including plain HTTP requests. If the upstream fails, the request fails with `502`. It never falls back to a direct connection.
+
+A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`.
+
+In `reverse-proxy`, an upstream is an agent. It has only `auth`, which identifies the agent. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent.
+
+## Worked examples
+
+Send everything through one upstream, except the private networks. The private IP ranges connect directly. Names have a `null` route, so the program resolves them and routes the addresses by the `ip` rules:
+
+```json
+"proxy": {
+  "upstreams": {
+    "office": {"host": "http://proxy.example.net:3128"}
+  },
+  "defaults": {"ip": "office"},
+  "ip": {
+    "10.0.0.0/8": null,
+    "172.16.0.0/12": null,
+    "192.168.0.0/16": null,
+    "fc00::/7": null
+  }
+}
+```
+
+If you set `defaults.domain` to `"office"` instead, the upstream receives names and resolves them, and a name that points to a private address goes to the upstream too.
+
+Split by domain. The names of two networks go to their own upstreams, with one exception that connects directly. Everything else connects directly:
+
+```json
+"proxy": {
+  "upstreams": {
+    "office": {"host": "http://proxy.example.net:3128"},
+    "lab": {"host": "https://lab-proxy.example.net:8443", "ca": "lab-ca.crt"}
+  },
+  "domain": {
+    "*.office.example.com": "office",
+    "*.lab.example.com": "lab",
+    "www.lab.example.com": null
+  }
+}
+```

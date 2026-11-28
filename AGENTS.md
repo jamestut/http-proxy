@@ -37,7 +37,15 @@ This repository has three programs: `http-proxy` (`./src`), `reverse-proxy` (`./
 - When a reload changes a setting that applies only to later connections, log a `warn` saying so. When it changes one that needs a new connection to apply, reconnect or disconnect, and log the reason at `info`.
 - Never fail silently. Never log passwords.
 
+## Documentation
+
+- `README.md` gets end users started: install, configure, run, verify. `docs/` has one page per topic. `CONTRIBUTING.md` covers building from source, tests, and other developer work.
+- When you change user-facing behaviour, update the `docs/` page that covers it and the example of every program it affects.
+- Each program's example in `examples/` documents every key that program accepts: what it does, whether it is required, its default, and what a reload does with it. The docs explain behaviour and link to the examples. They do not repeat defaults or per-key reload outcomes.
+- Examples must load as they are, apart from required keys that name real files, such as `agent_listener.cert`. Leave optional keys that need real files commented out.
+- Keep each detail in one place, and link to it from elsewhere.
+
 ## Before finishing
 
-- Update `README.md`, `examples/`, and tests in the same change.
+- Update `README.md`, `docs/`, `CONTRIBUTING.md`, `examples/`, and tests in the same change, as they apply.
 - Run `gofmt -l .`, `go vet ./...`, and `go test ./...`.
