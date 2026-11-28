@@ -25,7 +25,7 @@ type policy struct {
 	domains  []domainRule
 }
 
-func compilePolicy(raw rawConfig, upstreams map[string]*Upstream) (policy, error) {
+func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error) {
 	p := policy{defaults: raw.Defaults}
 	check := func(field string, route *string) error {
 		if route == nil {

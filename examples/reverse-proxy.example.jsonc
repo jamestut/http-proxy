@@ -9,15 +9,21 @@
       {"host": "::", "port": 8443}
     ],
     "cert": "agent-server.crt",
-    "key": "agent-server.key"
+    "key": "agent-server.key",
+    "shutdown_timeout": "5s",
+    "ping_idle": "30s",
+    "ping_timeout": "15s"
   },
   "log": {
     "level": "info",
+    // "file": "reverse-proxy.log",
     "access": {
+      // "file": "reverse-proxy-access.log",
       "enabled": false
     }
   },
   "proxy": {
+    // "tls": {"cert": "server.crt", "key": "server.key"},
     "auth": {
       "type": "basic",
       "credentials": [
@@ -37,6 +43,12 @@
       "ip": "remote",
       "domain": "remote",
       "unqualified_domain": "remote"
+    },
+    "ip": {
+      "10.0.0.0/8": "remote"
+    },
+    "domain": {
+      "*.example.com": "remote"
     }
   }
 }

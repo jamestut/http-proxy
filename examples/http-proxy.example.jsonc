@@ -5,11 +5,14 @@
   ],
   "log": {
     "level": "info",
+    // "file": "http-proxy.log",
     "access": {
+      // "file": "http-proxy-access.log",
       "enabled": false
     }
   },
   "proxy": {
+    // "tls": {"cert": "server.crt", "key": "server.key"},
     "auth": {
       "type": "basic",
       "credentials": [
@@ -19,6 +22,7 @@
     "upstreams": {
       "office": {
         "host": "https://proxy.example.net:8443",
+        // "ca": "office-ca.crt",
         "auth": {
           "type": "basic",
           "username": "proxyuser",
@@ -27,7 +31,9 @@
       }
     },
     "defaults": {
-      "domain": "office"
+      "ip": null,
+      "domain": "office",
+      "unqualified_domain": null
     },
     "ip": {
       "10.0.0.0/8": null,

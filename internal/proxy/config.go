@@ -83,7 +83,10 @@ type rawDefaults struct {
 	UnqualifiedDomain *string `json:"unqualified_domain"`
 }
 
-type rawConfig struct {
+// Settings is the "proxy" object of the configuration file as written, before
+// validation. It is exported so that tests of the programs can list the keys
+// the object accepts.
+type Settings struct {
 	TLS       *rawTLS                 `json:"tls"`
 	Auth      *AuthConfig             `json:"auth"`
 	Upstreams map[string]*rawUpstream `json:"upstreams"`
@@ -95,7 +98,7 @@ type rawConfig struct {
 // ParseConfig parses the "proxy" object of the configuration file at path.
 // Errors name the offending field, starting with "proxy".
 func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
-	var raw rawConfig
+	var raw Settings
 	if err := configfile.Decode(data, "proxy", &raw); err != nil {
 		return nil, err
 	}

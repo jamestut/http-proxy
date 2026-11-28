@@ -52,7 +52,7 @@ func TestLoadConfig(t *testing.T) {
 }
 
 func TestExampleConfig(t *testing.T) {
-	if _, err := loadConfig("../../examples/agent.example.json"); err != nil {
+	if _, err := loadConfig("../../examples/agent.example.jsonc"); err != nil {
 		t.Fatal(err)
 	}
 }

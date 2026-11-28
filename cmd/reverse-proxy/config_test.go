@@ -105,7 +105,7 @@ func TestConfigErrorMessages(t *testing.T) {
 func TestExampleConfig(t *testing.T) {
 	dir := t.TempDir()
 	cert, key, _ := testCertificate(t, dir)
-	example, err := os.ReadFile("../../examples/reverse-proxy.example.json")
+	example, err := os.ReadFile("../../examples/reverse-proxy.example.jsonc")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestExampleConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	path := filepath.Join(dir, "reverse-proxy.example.json")
+	path := filepath.Join(dir, "reverse-proxy.example.jsonc")
 	if err := os.WriteFile(path, example, 0o600); err != nil {
 		t.Fatal(err)
 	}

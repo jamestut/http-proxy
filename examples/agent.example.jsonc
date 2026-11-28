@@ -1,0 +1,51 @@
+{
+  "agent": {
+    "address": "https://proxy.example.net:8443",
+    "auth": {
+      "type": "basic",
+      "username": "remote",
+      "password": "example-agent-password"
+    },
+    // "connect_proxy": {
+    //   "host": "http://proxy.example.net:3128",
+    //   "auth": {"type": "basic", "username": "proxyuser", "password": "connect-proxy-password"}
+    // },
+    // "ca": "proxy-ca.crt",
+    "connect_timeout": "30s",
+    "retry_delay": "5s",
+    "ping_idle": "30s",
+    "ping_timeout": "15s"
+  },
+  "log": {
+    "level": "info",
+    // "file": "agent.log",
+    "access": {
+      // "file": "agent-access.log",
+      "enabled": false
+    }
+  },
+  "proxy": {
+    "upstreams": {
+      "office": {
+        "host": "https://office-proxy.example.net:8443",
+        // "ca": "office-ca.crt",
+        "auth": {
+          "type": "basic",
+          "username": "proxyuser",
+          "password": "upstream-password"
+        }
+      }
+    },
+    "defaults": {
+      "ip": null,
+      "domain": null,
+      "unqualified_domain": null
+    },
+    "ip": {
+      "10.0.0.0/8": null
+    },
+    "domain": {
+      "*.example.com": "office"
+    }
+  }
+}

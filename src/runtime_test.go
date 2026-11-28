@@ -399,7 +399,7 @@ func TestRuntimeReloadReplacesWildcardAndLogsNoListener(t *testing.T) {
 }
 
 func TestExampleConfig(t *testing.T) {
-	if _, err := loadConfig("../examples/config.example.json"); err != nil {
+	if _, err := loadConfig("../examples/http-proxy.example.jsonc"); err != nil {
 		t.Fatal(err)
 	}
 }
