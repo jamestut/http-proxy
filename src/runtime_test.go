@@ -119,6 +119,7 @@ func runtimeStart(t *testing.T, path string) *service {
 			t.Error("server did not stop")
 		}
 		instance.Close()
+		s.log.Close()
 	})
 	return s
 }
@@ -239,7 +240,7 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 	}
 	cert, key := runtimeCert(t, dir, "switch")
 	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, cert, key)))
-	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": proxy.tls: switching the listener between HTTP and HTTPS requires a restart" {
+	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": proxy.tls: switching the client listener between HTTP and HTTPS requires a restart" {
 		t.Fatalf("mode change: %v", err)
 	}
 	if r.current.Load() != active {

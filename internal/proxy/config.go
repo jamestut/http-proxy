@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 )
 
 // Mode selects which program a proxy object is parsed for.
@@ -192,6 +193,13 @@ func (cfg *Config) Warnings() []string {
 		return []string{"proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted"}
 	}
 	return nil
+}
+
+// LogWarnings logs the warnings about cfg at the warn level.
+func (cfg *Config) LogWarnings(log *logging.Logger) {
+	for _, warning := range cfg.Warnings() {
+		log.Warnf("%s", warning)
+	}
 }
 
 // LoadCertificate loads a PEM certificate and key pair.

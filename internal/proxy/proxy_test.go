@@ -27,7 +27,7 @@ func testProxy(t *testing.T, cfg *Config) (*httptest.Server, *atomic.Pointer[Con
 	t.Helper()
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
-	ts := httptest.NewServer(NewProxyHandler(&current))
+	ts := httptest.NewServer(NewProxyHandler(&current, nil))
 	t.Cleanup(ts.Close)
 	return ts, &current
 }
@@ -152,10 +152,10 @@ func TestUpstreamHTTP1ConnectAuthenticationAndFailure(t *testing.T) {
 	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass:word"}}}, policy: policy{defaults: rawDefaults{Domain: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
-	p := NewProxyHandler(&current).(*proxyHandler)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := p.dialTarget(ctx, cfg, "example.com:80")
+	conn, err := p.dialTarget(ctx, cfg, "example.com:80", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestUpstreamHTTP1ConnectAuthenticationAndFailure(t *testing.T) {
 	defer failure.Close()
 	badURL, _ := url.Parse(failure.URL)
 	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: badURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
-	if c, err := p.dialTarget(ctx, bad, "127.0.0.1:1"); err == nil {
+	if c, err := p.dialTarget(ctx, bad, "127.0.0.1:1", nil); err == nil {
 		c.Close()
 		t.Fatal("upstream failure unexpectedly succeeded")
 	}
@@ -204,7 +204,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
-	p := NewProxyHandler(&current).(*proxyHandler)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	var c [2]net.Conn
@@ -212,7 +212,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range c {
 		wg.Add(1)
-		go func(i int) { defer wg.Done(); c[i], errs[i] = p.dialTarget(ctx, cfg, "127.0.0.1:1234") }(i)
+		go func(i int) { defer wg.Done(); c[i], errs[i] = p.dialTarget(ctx, cfg, "127.0.0.1:1234", nil) }(i)
 	}
 	wg.Wait()
 	for i := range c {
@@ -235,7 +235,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	}
 	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: x509.NewCertPool()}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	current.Store(bad)
-	conn, err := p.dialTarget(ctx, bad, "127.0.0.1:1234")
+	conn, err := p.dialTarget(ctx, bad, "127.0.0.1:1234", nil)
 	if err == nil {
 		conn.Close()
 		t.Fatal("new snapshot reused old trusted connection")
@@ -276,7 +276,7 @@ func TestUpstreamVerifiesCertificate(t *testing.T) {
 			current.Store(cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			conn, err := NewProxyHandler(&current).(*proxyHandler).dialTarget(ctx, cfg, "127.0.0.1:1234")
+			conn, err := NewProxyHandler(&current, nil).(*proxyHandler).dialTarget(ctx, cfg, "127.0.0.1:1234", nil)
 			if err == nil {
 				conn.Close()
 			}
@@ -294,7 +294,7 @@ func TestDownstreamH2Connect(t *testing.T) {
 	target := testEcho(t)
 	var cfg atomic.Pointer[Config]
 	cfg.Store(&Config{})
-	ts := httptest.NewUnstartedServer(NewProxyHandler(&cfg))
+	ts := httptest.NewUnstartedServer(NewProxyHandler(&cfg, nil))
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
 	defer ts.Close()
@@ -392,7 +392,7 @@ func TestDownstreamH2ClientHalfClose(t *testing.T) {
 	}()
 	var cfg atomic.Pointer[Config]
 	cfg.Store(&Config{})
-	ts := httptest.NewUnstartedServer(NewProxyHandler(&cfg))
+	ts := httptest.NewUnstartedServer(NewProxyHandler(&cfg, nil))
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
 	defer ts.Close()
@@ -440,10 +440,10 @@ func TestUpstreamHTTPSFallbackAndSuccess2xx(t *testing.T) {
 	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
-	p := NewProxyHandler(&current).(*proxyHandler)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := p.dialTarget(ctx, cfg, "127.0.0.1:1234")
+	conn, err := p.dialTarget(ctx, cfg, "127.0.0.1:1234", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,12 +537,12 @@ func TestStalledUpstreamDoesNotBlockNewSnapshot(t *testing.T) {
 	old := &Config{Upstreams: map[string]*Upstream{name: {URL: slowURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
 	var current atomic.Pointer[Config]
 	current.Store(old)
-	p := NewProxyHandler(&current).(*proxyHandler)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		c, err := p.dialTarget(ctx, old, "127.0.0.1:1234")
+		c, err := p.dialTarget(ctx, old, "127.0.0.1:1234", nil)
 		if c != nil {
 			c.Close()
 		}
@@ -562,7 +562,7 @@ func TestStalledUpstreamDoesNotBlockNewSnapshot(t *testing.T) {
 	current.Store(newConfig)
 	fastDone := make(chan error, 1)
 	go func() {
-		c, err := p.dialTarget(context.Background(), newConfig, "127.0.0.1:1234")
+		c, err := p.dialTarget(context.Background(), newConfig, "127.0.0.1:1234", nil)
 		if c != nil {
 			c.Close()
 		}

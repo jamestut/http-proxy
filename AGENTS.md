@@ -29,7 +29,10 @@ This repository has three programs: `http-proxy` (`./src`), `reverse-proxy` (`./
 
 - Validate the whole configuration before applying a reload. A failed reload leaves the active configuration unchanged.
 - Reject reloads that change a listen address or switch a listener between HTTP and HTTPS.
-- Log to standard error: listening or connection targets, warnings (prefixed `warning:`), connection state changes with their reason, reloads, and shutdown.
+- Log only through `internal/logging`, never with the `log` package or by printing to standard error. Use a level: `error` for failed reloads and unexpected stops, `warn` for insecure settings and failures that are worked around, `info` for listening or connection targets, connection state changes with their reason, reloads, and shutdown, and `debug` for diagnostic detail. Do not prefix messages with `warning:`.
+- Give every `http.Server` `ErrorLog: logger.ErrorLog()`. Log keys, such as `log.level`, are the same in every program and are parsed by `logging.Parse`.
+- Of the `log` settings, a reload may change only `log.level` and `log.access.enabled`.
+- When a reload changes a setting that applies only to later connections, log a `warn` saying so. When it changes one that needs a new connection to apply, reconnect or disconnect, and log the reason at `info`.
 - Never fail silently. Never log passwords.
 
 ## Before finishing

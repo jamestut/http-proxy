@@ -4,18 +4,21 @@ import (
 	"encoding/json"
 
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 )
 
 const defaultListen = "127.0.0.1:8080"
 
 type fileConfig struct {
-	Listen string          `json:"listen"`
-	Proxy  json.RawMessage `json:"proxy"`
+	Listen string            `json:"listen"`
+	Log    *logging.Settings `json:"log"`
+	Proxy  json.RawMessage   `json:"proxy"`
 }
 
 type config struct {
 	listen string
+	log    logging.Config
 	proxy  *proxy.Config
 }
 
@@ -32,6 +35,10 @@ func parseConfig(path string) (*config, error) {
 	if err := configfile.Load(path, &raw); err != nil {
 		return nil, err
 	}
+	logConfig, err := logging.Parse(raw.Log, path)
+	if err != nil {
+		return nil, err
+	}
 	listen, err := configfile.ListenAddress("listen", raw.Listen, defaultListen)
 	if err != nil {
 		return nil, err
@@ -40,5 +47,5 @@ func parseConfig(path string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &config{listen: listen, proxy: p}, nil
+	return &config{listen: listen, log: logConfig, proxy: p}, nil
 }

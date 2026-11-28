@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
@@ -29,11 +30,13 @@ type rawAgent struct {
 }
 
 type fileConfig struct {
-	Agent *rawAgent       `json:"agent"`
-	Proxy json.RawMessage `json:"proxy"`
+	Agent *rawAgent         `json:"agent"`
+	Log   *logging.Settings `json:"log"`
+	Proxy json.RawMessage   `json:"proxy"`
 }
 
 type snapshot struct {
+	log     logging.Config
 	proxy   *proxy.Config
 	options reverse.ClientOptions
 }
@@ -49,6 +52,10 @@ func loadConfig(path string) (*snapshot, error) {
 func parseConfig(path string) (*snapshot, error) {
 	var raw fileConfig
 	if err := configfile.Load(path, &raw); err != nil {
+		return nil, err
+	}
+	logConfig, err := logging.Parse(raw.Log, path)
+	if err != nil {
 		return nil, err
 	}
 	a := raw.Agent
@@ -105,7 +112,7 @@ func parseConfig(path string) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &snapshot{proxy: cfg, options: opts}, nil
+	return &snapshot{log: logConfig, proxy: cfg, options: opts}, nil
 }
 
 // describe summarises the connection target for log messages.

@@ -34,7 +34,7 @@ func TestHTTPRequestForms(t *testing.T) {
 	}
 	var current atomic.Pointer[Config]
 	current.Store(&Config{})
-	handler := NewProxyHandler(&current)
+	handler := NewProxyHandler(&current, nil)
 
 	for _, tc := range []struct {
 		name string
@@ -94,7 +94,7 @@ func TestHTTP2OriginFormRequestUsesAuthority(t *testing.T) {
 
 	var current atomic.Pointer[Config]
 	current.Store(&Config{})
-	server := httptest.NewUnstartedServer(NewProxyHandler(&current))
+	server := httptest.NewUnstartedServer(NewProxyHandler(&current, nil))
 	server.EnableHTTP2 = true
 	server.StartTLS()
 	defer server.Close()
@@ -120,7 +120,7 @@ func TestHTTP1TLSOriginFormRequest(t *testing.T) {
 	}
 	var current atomic.Pointer[Config]
 	current.Store(&Config{})
-	server := httptest.NewTLSServer(NewProxyHandler(&current))
+	server := httptest.NewTLSServer(NewProxyHandler(&current, nil))
 	defer server.Close()
 
 	conn, err := tls.Dial("tcp", strings.TrimPrefix(server.URL, "https://"), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}) // Test server certificate.

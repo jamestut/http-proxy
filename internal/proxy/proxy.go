@@ -20,12 +20,15 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"http-proxy/internal/logging"
 )
 
 // proxyHandler holds upstream HTTP/2 connections for the currently active snapshot.
 type proxyHandler struct {
 	current *atomic.Pointer[Config]
 	dial    func(context.Context, string, string) (net.Conn, error)
+	log     *logging.Logger
 	mu      sync.Mutex
 	config  *Config
 	pools   map[string]*upstreamPool
@@ -36,59 +39,214 @@ type upstreamPool struct {
 	conn *http2.ClientConn
 }
 
-func NewProxyHandler(current *atomic.Pointer[Config]) http.Handler {
-	return &proxyHandler{current: current}
+// NewProxyHandler returns a handler that routes requests by the current
+// configuration. It writes the access log and request failures to log, which
+// may be nil.
+func NewProxyHandler(current *atomic.Pointer[Config], log *logging.Logger) http.Handler {
+	return &proxyHandler{current: current, log: log}
 }
 
-func NewReverseProxyHandler(current *atomic.Pointer[Config], dial func(context.Context, string, string) (net.Conn, error)) http.Handler {
-	return &proxyHandler{current: current, dial: dial}
+// NewReverseProxyHandler is like NewProxyHandler, but sends requests routed
+// to an upstream through dial instead of connecting to the upstream.
+func NewReverseProxyHandler(current *atomic.Pointer[Config], dial func(context.Context, string, string) (net.Conn, error), log *logging.Logger) http.Handler {
+	return &proxyHandler{current: current, dial: dial, log: log}
 }
 
 func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	info := newRequestInfo(r)
+	defer p.finish(info)
 	cfg := p.current.Load()
 	if cfg == nil {
-		http.Error(w, "proxy unavailable", http.StatusServiceUnavailable)
+		info.reject(w, "proxy unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !proxyAuthorized(r, cfg.Auth) {
+	user, ok := proxyAuthorized(r, cfg.Auth)
+	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="http-proxy", charset="UTF-8"`)
-		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+		info.reject(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
+	info.user = user
 	if r.Method == http.MethodConnect {
-		p.serveConnect(w, r, cfg)
+		p.serveConnect(w, r, cfg, info)
 		return
 	}
-	p.serveHTTP(w, r, cfg)
+	p.serveHTTP(w, r, cfg, info)
 }
 
-func proxyAuthorized(r *http.Request, auth *AuthConfig) bool {
+// finish writes the access log line of a request, and a warning if it failed.
+func (p *proxyHandler) finish(info *requestInfo) {
+	record := info.record()
+	if info.failed() {
+		p.log.RequestFailed(record)
+	}
+	p.log.Access(record)
+}
+
+// requestInfo collects what the access log says about one request.
+type requestInfo struct {
+	start          time.Time
+	client, user   string
+	line           string
+	status         int
+	sent, received int64
+	// body counts the request body of a plain HTTP request, which the
+	// transport reads on another goroutine.
+	body atomic.Int64
+
+	mu      sync.Mutex
+	route   string
+	err     error
+	failure bool
+}
+
+func newRequestInfo(r *http.Request) *requestInfo {
+	return &requestInfo{start: time.Now(), client: r.RemoteAddr, line: requestLine(r)}
+}
+
+// requestLine returns the request line as the client sent it, without any
+// password in the URL.
+func requestLine(r *http.Request) string {
+	target := r.RequestURI
+	if r.URL != nil && r.URL.User != nil && r.URL.Scheme != "" {
+		target = r.URL.Redacted()
+	}
+	return r.Method + " " + target + " " + r.Proto
+}
+
+// reject answers with an error status and counts the body that was written.
+func (i *requestInfo) reject(w http.ResponseWriter, message string, status int) {
+	i.status = status
+	counter := &countingResponseWriter{ResponseWriter: w}
+	http.Error(counter, message, status)
+	i.sent += counter.n
+}
+
+// countingResponseWriter counts the bytes written to the body.
+type countingResponseWriter struct {
+	http.ResponseWriter
+	n int64
+}
+
+func (w *countingResponseWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.n += int64(n)
+	return n, err
+}
+
+func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// setRoute records where the request was sent: "direct" or an upstream name.
+func (i *requestInfo) setRoute(route *string) {
+	if i == nil {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if route == nil {
+		i.route = "direct"
+	} else {
+		i.route = *route
+	}
+}
+
+// fail records why the request failed. It is logged as a warning, unless the
+// client gave up on the request, which is only worth the access log.
+func (i *requestInfo) fail(r *http.Request, err error) {
+	if r.Context().Err() != nil {
+		i.note(err)
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.err, i.failure = err, true
+}
+
+// note records an error that is not worth a warning, such as a client that
+// went away, in the access log.
+func (i *requestInfo) note(err error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.err == nil {
+		i.err = err
+	}
+}
+
+func (i *requestInfo) failed() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.failure
+}
+
+func (i *requestInfo) record() logging.AccessRecord {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return logging.AccessRecord{
+		Client: i.client, User: i.user, Request: i.line, Status: i.status,
+		Sent: i.sent, Received: i.received + i.body.Load(),
+		Duration: time.Since(i.start), Route: i.route, Err: i.err,
+	}
+}
+
+// countingReader counts the bytes read from a request body.
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (r countingReader) Read(b []byte) (int, error) {
+	n, err := r.ReadCloser.Read(b)
+	r.n.Add(int64(n))
+	return n, err
+}
+
+// trackingReader remembers how reading ended, to tell a failing upstream
+// from a failing client.
+type trackingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *trackingReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+
+// proxyAuthorized reports whether the request carries a valid credential, and
+// the user it belongs to. The user is empty if no authentication is required.
+func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, bool) {
 	if auth == nil {
-		return true
+		return "", true
 	}
 	header := r.Header.Get("Proxy-Authorization")
 	scheme, encoded, found := strings.Cut(header, " ")
 	if !found || !strings.EqualFold(scheme, "Basic") {
-		return false
+		return "", false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
 	if err != nil {
-		return false
+		return "", false
 	}
 	username, password, ok := strings.Cut(string(decoded), ":")
 	if !ok {
-		return false
+		return "", false
 	}
 	valid := 0
 	for _, cred := range auth.Credentials {
 		valid |= subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username)) & subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password))
 	}
-	return valid == 1
+	if valid != 1 {
+		return "", false
+	}
+	return username, true
 }
 
-func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Config) {
+func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
 	if r.URL == nil {
-		http.Error(w, "expected an absolute HTTP URL", http.StatusBadRequest)
+		info.reject(w, "expected an absolute HTTP URL", http.StatusBadRequest)
 		return
 	}
 	out := r.Clone(r.Context())
@@ -98,19 +256,19 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 		out.URL.Host = r.Host
 	}
 	if out.URL.Scheme != "http" || out.URL.Host == "" {
-		http.Error(w, "expected an absolute HTTP URL", http.StatusBadRequest)
+		info.reject(w, "expected an absolute HTTP URL", http.StatusBadRequest)
 		return
 	}
 	target, err := clientDestination(out.URL.Host, "80")
 	if err != nil {
-		http.Error(w, "invalid destination", http.StatusBadRequest)
+		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
 	transport := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return p.dialTarget(ctx, cfg, target)
+			return p.dialTarget(ctx, cfg, target, info)
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -120,9 +278,13 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	out.Header.Del("Proxy-Authorization")
 	out.Header.Del("Proxy-Authenticate")
 	out.Close = false
+	if out.Body != nil && out.Body != http.NoBody {
+		out.Body = countingReader{out.Body, &info.body}
+	}
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
-		http.Error(w, "proxy connection failed", http.StatusBadGateway)
+		info.fail(r, err)
+		info.reject(w, "proxy connection failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -133,7 +295,15 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(&flushingWriter{w}, resp.Body)
+	info.status = resp.StatusCode
+	body := &trackingReader{Reader: resp.Body}
+	sent, err := io.Copy(&flushingWriter{w: w}, body)
+	info.sent = sent
+	if body.err != nil && body.err != io.EOF {
+		info.fail(r, fmt.Errorf("read upstream response: %w", body.err))
+	} else if err != nil {
+		info.note(err)
+	}
 }
 
 func stripHopHeaders(h http.Header) {
@@ -147,49 +317,56 @@ func stripHopHeaders(h http.Header) {
 	}
 }
 
-func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg *Config) {
+func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
 	target, err := clientDestination(r.Host, "")
 	if err != nil {
-		http.Error(w, "invalid destination", http.StatusBadRequest)
+		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
-	upstream, err := p.dialTarget(r.Context(), cfg, target)
+	upstream, err := p.dialTarget(r.Context(), cfg, target, info)
 	if err != nil {
-		http.Error(w, "proxy connection failed", http.StatusBadGateway)
+		info.fail(r, err)
+		info.reject(w, "proxy connection failed", http.StatusBadGateway)
 		return
 	}
 	defer upstream.Close()
 	if r.ProtoMajor == 1 {
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
-			http.Error(w, "tunnel unavailable", http.StatusInternalServerError)
+			info.fail(r, errors.New("the connection cannot be hijacked"))
+			info.reject(w, "tunnel unavailable", http.StatusInternalServerError)
 			return
 		}
 		client, buffered, err := hijacker.Hijack()
 		if err != nil {
+			info.fail(r, fmt.Errorf("hijack connection: %w", err))
 			return
 		}
 		defer client.Close()
 		if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			info.note(err)
 			return
 		}
 		if err := buffered.Flush(); err != nil {
+			info.note(err)
 			return
 		}
-		relay(r.Context(), upstream, client, buffered.Reader, client)
+		info.status = http.StatusOK
+		info.received, info.sent = relay(r.Context(), upstream, client, buffered.Reader, client)
 		return
 	}
 	if r.ProtoMajor != 2 {
-		http.Error(w, "unsupported protocol", http.StatusHTTPVersionNotSupported)
+		info.reject(w, "unsupported protocol", http.StatusHTTPVersionNotSupported)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+	info.status = http.StatusOK
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
 	// The HTTP handler API cannot end only the response side of an HTTP/2
 	// stream while continuing to read its request body.
-	relay(r.Context(), upstream, r.Body, r.Body, &flushingWriter{w})
+	info.received, info.sent = relay(r.Context(), upstream, r.Body, r.Body, &flushingWriter{w: w})
 }
 
 type flushingWriter struct{ w http.ResponseWriter }
@@ -204,13 +381,15 @@ func (w *flushingWriter) Write(b []byte) (int, error) {
 
 type closeWriter interface{ CloseWrite() error }
 
-// relay preserves half-closes so protocols that wait for EOF can return a response.
-func relay(ctx context.Context, upstream net.Conn, downstream io.Closer, fromClient io.Reader, toClient io.Writer) {
+// relay preserves half-closes so protocols that wait for EOF can return a
+// response. It returns the bytes received from and sent to the client.
+func relay(ctx context.Context, upstream net.Conn, downstream io.Closer, fromClient io.Reader, toClient io.Writer) (received, sent int64) {
 	stop := context.AfterFunc(ctx, func() { _ = upstream.Close(); _ = downstream.Close() })
 	defer stop()
 	done := make(chan struct{})
 	go func() {
-		_, err := io.Copy(upstream, fromClient)
+		var err error
+		received, err = io.Copy(upstream, fromClient)
 		if cw, ok := upstream.(closeWriter); ok && err == nil {
 			_ = cw.CloseWrite()
 		} else {
@@ -219,7 +398,7 @@ func relay(ctx context.Context, upstream net.Conn, downstream io.Closer, fromCli
 		}
 		close(done)
 	}()
-	_, err := io.Copy(toClient, upstream)
+	sent, err := io.Copy(toClient, upstream)
 	if cw, ok := downstream.(closeWriter); ok && err == nil {
 		_ = cw.CloseWrite()
 	} else {
@@ -229,6 +408,7 @@ func relay(ctx context.Context, upstream net.Conn, downstream io.Closer, fromCli
 	<-done
 	_ = downstream.Close()
 	_ = upstream.Close()
+	return received, sent
 }
 
 func clientDestination(authority, defaultPort string) (string, error) {
@@ -262,16 +442,18 @@ func destination(authority, defaultPort string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
-func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target string) (net.Conn, error) {
+// dialTarget connects to target by the routing rules, and records the route
+// in info, which may be nil.
+func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target string, info *requestInfo) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return p.dialRoute(ctx, cfg, cfg.RouteIP(addr), target)
+		return p.dialRoute(ctx, cfg, cfg.RouteIP(addr), target, info)
 	}
 	if route := cfg.RouteDomain(host); route != nil {
-		return p.dialRoute(ctx, cfg, route, target)
+		return p.dialRoute(ctx, cfg, route, target, info)
 	}
 	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -280,7 +462,7 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 	var last error
 	for _, addr := range addrs {
 		route := cfg.RouteIP(addr)
-		conn, err := p.dialRoute(ctx, cfg, route, net.JoinHostPort(addr.String(), port))
+		conn, err := p.dialRoute(ctx, cfg, route, net.JoinHostPort(addr.String(), port), info)
 		if err == nil {
 			return conn, nil
 		}
@@ -296,7 +478,8 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 	return nil, last
 }
 
-func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string) (net.Conn, error) {
+func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string, info *requestInfo) (net.Conn, error) {
+	info.setRoute(route)
 	if route == nil {
 		return (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", target)
 	}
@@ -331,6 +514,7 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 	if pool.conn != nil && pool.conn.CanTakeNewRequest() {
 		cc := pool.conn
 		pool.mu.Unlock()
+		p.log.Debugf("reusing the HTTP/2 connection to upstream %q", name)
 		return connectH2(ctx, cc, up.Auth, target)
 	}
 	address, err := destination(up.URL.Host, map[bool]string{true: "443", false: "80"}[up.URL.Scheme == "https"])
@@ -363,6 +547,7 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 			}
 			pool.conn = cc
 			pool.mu.Unlock()
+			p.log.Debugf("connected to upstream %q over HTTP/2", name)
 			return connectH2(ctx, cc, up.Auth, target)
 		}
 	}

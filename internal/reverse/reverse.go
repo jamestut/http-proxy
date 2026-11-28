@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"http-proxy/internal/logging"
 )
 
 const stopPath = "/_reverse/terminate"
@@ -31,19 +32,24 @@ type Server struct {
 	sessions              map[string]*session
 	closed                bool
 	pingIdle, pingTimeout time.Duration
+	log                   *logging.Logger
 }
 type session struct {
 	cc     *http2.ClientConn
 	conn   *carrier
 	done   chan struct{}
 	remote string
+	// user and pass are what the agent authenticated with, kept to check them
+	// again after the configuration changes. They are never logged.
+	user, pass string
 }
 
-func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Duration) *Server {
+// NewServer returns a server that logs to log, which may be nil.
+func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Duration, log *logging.Logger) *Server {
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 5 * time.Second
 	}
-	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session)}
+	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log}
 }
 
 // SetShutdownTimeout configures the time allowed for subsequent terminations.
@@ -70,7 +76,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok || s.auth == nil {
-		log.Printf("agent from %s sent no credentials", r.RemoteAddr)
+		s.log.Warnf("agent from %s sent no credentials", r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -79,7 +85,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	name, ok := s.auth(user, pass)
 	if !ok || name == "" {
 		s.replace.Unlock()
-		log.Printf("agent from %s failed authentication as %q", r.RemoteAddr, user)
+		s.log.Warnf("agent from %s failed authentication as %q", r.RemoteAddr, user)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -127,15 +133,15 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		c.Close()
 		return
 	}
-	sess := &session{cc: cc, conn: c, done: make(chan struct{}), remote: r.RemoteAddr}
+	sess := &session{cc: cc, conn: c, done: make(chan struct{}), remote: r.RemoteAddr, user: user, pass: pass}
 	old := s.sessions[name]
 	s.sessions[name] = sess
 	s.mu.Unlock()
 	if old != nil {
-		log.Printf("agent %q connected from %s, replacing its connection from %s", name, sess.remote, old.remote)
+		s.log.Infof("agent %q connected from %s, replacing its connection from %s", name, sess.remote, old.remote)
 		s.stopAsync(old)
 	} else {
-		log.Printf("agent %q connected from %s", name, sess.remote)
+		s.log.Infof("agent %q connected from %s", name, sess.remote)
 	}
 	s.replace.Unlock()
 	select {
@@ -151,7 +157,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	closed := s.closed
 	s.mu.Unlock()
 	if !closed {
-		log.Printf("agent %q from %s disconnected", name, sess.remote)
+		s.log.Infof("agent %q from %s disconnected", name, sess.remote)
 	}
 	close(sess.done)
 }
@@ -189,8 +195,41 @@ func (s *Server) Remove(name string) {
 	}
 	s.mu.Unlock()
 	if sess != nil {
-		log.Printf("agent %q is no longer configured; asking it to exit", name)
+		s.log.Infof("agent %q is no longer configured; asking it to exit", name)
 		s.stopAsync(sess)
+	}
+}
+
+// Revalidate authenticates every connected agent again with the credentials
+// it logged in with, and drops the connection of each one that no longer
+// matches the agent it registered as. It does not ask them to exit, so they
+// reconnect and authenticate again. The reason is logged.
+//
+// Call it after the authentication function starts to use new credentials.
+// An agent that authenticated with the new credentials is kept, because
+// registration checks the credentials under the same lock.
+func (s *Server) Revalidate(reason string) {
+	if s.auth == nil {
+		return
+	}
+	s.replace.Lock()
+	var stale map[string]*session
+	s.mu.Lock()
+	for name, sess := range s.sessions {
+		if current, ok := s.auth(sess.user, sess.pass); !ok || current != name {
+			if stale == nil {
+				stale = make(map[string]*session)
+			}
+			stale[name] = sess
+			delete(s.sessions, name)
+		}
+	}
+	s.mu.Unlock()
+	s.replace.Unlock()
+	for name, sess := range stale {
+		s.log.Infof("disconnecting agent %q from %s: %s", name, sess.remote, reason)
+		sess.cc.Close()
+		sess.conn.Close()
 	}
 }
 func (s *Server) Close() {
@@ -218,6 +257,7 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	if sess == nil {
 		return nil, fmt.Errorf("reverse agent %q is not connected", name)
 	}
+	s.log.Debugf("opening a tunnel to %s through agent %q", target, name)
 	ctx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(30*time.Second, cancel)
 	pr, pw := io.Pipe()
@@ -253,40 +293,113 @@ type ClientOptions struct {
 	Roots                                             *x509.CertPool
 	ConnectTimeout, RetryDelay, PingIdle, PingTimeout time.Duration
 	Handler                                           http.Handler
+	// Log receives the client's messages. It may be nil.
+	Log *logging.Logger
+	// Change, if not nil, ends the connection made with these options as
+	// soon as it is triggered, so that Run connects again with the options
+	// it then gets. It must not be reused for options that replace these.
+	Change *Change
+}
+
+// Change signals that a set of ClientOptions has been replaced by one that
+// must be applied by reconnecting.
+type Change struct {
+	done   chan struct{}
+	once   sync.Once
+	reason string
+}
+
+// NewChange returns a Change that has not been triggered.
+func NewChange() *Change { return &Change{done: make(chan struct{})} }
+
+// Trigger marks the change. The reason, such as "agent.address", is logged
+// when the client reconnects. Only the first call has an effect.
+func (c *Change) Trigger(reason string) {
+	c.once.Do(func() {
+		c.reason = reason
+		close(c.done)
+	})
+}
+
+// channel returns a channel that is closed when c is triggered. It is nil,
+// and so never ready, if c is nil.
+func (c *Change) channel() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.done
+}
+
+// triggered returns the reason, and whether c has been triggered.
+func (c *Change) triggered() (string, bool) {
+	select {
+	case <-c.channel():
+		return c.reason, true
+	default:
+		return "", false
+	}
 }
 
 // Run reconnects until the context is cancelled or the server terminates the agent.
 func Run(ctx context.Context, options func() ClientOptions) error {
+	var reason string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		opts := options()
-		connected, stopped, err := runOnce(ctx, opts)
+		if reason != "" {
+			opts.Log.Infof("reconnecting to %s: configuration changed (%s)", opts.Address, reason)
+			reason = ""
+		}
+		connected, stopped, err := runAttempt(ctx, opts)
 		if stopped {
-			log.Print("the reverse proxy asked this agent to exit")
+			opts.Log.Infof("the reverse proxy asked this agent to exit")
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if r, ok := opts.Change.triggered(); ok {
+			reason = r
+			continue
 		}
 		delay := opts.RetryDelay
 		if delay <= 0 {
 			delay = time.Second
 		}
 		if connected {
-			log.Printf("connection to %s lost: %v; reconnecting in %s", opts.Address, err, delay)
+			opts.Log.Warnf("connection to %s lost: %v; reconnecting in %s", opts.Address, err, delay)
 		} else {
-			log.Printf("connection to %s failed: %v; retrying in %s", opts.Address, err, delay)
+			opts.Log.Warnf("connection to %s failed: %v; retrying in %s", opts.Address, err, delay)
 		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-opts.Change.channel():
+			timer.Stop()
+			reason, _ = opts.Change.triggered()
 		case <-timer.C:
 		}
 	}
+}
+
+// runAttempt runs one connection, ending it when opts.Change is triggered.
+func runAttempt(ctx context.Context, opts ClientOptions) (connected, stopped bool, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if changed := opts.Change.channel(); changed != nil {
+		go func() {
+			select {
+			case <-changed:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return runOnce(ctx, opts)
 }
 
 // runOnce registers with the reverse proxy and serves its requests until the
@@ -331,7 +444,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		resp.Body.Close()
 		return false, false, fmt.Errorf("registration failed: %s", resp.Status)
 	}
-	log.Printf("connected to %s as %q", opts.Address, opts.Username)
+	opts.Log.Infof("connected to %s as %q", opts.Address, opts.Username)
 	c := newCarrier(resp.Body, pw)
 	defer c.Close()
 	exitRequested := make(chan struct{}, 1)
@@ -351,11 +464,13 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			http.Error(w, "no handler", http.StatusServiceUnavailable)
 			return
 		}
+		// The reverse proxy's address is not the client's.
+		r.RemoteAddr = ""
 		opts.Handler.ServeHTTP(w, r)
 	})
 	done := make(chan struct{})
 	go func() {
-		(&http2.Server{ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}).ServeConn(c, &http2.ServeConnOpts{Handler: handler})
+		(&http2.Server{ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})
 		close(done)
 	}()
 	select {

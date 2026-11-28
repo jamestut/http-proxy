@@ -143,8 +143,8 @@ curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I
 ### Agent connections
 
 - Each upstream has one active agent. A new agent with the same credentials replaces the old one, which exits. The old agent's tunnels are closed.
-- Removing an upstream and reloading the reverse proxy also makes its agent exit.
-- Changing an upstream's credentials does not disconnect its agent. Update the agent before its next reconnect.
+- Removing an upstream and reloading the reverse proxy also makes its agent exit. Renaming an upstream counts as removing the old name and adding a new one, so the old agent exits and does not come back under the recommended service manager setup. Start the agent again after you rename an upstream.
+- Changing an upstream's credentials and reloading the reverse proxy disconnects its agent, which keeps retrying. It reconnects once its own `agent.auth` matches. Update the agent right after the reverse proxy.
 - A request routed to an upstream with no connected agent fails. It never falls back to a direct connection.
 
 Run the agent under a service manager that restarts it after a failure, but not after a successful exit. Otherwise, a replaced agent restarts and takes the connection back.
@@ -166,7 +166,36 @@ Each program can run one instance per configuration file.
 
 ### Logs and errors
 
-Logs go to standard error. They cover listening addresses, insecure settings, reloads, shutdown, and agent connections. Individual proxy requests are not logged.
+All three programs write the same two logs. The main log records what the program does, and the optional access log records each proxied request. Both go to standard error unless the `log` object in the configuration file says otherwise. See [Logging](#logging).
+
+Main log lines have a timestamp, a level, and a message:
+
+```text
+2026-11-28T10:15:02.123+07:00 [info] listening on 127.0.0.1:8080 (HTTP)
+2026-11-28T10:15:02.124+07:00 [warn] proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted
+2026-11-28T10:15:11.020+07:00 [warn] request failed: 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 route=direct error="dial tcp 10.0.0.5:80: i/o timeout"
+2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: listen: changing the listen address requires a restart
+```
+
+| Level | What it covers |
+| --- | --- |
+| `error` | A failed reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
+| `warn` | Insecure settings, failed agent logins, a lost or failed agent connection, and failed proxy requests. |
+| `info` | Listening addresses, agent connections, reloads, and shutdown. |
+| `debug` | Detail for diagnosing problems, such as TLS handshake errors from clients and tunnels through an agent. |
+
+A failed proxy request is always logged as a warning with its error, even when the access log is off. A request that the client abandoned is not a failure, so it appears only in the access log.
+
+Access log lines have one line per request, without a level. A tunnel is logged when it closes:
+
+```text
+2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
+2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=direct error="dial tcp 10.0.0.5:80: i/o timeout"
+```
+
+The fields are the client address, the proxy user, the request, the response status, the bytes sent to and received from the client, the duration, the route, and `error=` if the request failed. The route is `direct` or the name of the upstream. A field without a value is `-`, such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
+
+If the program stops with an error while the main log is a file, the error is also written to that file.
 
 Configuration errors name the file and, where possible, the field:
 
@@ -184,18 +213,60 @@ Edit the configuration file, then run `reload` with the same file:
 
 Sending `SIGHUP` does the same. `reverse-proxy` and `agent` reload the same way.
 
-An invalid configuration is rejected and the current one stays active. These changes are also rejected because they need a restart:
+An invalid configuration is rejected and the current one stays active, and so is a change to a setting marked Restart below. Nothing from a rejected file is applied. Open tunnels and connections keep the settings they started with, except where the tables say otherwise.
 
-- A listen address.
-- Switching the client listener between HTTP and HTTPS.
+The tables show what happens to each setting when you reload:
 
-New requests use the new settings. Open tunnels keep their old settings. New certificates apply to new TLS connections, and an agent's connection settings apply when it next reconnects.
+- **Applies**: used from the reload on. Requests that are already in progress finish with the old settings.
+- **Restart**: restart the program to make the change.
+- **Next connection**: used by connections made after the reload. Connections that are already open keep the old value.
+
+Listen addresses are compared as text, so changing `:8080` to `0.0.0.0:8080` is rejected even though both listen on all interfaces.
+
+The `log` keys behave the same in all three programs:
+
+| Key | On reload |
+| --- | --- |
+| `log.level`, `log.access.enabled` | Applies. |
+| `log.file`, `log.access.file` | Restart. |
+
+### http-proxy
+
+| Key | On reload |
+| --- | --- |
+| `listen` | Restart. |
+| `proxy.tls` added or removed | Restart. |
+| `proxy.tls.cert`, `proxy.tls.key` | Next connection. New TLS handshakes use the new certificate. |
+| `proxy.auth`, `proxy.upstreams`, `proxy.defaults`, `proxy.ip`, `proxy.domain` | Applies to new requests. |
+
+### reverse-proxy
+
+| Key | On reload |
+| --- | --- |
+| `listen`, `agent_listener.listen` | Restart. |
+| `proxy.tls` added or removed | Restart. |
+| `proxy.tls.cert`, `proxy.tls.key` | Next connection. New client TLS handshakes use the new certificate. |
+| `agent_listener.cert`, `agent_listener.key` | Next connection. Agents that connect after the reload see the new certificate. |
+| `agent_listener.ping_idle`, `agent_listener.ping_timeout` | Next connection. Agents that are already connected keep the old values, and the reload logs a warning. |
+| `agent_listener.shutdown_timeout` | Applies to agents that are asked to exit after the reload. |
+| `proxy.auth`, `proxy.defaults`, `proxy.ip`, `proxy.domain` | Applies to new requests. |
+| `proxy.upstreams` | Applies to new requests. Removing an upstream, renaming it, or changing its `auth` also affects its agent. See [Agent connections](#agent-connections). |
+
+### agent
+
+| Key | On reload |
+| --- | --- |
+| `agent.address`, `agent.auth`, `agent.connect_proxy`, `agent.ca` | Applies by reconnecting at once. The open tunnels through the agent are closed, and requests routed to its upstream fail until it has reconnected. |
+| `agent.connect_timeout`, `agent.retry_delay`, `agent.ping_idle`, `agent.ping_timeout` | Next connection. The reload logs a warning, and the agent does not reconnect for these. |
+| `proxy.upstreams`, `proxy.defaults`, `proxy.ip`, `proxy.domain` | Applies to new requests. |
+
+The agent has no listen address, so none of its keys need a restart.
 
 `reload` finds the running instance through a private socket in `$XDG_RUNTIME_DIR/http-proxy/`, or in `http-proxy-<UID>/` under the temporary directory if that variable is unset. Run `reload` as the same user and with the same environment as the running program, which matters when a service manager starts it.
 
 ## Configuration
 
-Each program reads one JSON object. Unknown keys are rejected. The `proxy` object is required, even if empty. Relative certificate, key, and CA paths start from the configuration file's directory.
+Each program reads one JSON object. Unknown keys are rejected. The `proxy` object is required, even if empty. Relative certificate, key, CA, and log file paths start from the configuration file's directory.
 
 ### Listen addresses
 
@@ -265,6 +336,32 @@ By default, only the system's trusted CAs are used. For a self-signed certificat
 ```
 
 The file adds to the system's trusted CAs and does not replace them. A certificate from a public CA for the same host name is also accepted.
+
+### Logging
+
+The optional `log` object has the same keys in all three programs. Every key is optional:
+
+```json
+"log": {
+  "level": "info",
+  "file": "/var/log/http-proxy/error.log",
+  "access": {
+    "enabled": true,
+    "file": "/var/log/http-proxy/access.log"
+  }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `log.level` | `info` | The least severe level written to the main log: `error`, `warn`, `info`, or `debug`. |
+| `log.file` | standard error | File for the main log. Lines are appended. |
+| `log.access.enabled` | `false` | Write one access log line per request. |
+| `log.access.file` | standard error | File for the access log. Lines are appended. |
+
+The access log file is created at startup whenever it is set, even while the access log is disabled, so you can enable it with a [reload](#reload-configuration). Changing either file needs a restart.
+
+A reload reopens the log files. After a log rotation tool renames them, run `reload` to start writing to new files.
 
 ### Timeouts
 

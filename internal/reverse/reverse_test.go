@@ -8,10 +8,10 @@ import (
 	"errors"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"http-proxy/internal/logging"
 )
 
 func TestRegistrationStreamsReplacementAndRemoval(t *testing.T) {
-	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second)
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
 	defer s.Close()
 	ts := httptest.NewUnstartedServer(s.Handler())
 	ts.EnableHTTP2 = true
@@ -125,7 +127,7 @@ func TestRegistrationStreamsReplacementAndRemoval(t *testing.T) {
 }
 
 func TestRegistrationAuthenticationAndProtocol(t *testing.T) {
-	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second)
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
 	defer s.Close()
 	ts := httptest.NewUnstartedServer(s.Handler())
 	ts.EnableHTTP2 = true
@@ -168,7 +170,7 @@ func TestRegistrationTimeoutIncludesResponse(t *testing.T) {
 }
 
 func TestReplacementDoesNotWaitForOldAgent(t *testing.T) {
-	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, 2*time.Second)
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, 2*time.Second, nil)
 	defer s.Close()
 	client, server := net.Pipe()
 	oldConn := newCarrier(client, client)
@@ -227,7 +229,7 @@ func TestReplacementDoesNotWaitForOldAgent(t *testing.T) {
 }
 
 func TestDialCancelsStalledConnect(t *testing.T) {
-	s := NewServer(nil, time.Second)
+	s := NewServer(nil, time.Second, nil)
 	client, server := net.Pipe()
 	c := newCarrier(client, client)
 	done := make(chan struct{})
@@ -296,7 +298,7 @@ func TestCarrierCloseUnblocksFlowControlledWrite(t *testing.T) {
 }
 
 func TestRemoveDoesNotWaitForUnresponsiveAgent(t *testing.T) {
-	s := NewServer(nil, time.Second)
+	s := NewServer(nil, time.Second, nil)
 	client, server := net.Pipe()
 	c := newCarrier(client, client)
 	done := make(chan struct{})
@@ -338,7 +340,7 @@ func (w *gatedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func TestRegistrationRechecksAuthenticationAfterSetup(t *testing.T) {
 	var allowed atomic.Bool
 	allowed.Store(true)
-	s := NewServer(func(u, p string) (string, bool) { return u, allowed.Load() && p == "secret" }, time.Second)
+	s := NewServer(func(u, p string) (string, bool) { return u, allowed.Load() && p == "secret" }, time.Second, nil)
 	defer s.Close()
 	reached, release := make(chan struct{}), make(chan struct{})
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,17 +393,19 @@ func TestRunLogsConnectionFailures(t *testing.T) {
 	address := "https://" + ln.Addr().String()
 	ln.Close()
 	var logs safeBuffer
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	logger, err := logging.Open(logging.Config{Level: slog.LevelInfo}, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if err := Run(ctx, func() ClientOptions {
-		return ClientOptions{Address: address, Username: "edge", ConnectTimeout: time.Second, RetryDelay: 20 * time.Millisecond}
+		return ClientOptions{Address: address, Username: "edge", ConnectTimeout: time.Second, RetryDelay: 20 * time.Millisecond, Log: logger}
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Run error = %v", err)
 	}
-	want := "connection to " + address + " failed: "
-	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms") {
+	want := "[warn] connection to " + address + " failed: "
+	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms\n") {
 		t.Fatalf("logs = %q, want repeated %q", got, want)
 	}
 }

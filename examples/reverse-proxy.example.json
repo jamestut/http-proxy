@@ -5,6 +5,12 @@
     "cert": "agent-server.crt",
     "key": "agent-server.key"
   },
+  "log": {
+    "level": "info",
+    "access": {
+      "enabled": false
+    }
+  },
   "proxy": {
     "auth": {
       "type": "basic",

@@ -50,8 +50,8 @@ func TestReverseDialRoute(t *testing.T) {
 			t.Errorf("dial received %q, %q", name, target)
 		}
 		return nil, context.Canceled
-	}).(*proxyHandler)
-	_, err = p.dialTarget(context.Background(), cfg, "127.0.0.1:1234")
+	}, nil).(*proxyHandler)
+	_, err = p.dialTarget(context.Background(), cfg, "127.0.0.1:1234", nil)
 	if !called || err == nil || !strings.Contains(err.Error(), "canceled") {
 		t.Fatalf("callback called=%v error=%v", called, err)
 	}

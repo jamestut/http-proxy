@@ -5,15 +5,16 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 )
 
@@ -23,6 +24,7 @@ type service struct {
 	proxyConfig atomic.Pointer[proxy.Config]
 	listener    net.Listener
 	http        *http.Server
+	log         *logging.Logger
 	mu          sync.Mutex
 }
 
@@ -30,19 +32,29 @@ func start(path string) (cli.Service, error) {
 	return newService(path)
 }
 
-func newService(path string) (*service, error) {
+func (s *service) Logger() *logging.Logger { return s.log }
+
+func newService(path string) (_ *service, err error) {
 	cfg, err := loadConfig(path)
 	if err != nil {
 		return nil, err
 	}
 	s := &service{path: path}
+	if s.log, err = logging.Open(cfg.log, os.Stderr); err != nil {
+		return nil, configfile.Wrap(path, err)
+	}
+	defer func() {
+		if err != nil {
+			s.log.Close()
+		}
+	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	s.listener, err = net.Listen("tcp", cfg.listen)
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
-	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig), ReadHeaderTimeout: 10 * time.Second}
+	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
 	if cfg.proxy.Certificate != nil {
 		s.http.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -51,8 +63,8 @@ func newService(path string) (*service, error) {
 			},
 		}
 	}
-	log.Printf("listening on %s (%s)", s.listener.Addr(), scheme(cfg.proxy))
-	logWarnings(cfg.proxy)
+	s.log.Infof("listening on %s (%s)", s.listener.Addr(), scheme(cfg.proxy))
+	cfg.proxy.LogWarnings(s.log)
 	return s, nil
 }
 
@@ -61,12 +73,6 @@ func scheme(cfg *proxy.Config) string {
 		return "HTTPS"
 	}
 	return "HTTP"
-}
-
-func logWarnings(cfg *proxy.Config) {
-	for _, warning := range cfg.Warnings() {
-		log.Printf("warning: %s", warning)
-	}
 }
 
 func (s *service) Reload() error {
@@ -81,11 +87,15 @@ func (s *service) Reload() error {
 		return configfile.Wrap(s.path, errors.New("listen: changing the listen address requires a restart"))
 	}
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
-		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the listener between HTTP and HTTPS requires a restart"))
+		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
+	}
+	// The log reload is the last step that can fail, and it changes nothing when it does.
+	if err := s.log.Reload(cfg.log); err != nil {
+		return configfile.Wrap(s.path, err)
 	}
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	logWarnings(cfg.proxy)
+	cfg.proxy.LogWarnings(s.log)
 	return nil
 }
 

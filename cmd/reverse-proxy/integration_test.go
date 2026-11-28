@@ -118,7 +118,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	var direct atomic.Pointer[proxy.Config]
 	direct.Store(directCfg)
 	var transitCount, upstreamCount atomic.Int32
-	baseHandler := proxy.NewProxyHandler(&direct)
+	baseHandler := proxy.NewProxyHandler(&direct, nil)
 	transit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { transitCount.Add(1); baseHandler.ServeHTTP(w, req) }))
 	defer transit.Close()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { upstreamCount.Add(1); baseHandler.ServeHTTP(w, req) }))
@@ -131,13 +131,15 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var agentPassword atomic.Value
+	agentPassword.Store("old")
 	var agentCurrent atomic.Pointer[proxy.Config]
 	agentCurrent.Store(agentCfg)
 	proxyURL, _ := url.Parse(transit.URL)
 	agentDone := make(chan error, 1)
 	go func() {
 		agentDone <- reverse.Run(ctx, func() reverse.ClientOptions {
-			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addr().String(), Username: "edge", Password: "old", ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, PingIdle: time.Second, PingTimeout: time.Second, Handler: proxy.NewProxyHandler(&agentCurrent)}
+			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addr().String(), Username: "edge", Password: agentPassword.Load().(string), ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, PingIdle: time.Second, PingTimeout: time.Second, Handler: proxy.NewProxyHandler(&agentCurrent, nil)}
 		})
 	}()
 	proxyAddress, _ := url.Parse("http://" + r.clientListener.Addr().String())
@@ -174,8 +176,33 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	if err := r.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	if value, err := request(); err != nil || value != "through agent" {
-		t.Fatalf("credential reload disconnected healthy agent: %q %v", value, err)
+	// The agent is disconnected, and cannot authenticate again with the
+	// credentials it has.
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if _, err := request(); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("credential reload did not disconnect the agent")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := request(); err == nil {
+		t.Fatal("agent reconnected with its old credentials")
+	}
+	agentPassword.Store("new")
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		value, err := request()
+		if err == nil && value == "through agent" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agent did not reconnect with its new credentials: %q %v", value, err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 
 	writeConfig("", false)

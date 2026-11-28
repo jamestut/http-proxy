@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,16 +14,25 @@ import (
 	"time"
 
 	"http-proxy/internal/control"
+	"http-proxy/internal/logging"
 )
 
 type fakeService struct {
 	started chan struct{}
 	reloads atomic.Int32
 	fail    atomic.Bool
+	logger  *logging.Logger
+	// stopWith, if set, makes Serve return it as soon as it starts.
+	stopWith error
 }
+
+func (f *fakeService) Logger() *logging.Logger { return f.logger }
 
 func (f *fakeService) Serve(ctx context.Context) error {
 	close(f.started)
+	if f.stopWith != nil {
+		return f.stopWith
+	}
 	<-ctx.Done()
 	return nil
 }
@@ -89,7 +100,12 @@ func shortRuntimeDir(t *testing.T) string {
 func TestRunReloadAndSignals(t *testing.T) {
 	dir := shortRuntimeDir(t)
 	path := filepath.Join(dir, "config.json")
-	service := &fakeService{started: make(chan struct{})}
+	logPath := filepath.Join(dir, "main.log")
+	logger, err := logging.Open(logging.Config{Level: slog.LevelInfo, File: logPath}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &fakeService{started: make(chan struct{}), logger: logger}
 	p := testProgram(service)
 
 	var reloadOut, reloadErr strings.Builder
@@ -147,5 +163,63 @@ func TestRunReloadAndSignals(t *testing.T) {
 	socket, _ := control.Paths(p.Name, path)
 	if _, err := os.Stat(socket); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("control socket left after exit: %v", err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		" [info] configuration reloaded (reload command)\n",
+		" [error] configuration reload failed (reload command): config /x: proxy: is required\n",
+		" [info] configuration reloaded (SIGHUP)\n",
+		" [info] received SIGTERM; shutting down\n",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("log lacks %q:\n%s", want, data)
+		}
+	}
+}
+
+func TestRunLogsStopInFile(t *testing.T) {
+	dir := shortRuntimeDir(t)
+	path := filepath.Join(dir, "config.json")
+	for _, tc := range []struct {
+		name    string
+		file    string
+		want    string
+		wantErr string
+	}{
+		{"file", filepath.Join(dir, "main.log"), "[error] stopped: listener failed\n", "tool: run: listener failed\n"},
+		{"stderr", "", "", "tool: run: listener failed\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr strings.Builder
+			logger, err := logging.Open(logging.Config{Level: slog.LevelInfo, File: tc.file}, &stderr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service := &fakeService{started: make(chan struct{}), logger: logger, stopWith: errors.New("listener failed")}
+			var out strings.Builder
+			if code := testProgram(service).Exec([]string{"run", "-c", path}, &out, &stderr); code != exitError {
+				t.Fatalf("exit %d", code)
+			}
+			if tc.file == "" {
+				if got := stderr.String(); got != tc.wantErr {
+					t.Fatalf("stderr = %q, want only %q", got, tc.wantErr)
+				}
+				return
+			}
+			if got := stderr.String(); got != tc.wantErr {
+				t.Fatalf("stderr = %q, want %q", got, tc.wantErr)
+			}
+			data, err := os.ReadFile(tc.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasSuffix(string(data), tc.want) {
+				t.Fatalf("log = %q, want a final line %q", data, tc.want)
+			}
+		})
 	}
 }

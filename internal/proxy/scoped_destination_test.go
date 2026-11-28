@@ -56,7 +56,7 @@ func TestScopedClientRequests(t *testing.T) {
 	handler := NewReverseProxyHandler(&current, func(context.Context, string, string) (net.Conn, error) {
 		calls.Add(1)
 		return nil, fmt.Errorf("test dial")
-	})
+	}, nil)
 	server := httptest.NewUnstartedServer(handler)
 	server.EnableHTTP2 = true
 	server.StartTLS()
@@ -122,7 +122,7 @@ func TestScopedClientRequestsDoNotReachRoutes(t *testing.T) {
 					current.Store(route.cfg)
 					r := &http.Request{Method: method, Host: authority, URL: &url.URL{Scheme: "http", Host: authority}, Header: make(http.Header)}
 					w := httptest.NewRecorder()
-					NewProxyHandler(&current).ServeHTTP(w, r)
+					NewProxyHandler(&current, nil).ServeHTTP(w, r)
 					if w.Code != http.StatusBadRequest || w.Body.String() != "invalid destination\n" {
 						t.Fatalf("response = %d %q", w.Code, w.Body.String())
 					}
@@ -225,7 +225,7 @@ func TestScopedDestinationAuthenticationFirst(t *testing.T) {
 	current.Store(&Config{Auth: &AuthConfig{Credentials: []Credential{{Username: "alice", Password: "secret"}}}})
 	r := &http.Request{Method: http.MethodConnect, Host: "[fe80::1%en0]:80", URL: &url.URL{}, Header: make(http.Header)}
 	w := httptest.NewRecorder()
-	NewProxyHandler(&current).ServeHTTP(w, r)
+	NewProxyHandler(&current, nil).ServeHTTP(w, r)
 	if w.Code != http.StatusProxyAuthRequired || !strings.Contains(w.Header().Get("Proxy-Authenticate"), "Basic") {
 		t.Fatalf("authentication response = %d, %q", w.Code, w.Header().Get("Proxy-Authenticate"))
 	}

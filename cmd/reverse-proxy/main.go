@@ -6,15 +6,16 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
 )
@@ -39,8 +40,11 @@ type service struct {
 	agentHTTP      *http.Server
 	clientListener net.Listener
 	agentListener  net.Listener
+	log            *logging.Logger
 	mu             sync.Mutex
 }
+
+func (s *service) Logger() *logging.Logger { return s.log }
 
 func start(path string) (cli.Service, error) {
 	return newService(path)
@@ -52,6 +56,14 @@ func newService(path string) (_ *service, err error) {
 		return nil, err
 	}
 	s := &service{path: path}
+	if s.log, err = logging.Open(cfg.log, os.Stderr); err != nil {
+		return nil, configfile.Wrap(path, err)
+	}
+	defer func() {
+		if err != nil {
+			s.log.Close()
+		}
+	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	s.clientListener, err = net.Listen("tcp", cfg.listen)
@@ -67,27 +79,21 @@ func newService(path string) (_ *service, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("agent_listener.listen: %w", err)
 	}
-	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown)
+	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
-	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial), ReadHeaderTimeout: 10 * time.Second}
+	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
-	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}}
+	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog(), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}}
 	clientScheme := "HTTP"
 	if cfg.proxy.Certificate != nil {
 		clientScheme = "HTTPS"
 	}
-	log.Printf("listening for clients on %s (%s)", s.clientListener.Addr(), clientScheme)
-	log.Printf("listening for agents on %s (HTTPS)", s.agentListener.Addr())
-	logWarnings(cfg.proxy)
+	s.log.Infof("listening for clients on %s (%s)", s.clientListener.Addr(), clientScheme)
+	s.log.Infof("listening for agents on %s (HTTPS)", s.agentListener.Addr())
+	cfg.proxy.LogWarnings(s.log)
 	return s, nil
-}
-
-func logWarnings(cfg *proxy.Config) {
-	for _, warning := range cfg.Warnings() {
-		log.Printf("warning: %s", warning)
-	}
 }
 
 func (s *service) authenticate(username, password string) (string, bool) {
@@ -117,6 +123,10 @@ func (s *service) Reload() error {
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
+	// The log reload is the last step that can fail, and it changes nothing when it does.
+	if err := s.log.Reload(cfg.log); err != nil {
+		return configfile.Wrap(s.path, err)
+	}
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
@@ -126,8 +136,25 @@ func (s *service) Reload() error {
 			s.reverse.Remove(name)
 		}
 	}
-	logWarnings(cfg.proxy)
+	// The new credentials are in place, so this keeps agents that logged in
+	// with them and drops those that did not.
+	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
+	s.warnAgentListenerChanges(old, cfg)
+	cfg.proxy.LogWarnings(s.log)
 	return nil
+}
+
+// warnAgentListenerChanges warns about the agent listener settings that apply
+// only to agents that connect after the reload, because agents that are
+// already connected keep the connection they made.
+func (s *service) warnAgentListenerChanges(old, cfg *config) {
+	const afterwards = "the new value applies to agents that connect afterwards"
+	if cfg.pingIdle != old.pingIdle {
+		s.log.Warnf("agent_listener.ping_idle changed; %s", afterwards)
+	}
+	if cfg.pingTimeout != old.pingTimeout {
+		s.log.Warnf("agent_listener.ping_timeout changed; %s", afterwards)
+	}
 }
 
 func (s *service) Serve(ctx context.Context) error {

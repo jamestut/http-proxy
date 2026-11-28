@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
 )
 
@@ -27,6 +28,7 @@ type agentListenerConfig struct {
 type fileConfig struct {
 	Listen        string               `json:"listen"`
 	AgentListener *agentListenerConfig `json:"agent_listener"`
+	Log           *logging.Settings    `json:"log"`
 	Proxy         json.RawMessage      `json:"proxy"`
 }
 
@@ -37,6 +39,7 @@ type config struct {
 	shutdown    time.Duration
 	pingIdle    time.Duration
 	pingTimeout time.Duration
+	log         logging.Config
 	proxy       *proxy.Config
 }
 
@@ -55,6 +58,9 @@ func parseConfig(path string) (*config, error) {
 	}
 	cfg := &config{}
 	var err error
+	if cfg.log, err = logging.Parse(raw.Log, path); err != nil {
+		return nil, err
+	}
 	if cfg.listen, err = configfile.ListenAddress("listen", raw.Listen, defaultListen); err != nil {
 		return nil, err
 	}

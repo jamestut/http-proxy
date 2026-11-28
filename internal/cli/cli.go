@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"syscall"
 
 	"http-proxy/internal/control"
+	"http-proxy/internal/logging"
 )
 
 // Set by build.sh with -ldflags "-X".
@@ -38,6 +38,9 @@ type Service interface {
 	// Reload replaces the configuration from the same file. A failed reload
 	// leaves the active configuration unchanged.
 	Reload() error
+	// Logger returns the log that the service opened from its configuration.
+	// Running the service closes it when the program stops.
+	Logger() *logging.Logger
 }
 
 // Program describes one of the executables.
@@ -157,15 +160,18 @@ func (p Program) run(path string) error {
 	if err != nil {
 		return err
 	}
+	logger := service.Logger()
+	defer logger.Close()
+	defer logger.RedirectStdlib()()
 	var reloadMu sync.Mutex
 	reload := func(source string) error {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
 		if err := service.Reload(); err != nil {
-			log.Printf("configuration reload failed (%s): %v", source, err)
+			logger.Errorf("configuration reload failed (%s): %v", source, err)
 			return err
 		}
-		log.Printf("configuration reloaded (%s)", source)
+		logger.Infof("configuration reloaded (%s)", source)
 		return nil
 	}
 	go instance.Serve(func() error { return reload("reload command") })
@@ -177,20 +183,28 @@ func (p Program) run(path string) error {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- service.Serve(ctx) }()
+	var serveErr error
+loop:
 	for {
 		select {
-		case err := <-done:
-			return err
+		case serveErr = <-done:
+			break loop
 		case sig := <-signals:
 			if sig == syscall.SIGHUP {
 				go reload("SIGHUP")
 				continue
 			}
-			log.Printf("received %s; shutting down", signalName(sig))
+			logger.Infof("received %s; shutting down", signalName(sig))
 			cancel()
-			return <-done
+			serveErr = <-done
+			break loop
 		}
 	}
+	if serveErr != nil && logger.MainIsFile() {
+		// Exec prints the error on stderr, which nobody may be reading.
+		logger.Errorf("stopped: %v", serveErr)
+	}
+	return serveErr
 }
 
 func signalName(sig os.Signal) string {
