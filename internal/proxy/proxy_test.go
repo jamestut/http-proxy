@@ -255,6 +255,11 @@ func TestUpstreamVerifiesCertificate(t *testing.T) {
 	defer up.Close()
 	trusted := x509.NewCertPool()
 	trusted.AddCert(up.Certificate())
+	// With the system CAs, macOS verifies through the OS, which reports an
+	// untrusted certificate as an OSStatus error rather than
+	// x509.UnknownAuthorityError. Both arrive wrapped in
+	// tls.CertificateVerificationError.
+	var verification *tls.CertificateVerificationError
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
 	for _, tc := range []struct {
@@ -263,7 +268,7 @@ func TestUpstreamVerifiesCertificate(t *testing.T) {
 		roots *x509.CertPool
 		want  any
 	}{
-		{"system CAs only", up.URL, nil, &unknownAuthority},
+		{"system CAs only", up.URL, nil, &verification},
 		{"other CA", up.URL, x509.NewCertPool(), &unknownAuthority},
 		// The test certificate is valid for 127.0.0.1 and example.com, not localhost.
 		{"wrong host name", strings.Replace(up.URL, "127.0.0.1", "localhost", 1), trusted, &hostname},
