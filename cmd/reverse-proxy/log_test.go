@@ -29,6 +29,8 @@ type logTestEnv struct {
 	// the configuration. They default to clients and agents.
 	clientAddrs []string
 	agentAddrs  []string
+	// proxy is the "proxy" object that write puts in the configuration.
+	proxy map[string]any
 }
 
 func newLogTestEnv(t *testing.T) *logTestEnv {
@@ -60,6 +62,9 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 		listener[k] = v
 	}
 	value := map[string]any{"listen": listenObject(e.t, clientAddrs...), "agent_listener": listener, "log": log, "proxy": map[string]any{}}
+	if e.proxy != nil {
+		value["proxy"] = e.proxy
+	}
 	data, err := json.Marshal(value)
 	if err != nil {
 		e.t.Fatal(err)
@@ -166,8 +171,8 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		}
 	}
 
-	// A new certificate applies to new TLS handshakes, like proxy.tls, and
-	// needs no warning. Nor do the settings that apply immediately.
+	// A new agent certificate warns, and the settings that apply immediately
+	// do not.
 	otherDir := filepath.Join(e.dir, "other")
 	if err := os.Mkdir(otherDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -177,8 +182,84 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(e.log(), "[warn]"); n != 2 {
-		t.Errorf("%d warnings, want 2:\n%s", n, e.log())
+	if n := strings.Count(e.log(), "[warn]"); n != 3 {
+		t.Errorf("%d warnings, want 3:\n%s", n, e.log())
+	}
+}
+
+// TestReloadWarnsAboutNewCertificates checks that a reload that changes what
+// a listener serves, by new files or by renewing the files in place, warns once
+// for that listener, and that a reload that serves the same certificate is
+// silent.
+func TestReloadWarnsAboutNewCertificates(t *testing.T) {
+	e := newLogTestEnv(t)
+	clientDir := filepath.Join(e.dir, "clients")
+	if err := os.Mkdir(clientDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clientCert, clientKey, _ := testCertificate(t, clientDir)
+	e.proxy = map[string]any{"tls": map[string]any{"cert": clientCert, "key": clientKey}}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	s := e.start()
+	const (
+		clientWarning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
+		agentWarning  = " [warn] agent_listener.cert and agent_listener.key changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one\n"
+	)
+	reload := func() {
+		t.Helper()
+		if err := s.Reload(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(want string) int { return strings.Count(e.log(), want) }
+
+	reload()
+	if strings.Contains(e.log(), "[warn]") {
+		t.Fatalf("a reload with the same certificates warned:\n%s", e.log())
+	}
+
+	// New files for the agent listener only.
+	agentDir := filepath.Join(e.dir, "agents")
+	if err := os.Mkdir(agentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agentCert, agentKey, _ := testCertificate(t, agentDir)
+	e.write(map[string]any{"cert": agentCert, "key": agentKey}, map[string]any{"file": e.mainLog})
+	reload()
+	if count(agentWarning) != 1 || count("[warn]") != 1 {
+		t.Fatalf("new agent certificate:\n%s", e.log())
+	}
+	reload()
+	if count("[warn]") != 1 {
+		t.Fatalf("an unchanged reload warned again:\n%s", e.log())
+	}
+
+	// The client certificate renewed in place, under the same file names.
+	testCertificate(t, clientDir)
+	reload()
+	if count(clientWarning) != 1 || count("[warn]") != 2 {
+		t.Fatalf("renewed client certificate:\n%s", e.log())
+	}
+
+	// Both at once, each warned about once. The key is never logged.
+	testCertificate(t, clientDir)
+	testCertificate(t, agentDir)
+	reload()
+	if count(clientWarning) != 2 || count(agentWarning) != 2 || count("[warn]") != 4 {
+		t.Fatalf("both certificates renewed:\n%s", e.log())
+	}
+	if strings.Contains(e.log(), "PRIVATE") {
+		t.Errorf("log has key material:\n%s", e.log())
+	}
+
+	// Removing proxy.tls is still rejected, and warns about nothing.
+	e.proxy = map[string]any{}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": proxy.tls: switching the client listener between HTTP and HTTPS requires a restart" {
+		t.Errorf("removing proxy.tls: error = %v", err)
+	}
+	if count("[warn]") != 4 {
+		t.Errorf("rejected reload warned:\n%s", e.log())
 	}
 }
 

@@ -3,6 +3,7 @@ package proxy
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -221,5 +222,41 @@ func TestAgentModeRejectsListenerSettings(t *testing.T) {
 	}
 	if _, err := ParseConfig([]byte(`{"upstreams":{"a":{"host":"http://proxy"}},"defaults":{"ip":"a"}}`), "/config.json", Agent); err != nil {
 		t.Fatalf("agent routing config: %v", err)
+	}
+}
+
+func TestSameCertificate(t *testing.T) {
+	newCert := func() *tls.Certificate {
+		_, key, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"}}, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"}}, key.Public(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	}
+	a, b := newCert(), newCert()
+	same := &tls.Certificate{Certificate: [][]byte{append([]byte(nil), a.Certificate[0]...)}, PrivateKey: a.PrivateKey}
+	sameKeyOtherChain := &tls.Certificate{Certificate: b.Certificate, PrivateKey: a.PrivateKey}
+	longer := &tls.Certificate{Certificate: [][]byte{a.Certificate[0], b.Certificate[0]}, PrivateKey: a.PrivateKey}
+	for _, tc := range []struct {
+		name string
+		x, y *tls.Certificate
+		want bool
+	}{
+		{"same object", a, a, true},
+		{"same contents", a, same, true},
+		{"other certificate and key", a, b, false},
+		{"other chain", a, sameKeyOtherChain, false},
+		{"other key", &tls.Certificate{Certificate: a.Certificate, PrivateKey: b.PrivateKey}, a, false},
+		{"longer chain", a, longer, false},
+		{"none", nil, nil, true},
+		{"one missing", a, nil, false},
+	} {
+		if got := SameCertificate(tc.x, tc.y); got != tc.want {
+			t.Errorf("%s: SameCertificate = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

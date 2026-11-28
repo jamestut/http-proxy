@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -200,6 +201,40 @@ func (cfg *Config) LogWarnings(log *logging.Logger) {
 	for _, warning := range cfg.Warnings() {
 		log.Warnf("%s", warning)
 	}
+}
+
+// SameCertificate reports whether a and b serve the same certificate chain
+// with the same private key, by their contents and not their file names, so
+// that a certificate renewed in place differs.
+func SameCertificate(a, b *tls.Certificate) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if len(a.Certificate) != len(b.Certificate) {
+		return false
+	}
+	for i := range a.Certificate {
+		if !bytes.Equal(a.Certificate[i], b.Certificate[i]) {
+			return false
+		}
+	}
+	if key, ok := a.PrivateKey.(interface{ Equal(crypto.PrivateKey) bool }); ok {
+		return key.Equal(b.PrivateKey)
+	}
+	return true
+}
+
+// WarnCertificateChange logs a warning if a reload replaced the certificate
+// that a listener serves, which applies only to the TLS handshakes of
+// connections made afterwards. field names the settings that hold the
+// certificate, and clients names who connects, such as "clients" or "agents".
+// A listener without a certificate on either side is not a change. The warning
+// never includes the key.
+func WarnCertificateChange(log *logging.Logger, field, clients string, old, cfg *tls.Certificate) {
+	if old == nil || cfg == nil || SameCertificate(old, cfg) {
+		return
+	}
+	log.Warnf("%s changed; the new certificate applies to %s that connect afterwards, and connections already open keep the old one", field, clients)
 }
 
 // LoadCertificate loads a PEM certificate and key pair.

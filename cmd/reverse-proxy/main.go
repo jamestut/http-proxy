@@ -139,6 +139,7 @@ func (s *service) Reload() error {
 	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
 	s.warnAgentListenerChanges(old, cfg)
 	cfg.proxy.LogWarnings(s.log)
+	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
 	listen.ReloadGroups(
@@ -159,6 +160,7 @@ func (s *service) warnAgentListenerChanges(old, cfg *config) {
 	if cfg.pingTimeout != old.pingTimeout {
 		s.log.Warnf("agent_listener.ping_timeout changed; %s", afterwards)
 	}
+	proxy.WarnCertificateChange(s.log, "agent_listener.cert and agent_listener.key", "agents", old.certificate, cfg.certificate)
 }
 
 func (s *service) Serve(ctx context.Context) error {

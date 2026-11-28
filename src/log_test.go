@@ -173,3 +173,58 @@ func TestRuntimeStdlibServerErrorsAreDebug(t *testing.T) {
 	handshake()
 	waitLog(t, mainLog, " [debug] http: TLS handshake error from ")
 }
+
+// TestReloadWarnsAboutNewCertificate checks that a reload that changes the
+// certificate that clients get, by new files or by renewing the files in place,
+// warns once, and that a reload that serves the same certificate is silent.
+func TestReloadWarnsAboutNewCertificate(t *testing.T) {
+	dir := runtimeTestDir(t)
+	path := filepath.Join(dir, "config.json")
+	mainLog := filepath.Join(dir, "main.log")
+	addr := runtimeTestAddress(t)
+	cert, key := runtimeCert(t, dir, "first")
+	otherCert, otherKey := runtimeCert(t, dir, "second")
+	config := func(cert, key string) string {
+		return fmt.Sprintf(`{"listen":%s,"log":{"file":%q},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), mainLog, cert, key)
+	}
+	runtimeWrite(t, path, config(cert, key))
+	runtimeStart(t, path)
+	const warning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
+	reload := func() {
+		t.Helper()
+		if err := runtimeReload(t, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reload()
+	if strings.Contains(readLog(t, mainLog), "[warn]") {
+		t.Fatalf("a reload with the same certificate warned:\n%s", readLog(t, mainLog))
+	}
+
+	runtimeWrite(t, path, config(otherCert, otherKey))
+	reload()
+	if got := readLog(t, mainLog); strings.Count(got, warning) != 1 || strings.Count(got, "[warn]") != 1 {
+		t.Fatalf("new certificate:\n%s", got)
+	}
+	reload()
+	if got := readLog(t, mainLog); strings.Count(got, "[warn]") != 1 {
+		t.Fatalf("an unchanged reload warned again:\n%s", got)
+	}
+
+	// The same file names with a renewed certificate.
+	runtimeCert(t, dir, "second")
+	reload()
+	if got := readLog(t, mainLog); strings.Count(got, warning) != 2 || strings.Count(got, "[warn]") != 2 || strings.Contains(got, "PRIVATE") {
+		t.Fatalf("renewed certificate:\n%s", got)
+	}
+
+	// Removing proxy.tls is still rejected, and warns about nothing.
+	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"file":%q},"proxy":{}}`, runtimeListen(addr), mainLog))
+	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": proxy.tls: switching the client listener between HTTP and HTTPS requires a restart" {
+		t.Errorf("removing proxy.tls: error = %v", err)
+	}
+	if got := readLog(t, mainLog); strings.Count(got, "[warn]") != 2 {
+		t.Errorf("rejected reload warned:\n%s", got)
+	}
+}

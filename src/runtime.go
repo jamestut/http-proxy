@@ -92,6 +92,7 @@ func (s *service) Reload() error {
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	cfg.proxy.LogWarnings(s.log)
+	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
 	listen.ReloadGroups(listen.Change{Group: s.listeners, Listen: cfg.listen})
