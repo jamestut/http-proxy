@@ -171,7 +171,8 @@
       // Optional | Default: 10 | Reload: requires restart (reload rejected)
       "header_timeout": 10,
 
-      // Seconds an HTTP/1.1 connection may wait idle for its next request before it is closed.
+      // Seconds a connection (HTTP/1.1 or HTTP/2) may have no request in progress before it is
+      // closed. Open tunnels and streaming responses count as in progress.
       // Optional | Default: 120 | Reload: requires restart (reload rejected)
       "idle_timeout": 120,
 
