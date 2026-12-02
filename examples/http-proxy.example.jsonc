@@ -189,9 +189,8 @@
     // Limits for reaching the destination of a request.
     // Optional | Default: all defaults below | Reload: see keys inside
     "targets": {
-      // Seconds a request has to reach its destination by any route: the DNS lookup, connecting to
-      // its addresses, and an upstream proxy's CONNECT reply.
-      // See docs/advanced.md#reaching-a-destination.
+      // Total seconds a request has to reach its destination: DNS lookup, connecting to its
+      // addresses, and an upstream proxy's CONNECT reply. See docs/advanced.md#reaching-a-destination.
       // Optional | Default: 30 | Reload: applies to new requests
       "connect_timeout": 30
     },
@@ -214,9 +213,8 @@
     // See docs/advanced.md#peers-that-vanish.
     // Optional | Default: all defaults below | Reload: see keys inside
     "tcp": {
-      // Seconds that sent data may stay unacknowledged before the system closes the connection.
-      // Unset means the system default. On Linux it also ends connections to peers that are alive
-      // but have stopped reading. See docs/advanced.md#retransmit-timeout.
+      // Seconds sent data may stay unacknowledged before the system closes the connection. Unset
+      // means the system default. Read the Linux warning at docs/advanced.md#retransmit-timeout.
       // Optional | Default: unset (system default) | Reload: next connection (logs warning)
       // "retransmit_timeout": 30,
 

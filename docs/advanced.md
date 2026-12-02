@@ -48,7 +48,7 @@ If a peer disappears without closing its connection, for example because its mac
 - **The retransmission limit of the system**. A peer that vanishes while the program is sending data to it never acknowledges that data. The system gives up after its own retransmission limit, which is about 15 minutes by default on Linux.
 - **HTTP/2 pings**, for the connections that use HTTP/2. See [Idle connections](#idle-connections).
 
-The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. A reload changes it for connections made afterwards. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection.
+The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection.
 
 ### Retransmit timeout
 
@@ -60,7 +60,7 @@ Only Linux and macOS support the key. On any other system, a configuration that 
 
 ## Reaching a destination
 
-`targets.connect_timeout` is the total time that a request has for reaching its destination, by any route. The time counts from the start of the request's connect, which includes the DNS lookup, the TCP connections, the TLS handshake with an upstream proxy, the reply of an upstream proxy to a CONNECT request, and, in `reverse-proxy`, the agent opening the tunnel. When it is up, the request fails with `502`, and the program logs the reason. The same key limits the agent when it connects out for a request. The time that the agent has to connect to the reverse proxy is `agent.connect_timeout`, which is a different key.
+`targets.connect_timeout` is the total time that a request has for reaching its destination, by any route. It is one limit for the whole request, not one per step or per address. The time counts from the start of the request's connect, which includes the DNS lookup, every TCP connection that the program tries, the TLS handshake with an upstream proxy, the reply of an upstream proxy to a CONNECT request, and, in `reverse-proxy`, the agent opening the tunnel. `reverse-proxy` has no upstream proxies, because its upstreams are agents. When the time is up, the request fails with `502`, and the program logs the reason. The same key limits the agent when it connects out for a request. The time that the agent has to connect to the reverse proxy is `agent.connect_timeout`, which is a different key.
 
 ### Names with several addresses
 
@@ -71,7 +71,7 @@ A host name can resolve to several addresses, and some of them may not work. The
 3. The first attempt that completes the TCP handshake wins. The program cancels the others, and closes any that connected at the same moment.
 4. If no attempt connects within `targets.connect_timeout` from the start of the DNS lookup, the request fails. The error in the log is the one of the first attempt.
 
-Only addresses that your rules route directly are raced. An address that the `ip` rules route through an upstream proxy is never raced. The program tries it alone, in its place in the order. If that fails, the request fails, and the program never falls back to a direct connection. See [How a destination is routed](routing.md#how-a-destination-is-routed).
+Only addresses that your rules route directly are raced. An address that the `ip` rules route through an upstream proxy is never raced. The program tries it alone, in its place in the order, with the time that is left of `targets.connect_timeout`, not with a new limit. If that fails, the request fails, and the program never falls back to a direct connection. When it fails after earlier direct attempts have failed, the error in the log is the one of the first attempt, followed by the one of the upstream, such as `<first error> (then through upstream "office": <upstream error>)`. See [How a destination is routed](routing.md#how-a-destination-is-routed).
 
 ### Upstream proxies
 
@@ -102,4 +102,4 @@ The window also limits the speed of one tunnel. A sender has to wait for the win
 
 ## Reload
 
-A reload changes some keys at once, some only for later connections, and some not at all. Each key's example comment says which. A reload that changes a key that needs a restart is rejected, and one that changes a key that applies later logs a `warn`. See [Settings for later connections](reload.md#settings-for-later-connections) and [Advanced listener settings](reload.md#advanced-listener-settings).
+The example files give the reload outcome of each key. See [Advanced settings](reload.md#advanced-settings) in the reload page.

@@ -84,17 +84,15 @@ advanced.listeners.auth_timeout changed; the new value applies to connections ac
 advanced.tcp.keepalive_idle changed; the new value applies to connections accepted or opened afterwards
 ```
 
-The first is from the agent, and the second from the reverse proxy. For the agent, this covers `agent.connect_timeout`, `agent.retry_delay`, and the `advanced.agent_link` keys. If the same reload also changes a setting that makes the agent reconnect, the new connection uses the new values and the agent logs no warning.
+The first is from the agent, and the second from the reverse proxy. If the same reload also changes a setting that makes the agent reconnect, the new connection uses the new values and the agent logs no warning. The comment on each key in the example files says which outcome it has.
 
-## Advanced listener settings
+## Advanced settings
 
-In `advanced.listeners`, `auth_timeout` applies to connections that are accepted after the reload. The other keys, which are `header_timeout`, `idle_timeout`, `ping_idle`, and `ping_timeout`, are fixed when the program starts, and a reload that changes one is rejected, like a change of the log file:
+The keys in `advanced` have all the outcomes in [Outcomes](#outcomes). See the `advanced` section of each example file for the outcome of each key, and [Advanced settings](advanced.md) for what the keys do. A reload that changes a key that needs a restart is rejected, like a change of the log file:
 
 ```text
 http-proxy: reload: config /etc/http-proxy/config.json: advanced.listeners.idle_timeout: changing the idle timeout requires a restart
 ```
-
-The settings in `advanced.targets` and `advanced.upstreams` apply to new requests. In `reverse-proxy`, `advanced.agent_link.max_tunnels` applies to new requests too. See [Advanced settings](advanced.md) for what the keys do.
 
 ## Upstreams and their agents
 
