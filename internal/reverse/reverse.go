@@ -309,8 +309,9 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	limit := s.connectTimeout
 	maxTunnels := s.agentLink.WithDefaults().MaxTunnels
 	if sess != nil && sess.tunnels >= maxTunnels {
+		open := sess.tunnels
 		s.mu.Unlock()
-		return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of advanced.agent_link.max_tunnels", name, sess.tunnels)
+		return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of advanced.agent_link.max_tunnels", name, open)
 	}
 	if sess != nil {
 		sess.tunnels++
@@ -657,7 +658,10 @@ func linkTransport(conf *http.HTTP2Config) (*http2.Transport, error) {
 // nearly empty, and the inner windows, which agent_link.tunnel_buffer and
 // max_tunnels set, bound how much data waits in memory for a tunnel that does
 // not read. A client that is not an agent is rejected at once and its
-// connection closed, so the windows give it no room to park data.
+// connection closed, so the windows give it no room to park data. The path for
+// bad credentials takes s.replace, which Remove and Revalidate also hold, so
+// contention there can widen the window in which an unauthenticated stream
+// pushes data before it is rejected.
 func TuneAgentServer(srv *http.Server) {
 	if srv.HTTP2 == nil {
 		srv.HTTP2 = &http.HTTP2Config{}
