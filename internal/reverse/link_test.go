@@ -263,6 +263,11 @@ func TestTunnelBufferLimitsBufferedData(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				f := w.(http.Flusher)
 				f.Flush()
+				// The tunnel that startLink opens to see the agent connected
+				// is not the one that is measured.
+				if r.Host != "unread.test:80" {
+					return
+				}
 				chunk := make([]byte, 4<<10)
 				for range 1024 {
 					n, err := w.Write(chunk)
@@ -273,7 +278,7 @@ func TestTunnelBufferLimitsBufferedData(t *testing.T) {
 					}
 				}
 			}))
-			_ = dial(t, s, "example.com:80")
+			_ = dial(t, s, "unread.test:80")
 			got := settle(t, &written)
 			if got < window || got > window+slack {
 				t.Errorf("tunnel_buffer %d KiB: the agent could send %d bytes, want about %d", kib, got, window)
