@@ -93,6 +93,7 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.clientHTTP = listen.NewServer(proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
@@ -142,6 +143,7 @@ func (s *service) Reload() error {
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.reverse.SetShutdownTimeout(cfg.shutdown)
 	for name := range old.proxy.Upstreams {
 		if _, ok := cfg.proxy.Upstreams[name]; !ok {

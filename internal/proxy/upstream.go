@@ -212,13 +212,7 @@ func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, pool *upstreamPoo
 // connection if the upstream speaks HTTP/2, and the plain connection
 // otherwise.
 func (p *proxyHandler) connectUpstream(ctx context.Context, name string, up *Upstream, address string) (net.Conn, *http2.ClientConn, error) {
-	var conn net.Conn
-	var err error
-	if p.netDial != nil {
-		conn, err = p.netDial(ctx, "tcp", address)
-	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", address)
-	}
+	conn, err := p.rawDial(ctx, address)
 	if err != nil {
 		return nil, nil, err
 	}

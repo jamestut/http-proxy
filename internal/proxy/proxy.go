@@ -31,10 +31,15 @@ type proxyHandler struct {
 	// netDial opens TCP connections to destinations and upstreams. It is
 	// net.Dialer.DialContext unless a test replaces it.
 	netDial func(ctx context.Context, network, address string) (net.Conn, error)
-	log     *logging.Logger
-	mu      sync.Mutex
-	config  *Config
-	pools   map[string]*upstreamPool
+	// lookup resolves host names, and wait starts the timer that staggers
+	// connection attempts. They are net.DefaultResolver and time.NewTimer
+	// unless a test replaces them.
+	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
+	wait   func(d time.Duration) (fire <-chan time.Time, stop func())
+	log    *logging.Logger
+	mu     sync.Mutex
+	config *Config
+	pools  map[string]*upstreamPool
 }
 
 // NewProxyHandler returns a handler that routes requests by the current
@@ -458,37 +463,22 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 	if route := cfg.RouteDomain(host); route != nil {
 		return p.dialRoute(ctx, cfg, route, target, info)
 	}
-	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	var last error
-	for _, addr := range addrs {
-		route := cfg.RouteIP(addr)
-		conn, err := p.dialRoute(ctx, cfg, route, net.JoinHostPort(addr.String(), port), info)
-		if err == nil {
-			return conn, nil
-		}
-		last = err
-		// A selected proxy failure must never become an implicit direct fallback.
-		if route != nil || ctx.Err() != nil {
-			break
-		}
-	}
-	if last == nil {
-		last = errors.New("no addresses")
-	}
-	return nil, last
+	return p.dialHost(ctx, cfg, host, port, info)
 }
 
 // dialTCP opens a TCP connection to address within limit.
 func (p *proxyHandler) dialTCP(ctx context.Context, limit time.Duration, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return p.rawDial(ctx, address)
+}
+
+// rawDial opens a TCP connection to address, which only ctx limits.
+func (p *proxyHandler) rawDial(ctx context.Context, address string) (net.Conn, error) {
 	if p.netDial != nil {
-		ctx, cancel := context.WithTimeout(ctx, limit)
-		defer cancel()
 		return p.netDial(ctx, "tcp", address)
 	}
-	return (&net.Dialer{Timeout: limit}).DialContext(ctx, "tcp", address)
+	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 }
 
 func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string, info *requestInfo) (net.Conn, error) {

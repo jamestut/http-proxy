@@ -28,6 +28,10 @@ const failedLoginInterval = 10 * time.Second
 
 const stopPath = "/_reverse/terminate"
 
+// defaultConnectTimeout is the time Dial has to open a tunnel until
+// SetConnectTimeout says otherwise.
+const defaultConnectTimeout = 30 * time.Second
+
 // Server manages authenticated reverse connections.
 type Server struct {
 	auth                  func(string, string) (string, bool)
@@ -38,8 +42,10 @@ type Server struct {
 	sessions              map[string]*session
 	closed                bool
 	pingIdle, pingTimeout time.Duration
-	log                   *logging.Logger
-	failedLogins          *logging.RateLimiter
+	// connectTimeout is how long Dial may take to open a tunnel.
+	connectTimeout time.Duration
+	log            *logging.Logger
+	failedLogins   *logging.RateLimiter
 }
 type session struct {
 	cc     *http2.ClientConn
@@ -75,6 +81,15 @@ func (s *Server) SetPing(idle, timeout time.Duration) {
 	s.pingIdle, s.pingTimeout = idle, timeout
 	s.mu.Unlock()
 }
+
+// SetConnectTimeout sets how long Dial has to open a tunnel through an agent.
+// It applies to later calls of Dial.
+func (s *Server) SetConnectTimeout(timeout time.Duration) {
+	s.mu.Lock()
+	s.connectTimeout = timeout
+	s.mu.Unlock()
+}
+
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
 
 // rejectUnaccepted answers a request that was not accepted and closes the
@@ -269,13 +284,17 @@ func (s *Server) Close() {
 func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error) {
 	s.mu.Lock()
 	sess := s.sessions[name]
+	limit := s.connectTimeout
 	s.mu.Unlock()
 	if sess == nil {
 		return nil, fmt.Errorf("reverse agent %q is not connected", name)
 	}
+	if limit <= 0 {
+		limit = defaultConnectTimeout
+	}
 	s.log.Debugf("opening a tunnel to %s through agent %q", target, name)
 	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(30*time.Second, cancel)
+	timer := time.AfterFunc(limit, cancel)
 	pr, pw := io.Pipe()
 	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "http://"+target, pr)
 	if err != nil {
