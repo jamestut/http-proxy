@@ -1,6 +1,6 @@
 # Logging
 
-All three programs write the same two logs. The main log records what the program does, and the optional access log records each proxied request. Both go to standard error unless the `log` object in the configuration file says otherwise.
+All three programs write the same two logs. The main log records application and lifecycle events, and the optional access log records all access events (successful requests, request failures, authentication failures, and connection-level errors). Both go to standard error unless the `log` object in the configuration file says otherwise.
 
 ## The log object
 
@@ -28,9 +28,9 @@ The access log file is created at startup whenever it is set, even while the acc
 | Level | What it covers |
 | --- | --- |
 | `error` | A failed reload, a listen address that cannot be opened during a reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
-| `warn` | Insecure settings, default listen addresses that are skipped, reload changes that apply only to later connections, failed agent logins (see [Failed agent logins](#failed-agent-logins)), a lost or failed agent connection, failed proxy requests, and requests that were still running at shutdown (see [Shutdown](#shutdown)). |
+| `warn` | Insecure settings, disabled or stderr access log warnings, default listen addresses that are skipped, reload changes that apply only to later connections, `advanced.tcp` settings refused for accepted connections (logged once per `advanced.tcp` configuration), a lost or failed agent connection, and requests that were still running at shutdown (see [Shutdown](#shutdown)). |
 | `info` | Each listening address, addresses that stop listening, agent connections, reloads, and shutdown. |
-| `debug` | Detail for diagnosing problems, such as TLS handshake errors from clients, connections that are closed for not authenticating in time, and tunnels through an agent. |
+| `debug` | Detail for diagnosing problems, such as opening new shared HTTP/2 connections to upstream proxies. |
 
 ## Main log
 
@@ -40,45 +40,38 @@ Main log lines have a timestamp, a level, and a message:
 2026-11-28T10:15:02.123+07:00 [info] listening on 127.0.0.1:8080 (HTTP)
 2026-11-28T10:15:02.123+07:00 [info] listening on [::1]:8080 (HTTP)
 2026-11-28T10:15:02.124+07:00 [warn] proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted
-2026-11-28T10:15:11.020+07:00 [warn] request failed: 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
+2026-11-28T10:15:02.124+07:00 [warn] log.access.enabled is false, so access logs (including request and authentication failures) are not written
 2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
 ```
 
-A failed proxy request is always logged as a warning with its error, even when the access log is off. A request that the client abandoned is not a failure, so it appears only in the access log.
+The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
 
 The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted`, and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
 
 If the program stops with an error while the main log is a file, the error is also written to that file, as an `error` line that starts with `stopped:`. Otherwise it would appear only on standard error, which nobody may be reading.
 
-### Failed agent logins
-
-`reverse-proxy` logs a failed login of an agent as a `warn`, such as `agent from 203.0.113.9:51234 failed authentication as "remote"`, or `agent from 203.0.113.9:51234 sent no credentials`. A client that tries again and again must not flood the log, so the program logs at most one of these lines every 10 seconds. When it held some back, it logs the most recent one when the interval ends, or when the program shuts down if that comes first, so the count is never lost. The line says how many others it left out:
-
-```text
-2026-11-28T10:15:20.001+07:00 [warn] agent from 203.0.113.9:51234 failed authentication as "remote" (37 similar messages suppressed)
-```
-
-The warning about [`advanced.tcp` settings that the system refuses](advanced.md#peers-that-vanish) is limited the same way. A connection that does not authenticate in time is closed, and that is logged at the `debug` level. See [Clients that do not authenticate](advanced.md#clients-that-do-not-authenticate).
-
 ## Access log
 
-The access log has a line for each request that ends, without a level. A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
 2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
+2026-11-28T10:15:12.400+07:00 127.0.0.1:53435 - "GET http://x.test/ HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="authentication failed as \"alice\""
+2026-11-28T10:15:13.000+07:00 203.0.113.9:51234 - "POST / HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"remote\""
+2026-11-28T10:15:40.000+07:00 127.0.0.1:53440 - - - sent=0 received=0 duration=10s route=(undef) error="closed: no accepted request within 10s"
 ```
 
 The fields are:
 
 - The client address.
-- The proxy user.
-- The request line, in quotes.
+- The authenticated proxy user.
+- The request line, in quotes (or `-` for connection-level errors before a request, such as TLS handshake errors or `auth_timeout`).
 - The response status.
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
-- `route=`, which is `(direct)`, `(undef)` (when no route was selected), or the name of the upstream.
-- `error=`, only if the request failed.
+- `route=`, which is `(direct)`, `(agent)` (on the `reverse-proxy` agent listener), `(undef)` (when no route was selected), or the name of the upstream.
+- `error=`, only if the request or connection failed. On `407` and `401` rejections, it names the failure reason (such as `"no credentials"` or `"authentication failed as \"<user>\""`).
 
 A field without a value is `-` (or `(undef)` for `route=`), such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
 

@@ -129,51 +129,52 @@ func TestAccessLogHidesURLPassword(t *testing.T) {
 	}
 }
 
-func TestFailedRequestWarnsWithoutAccessLog(t *testing.T) {
-	log, out := accessLogger(t, false)
-	server := loggedProxy(t, &Config{}, log)
-	proxyURL, _ := url.Parse(server.URL)
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
-	defer client.CloseIdleConnections()
-	resp, err := client.Get("http://127.0.0.1:1/missing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 502 {
-		t.Fatalf("status %d", resp.StatusCode)
-	}
-	line := out.waitFor(t, stamp+`\[warn\] request failed: 127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/missing HTTP/1\.1" 502 route=\(direct\) error="dial tcp 127\.0\.0\.1:1: `)
-	if strings.Contains(line, "sent=") {
-		t.Errorf("warning has access log fields: %s", line)
-	}
-	if n := strings.Count(out.String(), "\n"); n != 1 {
-		t.Errorf("access disabled, but %d lines were written:\n%s", n, out)
-	}
+func TestFailedRequestIsOnlyInAccessLog(t *testing.T) {
+	t.Run("access log disabled", func(t *testing.T) {
+		log, out := accessLogger(t, false)
+		server := loggedProxy(t, &Config{}, log)
+		proxyURL, _ := url.Parse(server.URL)
+		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+		defer client.CloseIdleConnections()
+		resp, err := client.Get("http://127.0.0.1:1/missing")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 502 {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+		if out.String() != "" {
+			t.Errorf("failed request wrote to main log:\n%s", out)
+		}
+	})
+
+	t.Run("access log enabled", func(t *testing.T) {
+		log, out := accessLogger(t, true)
+		server := loggedProxy(t, &Config{}, log)
+		conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprint(conn, "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n")
+		if resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 502 {
+			t.Fatalf("response: %v, %v", resp, err)
+		}
+		out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 sent=24 received=0 duration=\S+ route=\(direct\) error="dial tcp 127\.0\.0\.1:1: `)
+		if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "request failed:") {
+			t.Errorf("failed request wrote to main log:\n%s", out)
+		}
+	})
 }
 
-func TestFailedRequestIsInBothLogs(t *testing.T) {
-	log, out := accessLogger(t, true)
-	server := loggedProxy(t, &Config{}, log)
-	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	fmt.Fprint(conn, "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n")
-	if resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 502 {
-		t.Fatalf("response: %v, %v", resp, err)
-	}
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 sent=24 received=0 duration=\S+ route=\(direct\) error="dial tcp 127\.0\.0\.1:1: `)
-	out.waitFor(t, stamp+`\[warn\] request failed: .* "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 route=\(direct\) error="dial tcp`)
-}
-
-func TestAuthenticationFailureIsLoggedAsRejected(t *testing.T) {
+func TestAuthenticationFailureAndRejectionsAreInAccessLog(t *testing.T) {
 	log, out := accessLogger(t, true)
 	server := loggedProxy(t, &Config{Auth: &AuthConfig{Credentials: []Credential{{Username: "alice", Password: "secret"}}}}, log)
 	proxyURL, _ := url.Parse(server.URL)
-	proxyURL.User = url.UserPassword("alice", "wrong")
+
+	// Missing credentials.
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
 	defer client.CloseIdleConnections()
 	resp, err := client.Get("http://127.0.0.1:1/")
@@ -181,8 +182,37 @@ func TestAuthenticationFailureIsLoggedAsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/ HTTP/1\.1" 407 sent=30 received=0 duration=\S+ route=\(undef\)$`)
-	if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "wrong") {
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/ HTTP/1\.1" 407 sent=30 received=0 duration=\S+ route=\(undef\) error="no credentials"$`)
+
+	// Wrong password logs attempted username without password.
+	proxyURL.User = url.UserPassword("alice", "wrong")
+	client2 := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	defer client2.CloseIdleConnections()
+	resp, err = client2.Get("http://127.0.0.1:1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/ HTTP/1\.1" 407 sent=30 received=0 duration=\S+ route=\(undef\) error="authentication failed as \\"alice\\""$`)
+
+	// 400 rejection records reason.
+	conn, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "GET ftp://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic %s\r\n\r\n", base64.StdEncoding.EncodeToString([]byte("alice:secret")))
+	resp, err = http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
+	}
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ alice "GET ftp://example\.com/ HTTP/1\.1" 400 sent=\d+ received=0 duration=\S+ route=\(undef\) error="expected an absolute HTTP URL"$`)
+	if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "wrong") || strings.Contains(out.String(), "secret") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
 }
@@ -272,7 +302,9 @@ func TestAccessLogNamesTheUpstream(t *testing.T) {
 	}
 	// A request without a client address, like those inside the agent's tunnel.
 	out.waitFor(t, stamp+`- - "GET http://203\.0\.113\.5/ HTTP/1\.1" 502 sent=24 received=0 duration=\S+ route=office error="reverse agent \\"office\\" is not connected"$`)
-	out.waitFor(t, stamp+`\[warn\] request failed: - - "GET http://203\.0\.113\.5/ HTTP/1\.1" 502 route=office error=`)
+	if strings.Contains(out.String(), "[warn]") {
+		t.Errorf("failed request warned:\n%s", out)
+	}
 }
 
 func TestClientGivingUpIsNotAWarning(t *testing.T) {

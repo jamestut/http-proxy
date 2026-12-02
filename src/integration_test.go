@@ -317,7 +317,9 @@ func TestIntegrationUpstreamH2CMultiplexing(t *testing.T) {
 	}
 
 	waitLog(t, downLog, ` [debug] connected to upstream "u" over HTTP/2 (h2c)`+"\n")
-	waitLog(t, downLog, ` [debug] reusing the HTTP/2 connection to upstream "u"`+"\n")
+	if got := readLog(t, downLog); strings.Contains(got, "reusing the HTTP/2 connection") {
+		t.Errorf("per-request reuse debug line in main log:\n%s", got)
+	}
 	if got := strings.Count(readLog(t, downLog), `connected to upstream "u" over HTTP/2 (h2c)`); got != 1 {
 		t.Fatalf("h2c upstream connections = %d, want 1:\n%s", got, readLog(t, downLog))
 	}

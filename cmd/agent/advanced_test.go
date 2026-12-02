@@ -13,7 +13,8 @@ import (
 
 func writeAgentConfig(t *testing.T, path, logFile, advancedObject string) {
 	t.Helper()
-	data := fmt.Sprintf(`{"log":{"file":%q},"agent":{"address":"https://example.com:8443","auth":{"type":"basic","username":"agent1","password":"secret"}},"proxy":{}%s}`, logFile, advancedObject)
+	accessFile := filepath.Join(filepath.Dir(logFile), "access.log")
+	data := fmt.Sprintf(`{"log":{"file":%q,"access":{"enabled":true,"file":%q}},"agent":{"address":"https://example.com:8443","auth":{"type":"basic","username":"agent1","password":"secret"}},"proxy":{}%s}`, logFile, accessFile, advancedObject)
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}

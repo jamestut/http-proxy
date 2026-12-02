@@ -76,7 +76,7 @@ type Handler interface {
 }
 
 // NewProxyHandler returns a handler that routes requests by the current
-// configuration. It writes the access log and request failures to log, which
+// configuration. It writes the access log and shutdown warnings to log, which
 // may be nil.
 func NewProxyHandler(current *atomic.Pointer[Config], log *logging.Logger) Handler {
 	return &proxyHandler{current: current, log: log}
@@ -102,10 +102,11 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		info.reject(w, "proxy unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	user, ok := proxyAuthorized(r, cfg.Auth)
-	if !ok {
+	user, err := proxyAuthorized(r, cfg.Auth)
+	if err != nil {
 		listen.CloseAfterReply(w)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="http-proxy", charset="UTF-8"`)
+		info.note(err)
 		info.reject(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
@@ -118,10 +119,10 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.serveHTTP(w, r, cfg, info)
 }
 
-// finish writes the access log line of a request, and a warning if it failed.
-// The line follows the open line if there was one, even if the access log has
-// been disabled since. Holding the lock while the lines are written keeps the
-// open line of a request from being written after its closing line.
+// finish writes the access log line of a request. The line follows the open
+// line if there was one, even if the access log has been disabled since.
+// Holding the lock while the lines are written keeps the open line of a request
+// from being written after its closing line.
 func (p *proxyHandler) finish(info *requestInfo) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
@@ -130,9 +131,6 @@ func (p *proxyHandler) finish(info *requestInfo) {
 		info.stopOpen()
 	}
 	record := info.recordLocked()
-	if info.failure {
-		p.log.RequestFailed(record)
-	}
 	if info.opened {
 		p.log.AccessAfterOpen(record)
 	} else {
@@ -191,10 +189,9 @@ type requestInfo struct {
 	// transport reads on another goroutine.
 	body atomic.Int64
 
-	mu      sync.Mutex
-	route   string
-	err     error
-	failure bool
+	mu    sync.Mutex
+	route string
+	err   error
 	// opened is set when the open line was written, and finished when the
 	// request is over. stopOpen cancels the timer of the open line.
 	opened, finished bool
@@ -202,40 +199,15 @@ type requestInfo struct {
 }
 
 func newRequestInfo(r *http.Request) *requestInfo {
-	return &requestInfo{start: time.Now(), client: r.RemoteAddr, line: requestLine(r)}
-}
-
-// requestLine returns the request line as the client sent it, without any
-// password in the URL.
-func requestLine(r *http.Request) string {
-	target := r.RequestURI
-	if r.URL != nil && r.URL.User != nil && r.URL.Scheme != "" {
-		target = r.URL.Redacted()
-	}
-	return r.Method + " " + target + " " + r.Proto
+	return &requestInfo{start: time.Now(), client: r.RemoteAddr, line: logging.RequestLine(r)}
 }
 
 // reject answers with an error status and counts the body that was written.
 func (i *requestInfo) reject(w http.ResponseWriter, message string, status int) {
 	i.status = status
-	counter := &countingResponseWriter{ResponseWriter: w}
-	http.Error(counter, message, status)
-	i.sent += counter.n
+	i.note(errors.New(message))
+	i.sent += listen.WriteError(w, message, status)
 }
-
-// countingResponseWriter counts the bytes written to the body.
-type countingResponseWriter struct {
-	http.ResponseWriter
-	n int64
-}
-
-func (w *countingResponseWriter) Write(b []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(b)
-	w.n += int64(n)
-	return n, err
-}
-
-func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // setRoute records where the request was sent: "(direct)" or an upstream name.
 func (i *requestInfo) setRoute(route *string) {
@@ -251,20 +223,8 @@ func (i *requestInfo) setRoute(route *string) {
 	}
 }
 
-// fail records why the request failed. It is logged as a warning, unless the
-// client gave up on the request, which is only worth the access log.
-func (i *requestInfo) fail(r *http.Request, err error) {
-	if r.Context().Err() != nil {
-		i.note(err)
-		return
-	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.err, i.failure = err, true
-}
-
-// note records an error that is not worth a warning, such as a client that
-// went away, in the access log.
+// note records why the request failed in the access log, keeping the first
+// error if one was already recorded.
 func (i *requestInfo) note(err error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -316,33 +276,33 @@ func (r *trackingReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// proxyAuthorized reports whether the request carries a valid credential, and
-// the user it belongs to. The user is empty if no authentication is required.
-func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, bool) {
+// proxyAuthorized reports the authenticated user, or why authentication failed.
+// The user is empty if no authentication is required.
+func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, error) {
 	if auth == nil {
-		return "", true
+		return "", nil
 	}
 	header := r.Header.Get("Proxy-Authorization")
 	scheme, encoded, found := strings.Cut(header, " ")
 	if !found || !strings.EqualFold(scheme, "Basic") {
-		return "", false
+		return "", errors.New("no credentials")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
 	if err != nil {
-		return "", false
+		return "", errors.New("invalid credentials")
 	}
 	username, password, ok := strings.Cut(string(decoded), ":")
 	if !ok {
-		return "", false
+		return "", errors.New("invalid credentials")
 	}
 	valid := 0
 	for _, cred := range auth.Credentials {
 		valid |= subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username)) & subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password))
 	}
 	if valid != 1 {
-		return "", false
+		return "", fmt.Errorf("authentication failed as %q", username)
 	}
-	return username, true
+	return username, nil
 }
 
 func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
@@ -384,7 +344,7 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	}
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
-		info.fail(r, err)
+		info.note(err)
 		info.reject(w, "proxy connection failed", http.StatusBadGateway)
 		return
 	}
@@ -410,7 +370,7 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	sent, err := io.Copy(&flushingWriter{w: w}, body)
 	info.sent = sent
 	if body.err != nil && body.err != io.EOF {
-		info.fail(r, fmt.Errorf("read upstream response: %w", body.err))
+		info.note(fmt.Errorf("read upstream response: %w", body.err))
 	} else if err != nil {
 		info.note(err)
 	}
@@ -435,7 +395,7 @@ func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg 
 	}
 	upstream, err := p.dialTarget(r.Context(), cfg, target, info)
 	if err != nil {
-		info.fail(r, err)
+		info.note(err)
 		info.reject(w, "proxy connection failed", http.StatusBadGateway)
 		return
 	}
@@ -443,13 +403,13 @@ func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg 
 	if r.ProtoMajor == 1 {
 		hijacker, ok := w.(http.Hijacker)
 		if !ok {
-			info.fail(r, errors.New("the connection cannot be hijacked"))
+			info.note(errors.New("the connection cannot be hijacked"))
 			info.reject(w, "tunnel unavailable", http.StatusInternalServerError)
 			return
 		}
 		client, buffered, err := hijacker.Hijack()
 		if err != nil {
-			info.fail(r, fmt.Errorf("hijack connection: %w", err))
+			info.note(fmt.Errorf("hijack connection: %w", err))
 			return
 		}
 		defer client.Close()

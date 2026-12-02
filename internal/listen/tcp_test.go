@@ -1,7 +1,10 @@
 package listen
 
 import (
+	"errors"
 	"net"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -82,5 +85,48 @@ func TestAcceptedConnectionsGetTCPSettings(t *testing.T) {
 	}
 	if got := read(conn); got != want(first) {
 		t.Errorf("open connection: options = %+v, want %+v", got, want(first))
+	}
+}
+
+func TestTCPErrorLoggedOncePerConfigGenerationAndIgnoresBenignDisconnects(t *testing.T) {
+	log, logged := debugLogger(t)
+	port := listentest.FreePort(t)
+	first := advanced.TCPConfig{KeepAliveIdle: 15 * time.Second, KeepAliveInterval: 15 * time.Second, KeepAliveCount: 9}
+	g, err := Open(Options{Field: "listen", Scheme: "HTTP", TCP: first}, listed(t, local(port)), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+
+	// Benign client disconnects do not log and do not consume the logged-once flag.
+	g.logTCPError(g.tcp.Load(), syscall.ECONNRESET)
+	g.logTCPError(g.tcp.Load(), syscall.ENOTCONN)
+	if got := logged(); got != "" {
+		t.Fatalf("benign errors logged:\n%s", got)
+	}
+
+	// Persistent error logs once without a client address.
+	g.logTCPError(g.tcp.Load(), errors.New("invalid argument"))
+	g.logTCPError(g.tcp.Load(), errors.New("invalid argument"))
+	const want = "[warn] could not apply the advanced.tcp settings to accepted connections: invalid argument\n"
+	if got := logged(); strings.Count(got, want) != 1 {
+		t.Fatalf("want 1 warning, got:\n%s", got)
+	}
+
+	// Reload with identical TCP config keeps the logged-once flag.
+	g.SetTCP(first)
+	g.logTCPError(g.tcp.Load(), errors.New("invalid argument"))
+	if got := logged(); strings.Count(got, want) != 1 {
+		t.Fatalf("unchanged SetTCP re-logged:\n%s", got)
+	}
+
+	// Reload with changed TCP config resets the logged-once flag.
+	second := advanced.TCPConfig{KeepAliveIdle: 20 * time.Second, KeepAliveInterval: 15 * time.Second, KeepAliveCount: 9}
+	g.SetTCP(second)
+	g.logTCPError(g.tcp.Load(), errors.New("operation not supported"))
+	g.logTCPError(g.tcp.Load(), errors.New("operation not supported"))
+	const want2 = "[warn] could not apply the advanced.tcp settings to accepted connections: operation not supported\n"
+	if got := logged(); strings.Count(got, want2) != 1 || strings.Count(got, "[warn]") != 2 {
+		t.Fatalf("changed SetTCP logs:\n%s", got)
 	}
 }

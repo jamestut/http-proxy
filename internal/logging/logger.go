@@ -28,6 +28,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -52,11 +53,6 @@ type Logger struct {
 	mu     sync.Mutex // serializes Reload and Close, and guards cfg and closed
 	cfg    Config
 	closed bool
-
-	// limiters are the rate limiters that hold back a message for this
-	// logger. Close flushes them, so that the message is not lost.
-	limitersMu sync.Mutex
-	limiters   map[*RateLimiter]struct{}
 }
 
 // Open opens the logs described by cfg. Output without a file goes to stderr.
@@ -103,49 +99,11 @@ func (l *Logger) Reload(cfg Config) error {
 	return nil
 }
 
-// holdFor and release register a rate limiter that holds back a message for l,
-// and unregister it when the message is logged.
-func (l *Logger) holdFor(r *RateLimiter) {
-	if l == nil {
-		return
-	}
-	l.limitersMu.Lock()
-	defer l.limitersMu.Unlock()
-	if l.limiters == nil {
-		l.limiters = map[*RateLimiter]struct{}{}
-	}
-	l.limiters[r] = struct{}{}
-}
-
-func (l *Logger) release(r *RateLimiter) {
-	if l == nil {
-		return
-	}
-	l.limitersMu.Lock()
-	defer l.limitersMu.Unlock()
-	delete(l.limiters, r)
-}
-
-// flushLimiters logs the messages that rate limiters are still holding back.
-func (l *Logger) flushLimiters() {
-	l.limitersMu.Lock()
-	limiters := make([]*RateLimiter, 0, len(l.limiters))
-	for r := range l.limiters {
-		limiters = append(limiters, r)
-	}
-	l.limitersMu.Unlock()
-	for _, r := range limiters {
-		r.Flush()
-	}
-}
-
-// Close writes the messages that rate limiters are holding back, and closes
-// the log files. Later messages are discarded.
+// Close closes the log files. Later messages are discarded.
 func (l *Logger) Close() error {
 	if l == nil {
 		return nil
 	}
-	l.flushLimiters()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
@@ -184,13 +142,20 @@ func (l *Logger) logf(level slog.Level, format string, args ...any) {
 	l.slog.Log(context.Background(), level, fmt.Sprintf(format, args...))
 }
 
-// ErrorLog returns a standard logger for http.Server.ErrorLog. See
-// RedirectStdlib for the levels it writes at.
+// ErrorLog returns a standard logger for http.Server.ErrorLog. Accept errors
+// and handler panics go to the main log at the error level; per-connection
+// errors such as TLS handshake failures go to the access log.
 func (l *Logger) ErrorLog() *log.Logger {
+	return l.ErrorLogFor("")
+}
+
+// ErrorLogFor is like ErrorLog, but sets Route on the access log lines it
+// writes.
+func (l *Logger) ErrorLogFor(route string) *log.Logger {
 	if l == nil {
 		return log.New(io.Discard, "", 0)
 	}
-	return log.New(stdlibWriter{l}, "", 0)
+	return log.New(serverErrorWriter{l: l, route: route}, "", 0)
 }
 
 // RedirectStdlib makes the standard log package write to l, for libraries
@@ -212,6 +177,43 @@ func (l *Logger) RedirectStdlib() (restore func()) {
 		log.SetOutput(output)
 		log.SetFlags(flags)
 	}
+}
+
+// serverErrorWriter routes http.Server.ErrorLog lines: accept errors and
+// handler panics go to the main log at error, and connection errors go to the
+// access log.
+type serverErrorWriter struct {
+	l     *Logger
+	route string
+}
+
+func (w serverErrorWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSuffix(string(p), "\n")
+	if stdlibLevel(msg) == slog.LevelError {
+		w.l.logf(slog.LevelError, "%s", msg)
+		return len(p), nil
+	}
+	client, errMsg := parseServerError(msg)
+	w.l.Access(AccessRecord{
+		Client: client,
+		Route:  w.route,
+		Err:    errors.New(errMsg),
+	})
+	return len(p), nil
+}
+
+func parseServerError(msg string) (client, errMsg string) {
+	if rest, ok := strings.CutPrefix(msg, "http: TLS handshake error from "); ok {
+		if addr, reason, ok := strings.Cut(rest, ": "); ok {
+			return addr, "TLS handshake error: " + reason
+		}
+	}
+	if rest, ok := strings.CutPrefix(msg, "http2: server: error reading preface from client "); ok {
+		if addr, reason, ok := strings.Cut(rest, ": "); ok {
+			return addr, "HTTP/2 preface error: " + reason
+		}
+	}
+	return "", msg
 }
 
 // stdlibWriter receives the lines of a standard logger.
@@ -301,17 +303,14 @@ func (l *Logger) AccessOpen(r AccessRecord) bool {
 	return true
 }
 
-// RequestFailed logs a failed request in the main log at the warn level, so
-// that failures are visible even when the access log is off.
-func (l *Logger) RequestFailed(r AccessRecord) {
-	if l == nil || slog.LevelWarn < l.level.Level() {
-		return
+// RequestLine returns the request line as the client sent it, without any
+// password in the URL.
+func RequestLine(r *http.Request) string {
+	target := r.RequestURI
+	if r.URL != nil && r.URL.User != nil && r.URL.Scheme != "" {
+		target = r.URL.Redacted()
 	}
-	text := "request failed: " + string(r.appendFields(nil)) + " route=" + routeLabel(r.Route)
-	if r.Err != nil {
-		text += " error=" + strconv.QuoteToASCII(r.Err.Error())
-	}
-	l.slog.Log(context.Background(), slog.LevelWarn, text)
+	return r.Method + " " + target + " " + r.Proto
 }
 
 // appendFields appends the client, user, request line, and status.
@@ -320,7 +319,11 @@ func (r AccessRecord) appendFields(b []byte) []byte {
 	b = append(b, ' ')
 	b = append(b, dash(r.User)...)
 	b = append(b, ' ')
-	b = strconv.AppendQuoteToASCII(b, r.Request)
+	if r.Request == "" {
+		b = append(b, '-')
+	} else {
+		b = strconv.AppendQuoteToASCII(b, r.Request)
+	}
 	b = append(b, ' ')
 	if r.Status == 0 {
 		return append(b, '-')

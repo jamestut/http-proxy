@@ -183,7 +183,8 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), certPEM, 0600); err != nil {
 		t.Fatal(err)
 	}
-	logObject := fmt.Sprintf(`{"level":"debug","file":%q}`, e.mainLog)
+	accessLog := filepath.Join(dir, "access.log")
+	logObject := fmt.Sprintf(`{"level":"debug","file":%q,"access":{"enabled":true,"file":%q}}`, e.mainLog, accessLog)
 	e.write("one", ts.URL, nil, logObject)
 	s, err := newService(e.path)
 	if err != nil {

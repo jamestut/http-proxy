@@ -26,11 +26,6 @@ import (
 	"http-proxy/internal/logging"
 )
 
-// failedLoginInterval is the shortest time between two warnings about agents
-// that failed to log in, so that a client guessing credentials cannot flood
-// the log.
-const failedLoginInterval = 10 * time.Second
-
 const stopPath = "/_reverse/terminate"
 
 // limitHeader is set on the 503 reply of an agent that refuses a tunnel
@@ -55,7 +50,6 @@ type Server struct {
 	// connectTimeout is how long Dial may take to open a tunnel.
 	connectTimeout time.Duration
 	log            *logging.Logger
-	failedLogins   *logging.RateLimiter
 }
 type session struct {
 	cc     *http2.ClientConn
@@ -75,7 +69,7 @@ func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Du
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 5 * time.Second
 	}
-	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log, failedLogins: logging.NewRateLimiter(failedLoginInterval)}
+	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log}
 }
 
 // SetShutdownTimeout configures the time allowed for subsequent terminations.
@@ -107,46 +101,58 @@ func (s *Server) SetConnectTimeout(timeout time.Duration) {
 
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
 
-// rejectUnaccepted answers a request that was not accepted and closes the
-// connection, so that an unauthenticated client cannot hold it open.
-func rejectUnaccepted(w http.ResponseWriter, message string, status int) {
-	listen.CloseAfterReply(w)
-	http.Error(w, message, status)
+const agentRoute = "(agent)"
+
+// rejectAccess writes an error reply and records it in the access log.
+func rejectAccess(log *logging.Logger, w http.ResponseWriter, r *http.Request, route, message string, status int, closeConn bool, err error) {
+	if closeConn {
+		listen.CloseAfterReply(w)
+	}
+	sent := listen.WriteError(w, message, status)
+	if err == nil {
+		err = errors.New(message)
+	}
+	log.Access(logging.AccessRecord{
+		Client:  r.RemoteAddr,
+		Request: logging.RequestLine(r),
+		Status:  status,
+		Sent:    sent,
+		Route:   route,
+		Err:     err,
+	})
 }
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor != 2 || r.Method != http.MethodPost {
-		rejectUnaccepted(w, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported)
+		rejectAccess(s.log, w, r, agentRoute, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported, true, nil)
 		return
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok || s.auth == nil {
-		s.failedLogins.Warnf(s.log, "agent from %s sent no credentials", r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		rejectUnaccepted(w, "unauthorized", http.StatusUnauthorized)
+		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, errors.New("no credentials"))
 		return
 	}
 	s.replace.Lock()
 	name, ok := s.auth(user, pass)
 	if !ok || name == "" {
 		s.replace.Unlock()
-		s.failedLogins.Warnf(s.log, "agent from %s failed authentication as %q", r.RemoteAddr, user)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		rejectUnaccepted(w, "unauthorized", http.StatusUnauthorized)
+		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, fmt.Errorf("authentication failed as %q", user))
 		return
 	}
 	listen.MarkAccepted(r.Context())
 	f, ok := w.(http.Flusher)
 	if !ok {
 		s.replace.Unlock()
-		http.Error(w, "streaming unavailable", http.StatusInternalServerError)
+		rejectAccess(s.log, w, r, agentRoute, "streaming unavailable", http.StatusInternalServerError, false, nil)
 		return
 	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		s.replace.Unlock()
-		rejectUnaccepted(w, "server closed", http.StatusServiceUnavailable)
+		rejectAccess(s.log, w, r, agentRoute, "server closed", http.StatusServiceUnavailable, true, nil)
 		return
 	}
 	link := s.agentLink.WithDefaults()
@@ -154,7 +160,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.replace.Unlock()
 	controller := http.NewResponseController(w)
 	if err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		http.Error(w, "streaming deadline unavailable", http.StatusInternalServerError)
+		rejectAccess(s.log, w, r, agentRoute, "streaming deadline unavailable", http.StatusInternalServerError, false, nil)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -360,7 +366,6 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	if limit <= 0 {
 		limit = advanced.DefaultConnectTimeout
 	}
-	s.log.Debugf("opening a tunnel to %s through agent %q", target, name)
 	ctx, cancel := context.WithCancel(ctx)
 	// The connection ends by its own limit, or by the time that the request
 	// has left if a dial before this one used some of it. A time that has
@@ -667,8 +672,10 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			}
 			return
 		}
+		// The reverse proxy's address is not the client's.
+		r.RemoteAddr = ""
 		if opts.Handler == nil {
-			http.Error(w, "no handler", http.StatusServiceUnavailable)
+			rejectAccess(opts.Log, w, r, "", "no handler", http.StatusServiceUnavailable, false, nil)
 			return
 		}
 		// The link allows one stream more than max_tunnels, which is kept for
@@ -676,12 +683,10 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		if open.Add(1) > int64(link.MaxTunnels) {
 			open.Add(-1)
 			w.Header().Set(limitHeader, limitMaxTunnels)
-			http.Error(w, "too many open tunnels", http.StatusServiceUnavailable)
+			rejectAccess(opts.Log, w, r, "", "too many open tunnels", http.StatusServiceUnavailable, false, nil)
 			return
 		}
 		defer open.Add(-1)
-		// The reverse proxy's address is not the client's.
-		r.RemoteAddr = ""
 		opts.Handler.ServeHTTP(w, r)
 	})
 	done := make(chan struct{})

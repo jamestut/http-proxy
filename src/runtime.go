@@ -65,6 +65,7 @@ func newService(path string) (_ *service, err error) {
 		}
 	}
 	s.listeners.LogListening()
+	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	return s, nil
 }
@@ -96,6 +97,7 @@ func (s *service) Reload() error {
 	}
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
+	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
 	s.listeners.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)

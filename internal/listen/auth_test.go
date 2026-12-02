@@ -51,15 +51,18 @@ func authHandler(w http.ResponseWriter, r *http.Request) {
 
 func debugLogger(t *testing.T) (*logging.Logger, func() string) {
 	t.Helper()
-	file := filepath.Join(t.TempDir(), "main.log")
-	log, err := logging.Open(logging.Config{Level: slog.LevelDebug, File: file}, io.Discard)
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.log")
+	accessFile := filepath.Join(dir, "access.log")
+	log, err := logging.Open(logging.Config{Level: slog.LevelDebug, File: mainFile, Access: logging.AccessConfig{Enabled: true, File: accessFile}}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { log.Close() })
 	return log, func() string {
-		data, _ := os.ReadFile(file)
-		return string(data)
+		mainData, _ := os.ReadFile(mainFile)
+		accessData, _ := os.ReadFile(accessFile)
+		return string(mainData) + string(accessData)
 	}
 }
 
@@ -146,9 +149,9 @@ func TestAuthTimeoutClosesConnectionWithoutAcceptedRequest(t *testing.T) {
 		}
 	})
 
-	waitLogged(t, logged, "closed connection from ")
-	if !strings.Contains(logged(), "no accepted request within 200ms") || !strings.Contains(logged(), "[debug]") {
-		t.Errorf("log lacks the debug line:\n%s", logged())
+	waitLogged(t, logged, `error="closed: no accepted request within 200ms"`)
+	if strings.Contains(logged(), "[debug]") || strings.Contains(logged(), "[warn]") {
+		t.Errorf("auth timeout logged to main log instead of access log:\n%s", logged())
 	}
 }
 

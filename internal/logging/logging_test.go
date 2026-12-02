@@ -162,21 +162,50 @@ func TestMessagesStayOnOneLine(t *testing.T) {
 	}
 }
 
-func TestErrorLogIsDebug(t *testing.T) {
-	l, stderr := open(t, Config{Level: slog.LevelInfo})
+func TestErrorLogRoutesConnectionErrorsToAccessLog(t *testing.T) {
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.log")
+	accessFile := filepath.Join(dir, "access.log")
+
+	// When the access log is disabled, connection errors are discarded.
+	l, _ := open(t, Config{Level: slog.LevelDebug, File: mainFile, Access: AccessConfig{Enabled: false, File: accessFile}})
 	l.ErrorLog().Printf("http: TLS handshake error from 10.0.0.1:5000: EOF")
-	if stderr.String() != "" {
-		t.Fatalf("info level wrote %q", stderr.String())
+	if got := read(t, mainFile); got != "" {
+		t.Fatalf("main log wrote %q", got)
 	}
-	l, stderr = open(t, Config{Level: slog.LevelDebug})
+	if got := read(t, accessFile); got != "" {
+		t.Fatalf("disabled access log wrote %q", got)
+	}
+
+	// When enabled, connection errors go to the access log and never the main log.
+	l, _ = open(t, Config{Level: slog.LevelInfo, File: mainFile, Access: AccessConfig{Enabled: true, File: accessFile}})
 	l.ErrorLog().Printf("http: TLS handshake error from 10.0.0.1:5000: EOF")
-	if !regexp.MustCompile(`^` + timestamp + ` \[debug\] http: TLS handshake error from 10\.0\.0\.1:5000: EOF\n$`).MatchString(stderr.String()) {
-		t.Errorf("debug level wrote %q", stderr.String())
+	l.ErrorLogFor("(agent)").Printf("http2: server: error reading preface from client 10.0.0.2:6000: EOF")
+	l.ErrorLog().Printf("http: other server error")
+	if got := read(t, mainFile); got != "" {
+		t.Fatalf("main log wrote %q", got)
+	}
+	lines := strings.Split(strings.TrimSuffix(read(t, accessFile), "\n"), "\n")
+	want := []string{
+		`^` + timestamp + ` 10\.0\.0\.1:5000 - - - sent=0 received=0 duration=0s route=\(undef\) error="TLS handshake error: EOF"$`,
+		`^` + timestamp + ` 10\.0\.0\.2:6000 - - - sent=0 received=0 duration=0s route=\(agent\) error="HTTP/2 preface error: EOF"$`,
+		`^` + timestamp + ` - - - - sent=0 received=0 duration=0s route=\(undef\) error="http: other server error"$`,
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("access lines = %q", lines)
+	}
+	for i, pattern := range want {
+		if !regexp.MustCompile(pattern).MatchString(lines[i]) {
+			t.Errorf("line %d = %q, want match for %s", i, lines[i], pattern)
+		}
 	}
 }
 
 func TestErrorLogKeepsPanicsAndAcceptFailures(t *testing.T) {
-	l, stderr := open(t, Config{Level: slog.LevelInfo})
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.log")
+	accessFile := filepath.Join(dir, "access.log")
+	l, _ := open(t, Config{Level: slog.LevelInfo, File: mainFile, Access: AccessConfig{Enabled: true, File: accessFile}})
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { panic("boom") }))
 	ts.Config.ErrorLog = l.ErrorLog()
 	ts.Start()
@@ -184,22 +213,25 @@ func TestErrorLogKeepsPanicsAndAcceptFailures(t *testing.T) {
 	if resp, err := http.Get(ts.URL); err == nil {
 		resp.Body.Close()
 	}
-	// A handshake error is noise and stays hidden at the default level.
+	// A handshake error goes only to the access log.
 	l.ErrorLog().Printf("http: TLS handshake error from 10.0.0.1:5000: EOF")
 	l.ErrorLog().Printf("http: Accept error: too many open files; retrying in 5ms")
 	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(stderr.String(), "[error] http: Accept error: too many open files; retrying in 5ms\n") {
+	for !strings.Contains(read(t, mainFile), "[error] http: Accept error: too many open files; retrying in 5ms\n") {
 		if time.Now().After(deadline) {
-			t.Fatalf("no accept error line:\n%s", stderr)
+			t.Fatalf("no accept error line:\n%s", read(t, mainFile))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	got := stderr.String()
+	got := read(t, mainFile)
 	if !regexp.MustCompile(timestamp + ` \[error\] http: panic serving 127\.0\.0\.1:\d+: boom\\ngoroutine `).MatchString(got) {
 		t.Errorf("no panic line at the error level:\n%s", got)
 	}
 	if strings.Contains(got, "TLS handshake") || strings.Count(got, "\n") != 2 {
-		t.Errorf("unexpected output:\n%s", got)
+		t.Errorf("unexpected main log output:\n%s", got)
+	}
+	if acc := read(t, accessFile); !strings.Contains(acc, `error="TLS handshake error: EOF"`) || strings.Count(acc, "\n") != 1 {
+		t.Errorf("unexpected access log output:\n%s", acc)
 	}
 }
 
@@ -246,8 +278,8 @@ func TestNilLoggerDiscards(t *testing.T) {
 	if l.AccessOpen(AccessRecord{}) {
 		t.Error("a nil logger wrote an open line")
 	}
-	l.RequestFailed(AccessRecord{})
 	l.ErrorLog().Print("x")
+	l.ErrorLogFor("(agent)").Print("x")
 	l.RedirectStdlib()()
 	if l.AccessEnabled() || l.MainIsFile() || l.Reload(Config{}) != nil || l.Close() != nil {
 		t.Fatal("nil logger misbehaves")
@@ -471,6 +503,9 @@ func TestAccessLineFormat(t *testing.T) {
 		Client: "127.0.0.1:53432", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 200,
 		Route: "-",
 	})
+	l.Access(AccessRecord{
+		Client: "127.0.0.1:53433", Duration: 10 * time.Second, Err: errors.New("closed: no accepted request within 10s"),
+	})
 	lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
 	want := []string{
 		`^` + timestamp + ` 127\.0\.0\.1:53422 alice "CONNECT example\.com:443 HTTP/1\.1" 200 sent=5123 received=812 duration=1\.234s route=office$`,
@@ -478,6 +513,7 @@ func TestAccessLineFormat(t *testing.T) {
 		`^` + timestamp + ` - - "GET http://x\.test/\\"quoted\\"\\n" - sent=0 received=0 duration=0s route=\(undef\)$`,
 		`^` + timestamp + ` 127\.0\.0\.1:53431 alice "GET http://x\.test/ HTTP/1\.1" 200 sent=0 received=0 duration=0s route=direct$`,
 		`^` + timestamp + ` 127\.0\.0\.1:53432 alice "GET http://x\.test/ HTTP/1\.1" 200 sent=0 received=0 duration=0s route=-$`,
+		`^` + timestamp + ` 127\.0\.0\.1:53433 - - - sent=0 received=0 duration=10s route=\(undef\) error="closed: no accepted request within 10s"$`,
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("lines = %q", lines)
@@ -497,20 +533,42 @@ func TestAccessDisabledWritesNothing(t *testing.T) {
 	}
 }
 
-func TestRequestFailedLine(t *testing.T) {
-	l, stderr := open(t, Config{Level: slog.LevelWarn})
-	l.RequestFailed(AccessRecord{
-		Client: "127.0.0.1:53430", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 502,
-		Sent: 24, Route: "(direct)", Err: errors.New("dial tcp 10.0.0.5:80: i/o timeout"),
-	})
-	want := `^` + timestamp + ` \[warn\] request failed: 127\.0\.0\.1:53430 alice "GET http://x\.test/ HTTP/1\.1" 502 route=\(direct\) error="dial tcp 10\.0\.0\.5:80: i/o timeout"\n$`
-	if !regexp.MustCompile(want).MatchString(stderr.String()) {
-		t.Errorf("wrote %q", stderr.String())
-	}
-	l, stderr = open(t, Config{Level: slog.LevelError})
-	l.RequestFailed(AccessRecord{Request: "GET / HTTP/1.1"})
-	if stderr.String() != "" {
-		t.Errorf("error level wrote %q", stderr.String())
+func TestConfigLogWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{
+			name: "access disabled",
+			cfg:  Config{Level: slog.LevelInfo},
+			want: "[warn] log.access.enabled is false, so access logs (including request and authentication failures) are not written\n",
+		},
+		{
+			name: "access enabled without file",
+			cfg:  Config{Level: slog.LevelInfo, Access: AccessConfig{Enabled: true}},
+			want: "[warn] log.access.file is not set, so access logs are written to stderr\n",
+		},
+		{
+			name: "access enabled with file",
+			cfg:  Config{Level: slog.LevelInfo, Access: AccessConfig{Enabled: true, File: filepath.Join(t.TempDir(), "access.log")}},
+			want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, stderr := open(t, tc.cfg)
+			tc.cfg.LogWarnings(l)
+			got := stderr.String()
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("wrote %q, want nothing", got)
+				}
+				return
+			}
+			if !strings.HasSuffix(got, tc.want) {
+				t.Fatalf("wrote %q, want suffix %q", got, tc.want)
+			}
+		})
 	}
 }
 

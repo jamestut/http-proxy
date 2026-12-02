@@ -24,7 +24,7 @@ var tunnelHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request
 func testLogger(t *testing.T) (*logging.Logger, *safeBuffer) {
 	t.Helper()
 	out := new(safeBuffer)
-	l, err := logging.Open(logging.Config{Level: slog.LevelDebug}, out)
+	l, err := logging.Open(logging.Config{Level: slog.LevelDebug, Access: logging.AccessConfig{Enabled: true}}, out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +83,6 @@ func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	serverLog, serverOut := testLogger(t)
 	agentLog, agentOut := testLogger(t)
 	s, ts, roots := registrationServer(t, &serverPassword, serverLog)
-	// This test counts every failed login, so none may be held back.
-	s.failedLogins = logging.NewRateLimiter(0)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -106,8 +104,10 @@ func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	waitForLog(t, serverOut, `[info] disconnecting agent "agent" from `, 1)
 	waitForLog(t, serverOut, ": credentials changed\n", 1)
 	// The agent is not told to exit. It keeps trying with the credentials it has.
-	waitForLog(t, serverOut, `[warn] agent from `, 2)
-	waitForLog(t, serverOut, ` failed authentication as "agent"`, 2)
+	waitForLog(t, serverOut, `route=(agent) error="authentication failed as \"agent\""`, 2)
+	if strings.Contains(serverOut.String(), "[warn]") {
+		t.Errorf("failed agent auth warned in main log:\n%s", serverOut)
+	}
 	waitForLog(t, agentOut, "[warn] connection to "+ts.URL+" lost: ", 1)
 	waitForLog(t, agentOut, "rejected the credentials", 1)
 	select {

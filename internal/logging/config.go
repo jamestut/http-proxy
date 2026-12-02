@@ -107,3 +107,14 @@ func levelName(level slog.Level) string {
 		return "debug"
 	}
 }
+
+// LogWarnings logs warnings about the access log configuration.
+func (c Config) LogWarnings(log *Logger) {
+	if !c.Access.Enabled {
+		log.Warnf("log.access.enabled is false, so access logs (including request and authentication failures) are not written")
+		return
+	}
+	if c.Access.File == "" {
+		log.Warnf("log.access.file is not set, so access logs are written to stderr")
+	}
+}

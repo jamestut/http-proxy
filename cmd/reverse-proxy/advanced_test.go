@@ -194,11 +194,12 @@ func TestAdvancedAgentLinkConfig(t *testing.T) {
 // agents that connect afterwards, warn.
 func TestAdvancedAgentLinkReload(t *testing.T) {
 	e := newLogTestEnv(t)
-	e.write(nil, map[string]any{"file": e.mainLog})
+	logCfg := e.logWithAccess()
+	e.write(nil, logCfg)
 	s := e.start()
 
 	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 5}}
-	e.write(nil, map[string]any{"file": e.mainLog})
+	e.write(nil, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +211,7 @@ func TestAdvancedAgentLinkReload(t *testing.T) {
 	}
 
 	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 6, "tunnel_buffer": 100, "ping_idle": 40, "ping_timeout": 25}}
-	e.write(nil, map[string]any{"file": e.mainLog})
+	e.write(nil, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}

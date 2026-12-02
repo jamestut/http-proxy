@@ -72,9 +72,11 @@ func TestRuntimeLogsToConfiguredFiles(t *testing.T) {
 	}
 	resp.Body.Close()
 	waitLog(t, accessLog, `"GET http://127.0.0.1:1/ HTTP/1.1" 502 sent=`)
-	waitLog(t, mainLog, ` [warn] request failed: `)
-	if strings.Contains(readLog(t, mainLog), "sent=") || strings.Contains(readLog(t, accessLog), "[") {
-		t.Errorf("logs are mixed up:\nmain:\n%s\naccess:\n%s", readLog(t, mainLog), readLog(t, accessLog))
+	if got := readLog(t, mainLog); strings.Contains(got, "sent=") || strings.Contains(got, "request failed:") || strings.Contains(got, "[warn]") {
+		t.Errorf("main log has access/request failure:\nmain:\n%s\naccess:\n%s", got, readLog(t, accessLog))
+	}
+	if strings.Contains(readLog(t, accessLog), "[") {
+		t.Errorf("access log has main log level:\n%s", readLog(t, accessLog))
 	}
 }
 
@@ -139,16 +141,16 @@ func TestRuntimeLogReload(t *testing.T) {
 	}
 }
 
-func TestRuntimeStdlibServerErrorsAreDebug(t *testing.T) {
+func TestRuntimeStdlibServerErrorsGoToAccessLog(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	mainLog := filepath.Join(dir, "main.log")
+	mainLog, accessLog := filepath.Join(dir, "main.log"), filepath.Join(dir, "access.log")
 	addr := runtimeTestAddress(t)
 	cert, key := runtimeCert(t, dir, "server")
-	config := func(level string) string {
-		return fmt.Sprintf(`{"listen":%s,"log":{"level":%q,"file":%q},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), level, mainLog, cert, key)
+	config := func(level string, accessEnabled bool) string {
+		return fmt.Sprintf(`{"listen":%s,"log":{"level":%q,"file":%q,"access":{"enabled":%t,"file":%q}},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), level, mainLog, accessEnabled, accessLog, cert, key)
 	}
-	runtimeWrite(t, path, config("info"))
+	runtimeWrite(t, path, config("debug", false))
 	runtimeStart(t, path)
 	handshake := func() {
 		t.Helper()
@@ -163,15 +165,18 @@ func TestRuntimeStdlibServerErrorsAreDebug(t *testing.T) {
 	}
 	handshake()
 	time.Sleep(100 * time.Millisecond)
-	if strings.Contains(readLog(t, mainLog), "TLS handshake error") {
-		t.Fatalf("handshake error logged at info:\n%s", readLog(t, mainLog))
+	if strings.Contains(readLog(t, mainLog), "TLS handshake error") || readLog(t, accessLog) != "" {
+		t.Fatalf("handshake error logged with access disabled:\nmain:\n%s\naccess:\n%s", readLog(t, mainLog), readLog(t, accessLog))
 	}
-	runtimeWrite(t, path, config("debug"))
+	runtimeWrite(t, path, config("info", true))
 	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	handshake()
-	waitLog(t, mainLog, " [debug] http: TLS handshake error from ")
+	waitLog(t, accessLog, `error="TLS handshake error: `)
+	if strings.Contains(readLog(t, mainLog), "TLS handshake error") {
+		t.Fatalf("handshake error leaked to main log:\n%s", readLog(t, mainLog))
+	}
 }
 
 // TestReloadWarnsAboutNewCertificate checks that a reload that changes the
@@ -180,12 +185,12 @@ func TestRuntimeStdlibServerErrorsAreDebug(t *testing.T) {
 func TestReloadWarnsAboutNewCertificate(t *testing.T) {
 	dir := runtimeTestDir(t)
 	path := filepath.Join(dir, "config.json")
-	mainLog := filepath.Join(dir, "main.log")
+	mainLog, accessLog := filepath.Join(dir, "main.log"), filepath.Join(dir, "access.log")
 	addr := runtimeTestAddress(t)
 	cert, key := runtimeCert(t, dir, "first")
 	otherCert, otherKey := runtimeCert(t, dir, "second")
 	config := func(cert, key string) string {
-		return fmt.Sprintf(`{"listen":%s,"log":{"file":%q},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), mainLog, cert, key)
+		return fmt.Sprintf(`{"listen":%s,"log":{"file":%q,"access":{"enabled":true,"file":%q}},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), mainLog, accessLog, cert, key)
 	}
 	runtimeWrite(t, path, config(cert, key))
 	runtimeStart(t, path)

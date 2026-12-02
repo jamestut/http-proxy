@@ -77,7 +77,7 @@
       // Optional | Default: stderr | Reload: requires restart (reload rejected)
       // "file": "agent-access.log",
 
-      // Write the access log lines of proxied requests. See docs/logging.md#open-lines.
+      // Write the access log lines of requests, authentication failures, and connection errors (logs warning when false). See docs/logging.md#access-log.
       // Optional | Default: false | Reload: applies
       "enabled": false
     }

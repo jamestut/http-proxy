@@ -23,10 +23,10 @@ In `reverse-proxy`, the `listeners` group applies to the client addresses (`list
 A client that connects but never authenticates must not be able to hold a connection open. Three things make sure of it.
 
 - A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` from the agent listener, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body.
-- A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program logs that at the `debug` level. Once a connection has had an accepted request, this timer never runs again.
+- A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program records that in the [access log](logging.md#access-log). Once a connection has had an accepted request, this timer never runs again.
 - A client has `header_timeout` to send the headers of a request, and for HTTP/2 without TLS (h2c) the HTTP/2 preface.
 
-A client without valid credentials can therefore hold a connection for at most `auth_timeout`. A flood of failed agent logins also cannot flood the log. See [Failed agent logins](logging.md#failed-agent-logins).
+A client without valid credentials can therefore hold a connection for at most `auth_timeout`.
 
 ## Idle connections
 
@@ -48,7 +48,7 @@ If a peer disappears without closing its connection, for example because its mac
 - **The retransmission limit of the system**. A peer that vanishes while the program is sending data to it never acknowledges that data. The system gives up after its own retransmission limit, which is about 15 minutes by default on Linux.
 - **HTTP/2 pings**, for the connections that use HTTP/2. See [Idle connections](#idle-connections).
 
-The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection. How the program logs the warnings that it holds back is described in [Failed agent logins](logging.md#failed-agent-logins).
+The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. If the system refuses the settings for accepted connections (other than connections already reset or disconnected by the peer), the program logs one `warn` for the active `advanced.tcp` configuration and keeps the connections.
 
 ### Retransmit timeout
 

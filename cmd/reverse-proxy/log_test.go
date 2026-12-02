@@ -113,6 +113,10 @@ func (e *logTestEnv) start() *service {
 	return s
 }
 
+func (e *logTestEnv) logWithAccess() map[string]any {
+	return map[string]any{"file": e.mainLog, "access": map[string]any{"enabled": true, "file": filepath.Join(e.dir, "access.log")}}
+}
+
 func (e *logTestEnv) log() string {
 	e.t.Helper()
 	data, err := os.ReadFile(e.mainLog)
@@ -166,7 +170,8 @@ func TestReloadLogSettingsAndLogFileRejection(t *testing.T) {
 
 func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 	e := newLogTestEnv(t)
-	e.write(nil, map[string]any{"file": e.mainLog})
+	logCfg := e.logWithAccess()
+	e.write(nil, logCfg)
 	s := e.start()
 
 	// A reload that changes nothing is silent.
@@ -177,11 +182,11 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatalf("unchanged reload warned:\n%s", e.log())
 	}
 
-	e.write(map[string]any{"ping_idle": 10}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10}, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5}, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +207,7 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert, key, _ := testCertificate(t, otherDir)
-	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "tls": map[string]any{"cert": cert, "key": key}}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "tls": map[string]any{"cert": cert, "key": key}}, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -217,13 +222,14 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 // silent.
 func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 	e := newLogTestEnv(t)
+	logCfg := e.logWithAccess()
 	clientDir := filepath.Join(e.dir, "clients")
 	if err := os.Mkdir(clientDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	clientCert, clientKey, _ := testCertificate(t, clientDir)
 	e.proxy = map[string]any{"tls": map[string]any{"cert": clientCert, "key": clientKey}}
-	e.write(nil, map[string]any{"file": e.mainLog})
+	e.write(nil, logCfg)
 	s := e.start()
 	const (
 		clientWarning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
@@ -248,7 +254,7 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentCert, agentKey, _ := testCertificate(t, agentDir)
-	e.write(map[string]any{"tls": map[string]any{"cert": agentCert, "key": agentKey}}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"tls": map[string]any{"cert": agentCert, "key": agentKey}}, logCfg)
 	reload()
 	if count(agentWarning) != 1 || count("[warn]") != 1 {
 		t.Fatalf("new agent certificate:\n%s", e.log())
@@ -278,7 +284,7 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 
 	// Removing proxy.tls is still rejected, and warns about nothing.
 	e.proxy = map[string]any{}
-	e.write(nil, map[string]any{"file": e.mainLog})
+	e.write(nil, logCfg)
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": proxy.tls: switching the client listener between HTTP and HTTPS requires a restart" {
 		t.Errorf("removing proxy.tls: error = %v", err)
 	}
@@ -289,13 +295,14 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 
 func TestRejectedReloadDoesNotWarn(t *testing.T) {
 	e := newLogTestEnv(t)
-	e.write(nil, map[string]any{"file": e.mainLog})
+	logCfg := e.logWithAccess()
+	e.write(nil, logCfg)
 	s := e.start()
-	e.write(map[string]any{"ping_idle": 10, "listen": []any{}}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "listen": []any{}}, logCfg)
 	if err := s.Reload(); err == nil {
 		t.Fatal("empty agent listen list accepted")
 	}
-	e.write(map[string]any{"ping_idle": "bogus"}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": "bogus"}, logCfg)
 	if err := s.Reload(); err == nil {
 		t.Fatal("invalid duration accepted")
 	}
@@ -579,9 +586,10 @@ func TestReloadRejectsAgentListenerModeSwitch(t *testing.T) {
 
 	// HTTPS -> HTTP is rejected.
 	e := newLogTestEnv(t)
-	e.write(nil, map[string]any{"file": e.mainLog})
+	logCfg := e.logWithAccess()
+	e.write(nil, logCfg)
 	s := e.start()
-	e.write(map[string]any{"tls": nil}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"tls": nil}, logCfg)
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": "+wantErr {
 		t.Fatalf("removing agent_listener.tls: error = %v", err)
 	}
@@ -594,11 +602,12 @@ func TestReloadRejectsAgentListenerModeSwitch(t *testing.T) {
 
 	// HTTP -> HTTPS is rejected.
 	e2 := newLogTestEnv(t)
+	logCfg2 := e2.logWithAccess()
 	cert, key := e2.cert, e2.key
 	e2.cert, e2.key = "", ""
-	e2.write(nil, map[string]any{"file": e2.mainLog})
+	e2.write(nil, logCfg2)
 	s2 := e2.start()
-	e2.write(map[string]any{"tls": map[string]any{"cert": cert, "key": key}}, map[string]any{"file": e2.mainLog})
+	e2.write(map[string]any{"tls": map[string]any{"cert": cert, "key": key}}, logCfg2)
 	if err := s2.Reload(); err == nil || err.Error() != "config "+e2.path+": "+wantErr {
 		t.Fatalf("adding agent_listener.tls: error = %v", err)
 	}

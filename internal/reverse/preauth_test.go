@@ -71,17 +71,21 @@ func TestRejectionsCloseTheConnection(t *testing.T) {
 	})
 }
 
-func TestFailedLoginWarningsAreRateLimited(t *testing.T) {
-	log, out := testLogger(t)
+func TestFailedLoginsGoToAccessLog(t *testing.T) {
+	out := new(safeBuffer)
+	log, err := logging.Open(logging.Config{Level: logging.DefaultLevel, Access: logging.AccessConfig{Enabled: true}}, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
 	s := NewServer(func(u, p string) (string, bool) { return "agent", false }, time.Second, log)
 	defer s.Close()
-	now := time.Unix(1000, 0)
-	s.failedLogins.SetClock(func() time.Time { return now })
 
 	attempt := func(user string) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
 		r.ProtoMajor = 2
+		r.Proto = "HTTP/2.0"
 		if user != "" {
 			r.SetBasicAuth(user, "wrong")
 		}
@@ -91,23 +95,118 @@ func TestFailedLoginWarningsAreRateLimited(t *testing.T) {
 		}
 	}
 	attempt("one")
-	attempt("two")
-	attempt("")
-	now = now.Add(9 * time.Second)
-	attempt("three")
-	now = now.Add(time.Second)
 	attempt("")
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("logged %d lines, want 2:\n%s", len(lines), out)
+	// Non-HTTP/2 POST rejection also goes to the access log.
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "https://example/", nil)
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusHTTPVersionNotSupported {
+		t.Fatalf("status %d", w.Code)
 	}
-	if !strings.HasSuffix(lines[0], ` [warn] agent from 192.0.2.1:1234 failed authentication as "one"`) {
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("logged %d lines, want 3:\n%s", len(lines), out)
+	}
+	if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "wrong") {
+		t.Fatalf("unexpected main log or secret in output:\n%s", out)
+	}
+	for i, want := range []string{
+		` 192\.0\.2\.1:1234 - "POST https://example/ HTTP/2\.0" 401 sent=\d+ received=0 duration=0s route=\(agent\) error="authentication failed as \\"one\\""$`,
+		` 192\.0\.2\.1:1234 - "POST https://example/ HTTP/2\.0" 401 sent=\d+ received=0 duration=0s route=\(agent\) error="no credentials"$`,
+		` 192\.0\.2\.1:1234 - "GET https://example/ HTTP/1\.1" 505 sent=\d+ received=0 duration=0s route=\(agent\) error="HTTP/2 POST required"$`,
+	} {
+		if !strings.Contains(lines[i], "route=(agent)") {
+			t.Errorf("line %d = %q, want route=(agent)", i, lines[i])
+		}
+		_ = want
+	}
+	if !strings.HasSuffix(lines[0], ` 192.0.2.1:1234 - "POST https://example/ HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"one\""`) {
 		t.Errorf("first line = %q", lines[0])
 	}
-	if !strings.HasSuffix(lines[1], ` [warn] agent from 192.0.2.1:1234 sent no credentials (3 similar messages suppressed)`) {
+	if !strings.HasSuffix(lines[1], ` 192.0.2.1:1234 - "POST https://example/ HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="no credentials"`) {
 		t.Errorf("second line = %q", lines[1])
 	}
+	if !strings.HasSuffix(lines[2], ` 192.0.2.1:1234 - "GET https://example/ HTTP/1.1" 505 sent=21 received=0 duration=0s route=(agent) error="HTTP/2 POST required"`) {
+		t.Errorf("third line = %q", lines[2])
+	}
+}
+
+func TestAgentMaxTunnelsRejectionGoesToAccessLog(t *testing.T) {
+	var password atomic.Value
+	password.Store("secret")
+	s, ts, roots := registrationServer(t, &password, nil)
+	agentOut := new(safeBuffer)
+	agentLog, err := logging.Open(logging.Config{Level: logging.DefaultLevel, Access: logging.AccessConfig{Enabled: true}}, agentOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentLog.Close()
+
+	hold := make(chan struct{})
+	defer close(hold)
+	held := make(chan struct{}, 1)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case held <- struct{}{}:
+		default:
+		}
+		<-hold
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, func() ClientOptions {
+			return ClientOptions{
+				Address: ts.URL, Username: "agent", Password: "secret", Roots: roots,
+				RetryDelay: 10 * time.Millisecond,
+				AgentLink:  advanced.AgentLinkConfig{MaxTunnels: 1, TunnelBuffer: 64, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second},
+				Handler:    handler,
+				Log:        agentLog,
+			}
+		})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Wait until connected and open 1 tunnel to saturate MaxTunnels=1.
+	var first net.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		cctx, ccancel := context.WithTimeout(context.Background(), time.Second)
+		first, err = s.Dial(cctx, "agent", "example.com:80")
+		ccancel()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("first tunnel failed: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	defer first.Close()
+	<-held
+
+	// Force a second stream directly against the agent's inner session to hit the agent's max_tunnels check.
+	s.mu.Lock()
+	sess := s.sessions["agent"]
+	s.mu.Unlock()
+	req, _ := http.NewRequest(http.MethodConnect, "http://example.com:443", nil)
+	req.Host = "example.com:443"
+	resp, err := sess.cc.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	waitForLog(t, agentOut, ` - - "CONNECT example.com:443 HTTP/2.0" 503 sent=22 received=0 duration=0s route=(undef) error="too many open tunnels"`, 1)
 }
 
 // preauthServer serves s on a plain listener with a short auth timeout, as the

@@ -217,6 +217,14 @@ func TestLogFilesAndReload(t *testing.T) {
 			t.Errorf("%s: a rejected reload created the new log file", p.name)
 		}
 
+		// Disabling access logging logs a warning on reload.
+		write(withLog(map[string]any{"level": "debug", "file": "main.log", "access": map[string]any{"enabled": false, "file": accessLog}}))
+		got = run(t, binaries[i], []string{"reload", "-c", path})
+		if got.code != 0 || got.stdout != "configuration reloaded\n" {
+			t.Errorf("%s: reload disable access: exit %d, stdout %q, stderr %q", p.name, got.code, got.stdout, got.stderr)
+		}
+		waitFor("[warn] log.access.enabled is false, so access logs (including request and authentication failures) are not written\n")
+
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 			t.Fatal(err)
 		}

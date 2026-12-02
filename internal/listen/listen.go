@@ -73,6 +73,27 @@ func CloseAfterReply(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(drainGrace))
 }
 
+// WriteError answers with http.Error and returns the number of body bytes
+// written.
+func WriteError(w http.ResponseWriter, message string, status int) int64 {
+	counter := &countingResponseWriter{ResponseWriter: w}
+	http.Error(counter, message, status)
+	return counter.n
+}
+
+type countingResponseWriter struct {
+	http.ResponseWriter
+	n int64
+}
+
+func (w *countingResponseWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.n += int64(n)
+	return n, err
+}
+
+func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 type acceptedKey struct{}
 
 type h2HTTPSKey struct{}
@@ -170,6 +191,9 @@ type Options struct {
 	For string
 	// Scheme is "HTTP" or "HTTPS". It only appears in log lines.
 	Scheme string
+	// Route is the route label used for listener-level access log entries,
+	// such as "(agent)". Empty uses "(undef)".
+	Route string
 	// AuthTimeout is how long a new connection has to make its first accepted
 	// request, see MarkAccepted. Zero means no limit. SetAuthTimeout changes
 	// it for later connections.
@@ -188,8 +212,7 @@ type Group struct {
 	listen func(network, address string) (net.Listener, error)
 
 	authTimeout atomic.Int64
-	tcp         atomic.Pointer[advanced.TCPConfig]
-	tcpErrors   *logging.RateLimiter
+	tcp         atomic.Pointer[tcpState]
 	// conns counts the connections of the server that are not closed or
 	// hijacked. shutdownLimit is how long they have at shutdown, from the
 	// moment it starts. It is inflight.ShutdownLimit unless a test replaces
@@ -220,6 +243,11 @@ type listener struct {
 	removed bool
 }
 
+type tcpState struct {
+	cfg    advanced.TCPConfig
+	logged atomic.Bool
+}
+
 // Open listens on every address of cfg. Each address binds only its own
 // family, so 0.0.0.0 never conflicts with ::. If a listed address fails to
 // open, Open closes the others and returns an error naming the entry, such as
@@ -236,7 +264,6 @@ func open(opts Options, cfg configfile.Listen, log *logging.Logger, listen func(
 	g := &Group{opts: opts, log: log, listen: listen, listeners: map[netip.AddrPort]*listener{}, stop: make(chan struct{})}
 	g.authTimeout.Store(int64(opts.AuthTimeout))
 	g.SetTCP(opts.TCP)
-	g.tcpErrors = logging.NewRateLimiter(tcpErrorInterval)
 	if err := g.open(cfg); err != nil {
 		g.Close()
 		return nil, err
@@ -338,21 +365,34 @@ func (g *Group) SetAuthTimeout(d time.Duration) {
 	g.authTimeout.Store(int64(d))
 }
 
-// tcpErrorInterval limits how often a failure to apply the TCP settings is
-// logged, because every connection would log it.
-const tcpErrorInterval = 10 * time.Second
-
 // SetTCP changes the TCP settings for the connections accepted from now on.
 func (g *Group) SetTCP(cfg advanced.TCPConfig) {
-	g.tcp.Store(&cfg)
+	if cur := g.tcp.Load(); cur != nil && cur.cfg == cfg {
+		return
+	}
+	g.tcp.Store(&tcpState{cfg: cfg})
 }
 
-func (g *Group) logTCPError(c net.Conn, err error) {
-	g.tcpErrors.Warnf(g.log, "could not apply the advanced.tcp settings to the connection from %s: %v", c.RemoteAddr(), err)
+func (g *Group) logTCPError(st *tcpState, err error) {
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ENOTCONN) {
+		return
+	}
+	if st.logged.CompareAndSwap(false, true) {
+		g.log.Warnf("could not apply the advanced.tcp settings to accepted connections: %v", err)
+	}
 }
 
 func (g *Group) logAuthTimeout(c *trackedConn, d time.Duration) {
-	g.log.Debugf("closed connection from %s: no accepted request within %s", c.RemoteAddr(), d)
+	var client string
+	if addr := c.RemoteAddr(); addr != nil {
+		client = addr.String()
+	}
+	g.log.Access(logging.AccessRecord{
+		Client:   client,
+		Duration: d,
+		Route:    g.opts.Route,
+		Err:      fmt.Errorf("closed: no accepted request within %s", d),
+	})
 }
 
 // Addrs returns the addresses of the open listeners, in order.
@@ -535,6 +575,9 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 		}
 	}
 	g.srv, g.tls, g.serving = srv, tls, true
+	if g.opts.Route != "" && srv.ErrorLog != nil {
+		srv.ErrorLog = g.log.ErrorLogFor(g.opts.Route)
+	}
 	previousState := srv.ConnState
 	srv.ConnState = func(c net.Conn, state http.ConnState) {
 		switch state {

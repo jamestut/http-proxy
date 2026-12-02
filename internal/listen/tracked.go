@@ -7,8 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"http-proxy/internal/advanced"
 )
 
 // h2Preface is the 24-byte HTTP/2 client connection preface. net/http peeks
@@ -33,10 +31,10 @@ type trackedListener struct {
 	// tcp holds the TCP settings of the connections, shared by the listeners
 	// of a group and read on every accept so that a reload applies to the
 	// next connection. It may be nil.
-	tcp *atomic.Pointer[advanced.TCPConfig]
+	tcp *atomic.Pointer[tcpState]
 	// onTCPError runs when the settings could not be applied to a
 	// connection.
-	onTCPError func(net.Conn, error)
+	onTCPError func(*tcpState, error)
 	// onAuthTimeout runs when a connection is closed for not being accepted
 	// in time.
 	onAuthTimeout func(*trackedConn, time.Duration)
@@ -61,9 +59,9 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 	if l.tcp != nil {
-		if cfg := l.tcp.Load(); cfg != nil {
-			if err := cfg.Apply(conn); err != nil && l.onTCPError != nil {
-				l.onTCPError(conn, err)
+		if st := l.tcp.Load(); st != nil {
+			if err := st.cfg.Apply(conn); err != nil && l.onTCPError != nil {
+				l.onTCPError(st, err)
 			}
 		}
 	}

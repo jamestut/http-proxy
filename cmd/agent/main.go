@@ -64,6 +64,7 @@ func newService(path string) (*service, error) {
 	s.options.Store(&cfg.options)
 	s.advanced = cfg.advanced
 	s.log.Infof("connecting to %s", cfg.describe())
+	cfg.log.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
 	return s, nil
 }
@@ -95,6 +96,7 @@ func (s *service) Reload() error {
 	// The new options must be in place before the old connection ends, so
 	// that the client reconnects with them.
 	s.options.Store(&cfg.options)
+	cfg.log.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
 	advanced.WarnReload(s.log, s.advanced, cfg.advanced)
 	s.advanced = cfg.advanced

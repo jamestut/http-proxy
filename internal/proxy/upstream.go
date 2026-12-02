@@ -96,7 +96,6 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		pool.mu.Lock()
 		if cc := pool.conn; cc != nil && cc.CanTakeNewRequest() {
 			pool.mu.Unlock()
-			p.log.Debugf("reusing the HTTP/2 connection to upstream %q", name)
 			return connectH2(ctx, cc, up.Auth, target, end)
 		}
 		if pool.h1 {
