@@ -92,13 +92,14 @@ func newService(path string) (_ *service, err error) {
 		}
 	}()
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
-	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.clientHTTP = listen.NewServer(proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
 	s.agentHTTP = listen.NewServer(s.reverse.Handler(), cfg.advanced.Listeners, s.log)
+	reverse.TuneAgentServer(s.agentHTTP)
 	if cfg.certificate != nil {
 		s.agentHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}
 	}
@@ -142,7 +143,7 @@ func (s *service) Reload() error {
 	}
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
+	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.reverse.SetShutdownTimeout(cfg.shutdown)
 	for name := range old.proxy.Upstreams {
@@ -171,16 +172,14 @@ func (s *service) Reload() error {
 	return nil
 }
 
-// warnAgentListenerChanges warns about the agent listener settings that apply
-// only to agents that connect after the reload, because agents that are
-// already connected keep the connection they made.
+// warnAgentListenerChanges warns about the agent link and agent listener
+// settings that apply only to agents that connect after the reload, because
+// agents that are already connected keep the connection they made. The limit
+// on tunnels applies to new requests, so it is not among them.
 func (s *service) warnAgentListenerChanges(old, cfg *config) {
 	const afterwards = "the new value applies to agents that connect afterwards"
-	if cfg.pingIdle != old.pingIdle {
-		s.log.Warnf("agent_listener.ping_idle changed; %s", afterwards)
-	}
-	if cfg.pingTimeout != old.pingTimeout {
-		s.log.Warnf("agent_listener.ping_timeout changed; %s", afterwards)
+	for _, field := range advanced.AgentLinkChanges(old.advanced.AgentLink, cfg.advanced.AgentLink, false) {
+		s.log.Warnf("%s changed; %s", field, afterwards)
 	}
 	proxy.WarnCertificateChange(s.log, "agent_listener.tls", "agents", old.certificate, cfg.certificate)
 }

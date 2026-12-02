@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/reverse"
 )
 
@@ -59,7 +60,7 @@ func TestChangedSettings(t *testing.T) {
 	base := reverse.ClientOptions{
 		Address: "https://example.com", Username: "agent1", Password: "one",
 		ProxyURL: proxyURL("http://user:pass@proxy:3128"), Roots: pool(),
-		ConnectTimeout: time.Second, RetryDelay: time.Second, PingIdle: time.Second, PingTimeout: time.Second,
+		ConnectTimeout: time.Second, RetryDelay: time.Second, AgentLink: advanced.AgentLinkConfig{PingIdle: time.Second, PingTimeout: time.Second},
 	}
 	with := func(change func(*reverse.ClientOptions)) *reverse.ClientOptions {
 		o := base
@@ -83,11 +84,12 @@ func TestChangedSettings(t *testing.T) {
 		{"ca added", with(func(o *reverse.ClientOptions) { o.Roots = otherPool }), []string{"agent.ca"}, nil},
 		{"ca removed", with(func(o *reverse.ClientOptions) { o.Roots = nil }), []string{"agent.ca"}, nil},
 		{"timeouts", with(func(o *reverse.ClientOptions) {
-			o.ConnectTimeout, o.RetryDelay, o.PingIdle, o.PingTimeout = 2*time.Second, 2*time.Second, 2*time.Second, 2*time.Second
-		}), nil, []string{"agent.connect_timeout", "agent.ping_idle", "agent.ping_timeout", "agent.retry_delay"}},
+			o.ConnectTimeout, o.RetryDelay = 2*time.Second, 2*time.Second
+			o.AgentLink = advanced.AgentLinkConfig{MaxTunnels: 5, TunnelBuffer: 100, PingIdle: 2 * time.Second, PingTimeout: 2 * time.Second}
+		}), nil, []string{"agent.connect_timeout", "agent.retry_delay", "advanced.agent_link.max_tunnels", "advanced.agent_link.tunnel_buffer", "advanced.agent_link.ping_idle", "advanced.agent_link.ping_timeout"}},
 		{"everything", with(func(o *reverse.ClientOptions) {
-			o.Address, o.Username, o.Password, o.ProxyURL, o.Roots, o.PingIdle = "https://other", "agent2", "two", nil, otherPool, 2*time.Second
-		}), []string{"agent.address", "agent.auth", "agent.connect_proxy", "agent.ca"}, []string{"agent.ping_idle"}},
+			o.Address, o.Username, o.Password, o.ProxyURL, o.Roots, o.AgentLink.PingIdle = "https://other", "agent2", "two", nil, otherPool, 2*time.Second
+		}), []string{"agent.address", "agent.auth", "agent.connect_proxy", "agent.ca"}, []string{"advanced.agent_link.ping_idle"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reconnect, later := changedSettings(&base, tc.new)
@@ -116,14 +118,26 @@ func (e *reloadEnv) write(password, address string, agent map[string]any, log st
 	if e.ca != "" {
 		extra += fmt.Sprintf(`,"ca":%q`, e.ca)
 	}
+	// The keys of advanced.agent_link go in that group, so that the tests
+	// can pass them with the settings of the agent.
+	link := map[string]any{}
 	for k, v := range agent {
+		switch k {
+		case "ping_idle", "ping_timeout", "max_tunnels", "tunnel_buffer":
+			link[k] = v
+			continue
+		}
 		value, err := json.Marshal(v)
 		if err != nil {
 			e.t.Fatal(err)
 		}
 		extra += fmt.Sprintf(",%q:%s", k, value)
 	}
-	data := fmt.Sprintf(`{"log":%s,"agent":{"address":%q,"auth":{"type":"basic","username":"agent1","password":%q}%s},"proxy":{}}`, log, address, password, extra)
+	linkJSON, err := json.Marshal(link)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	data := fmt.Sprintf(`{"log":%s,"agent":{"address":%q,"auth":{"type":"basic","username":"agent1","password":%q}%s},"proxy":{},"advanced":{"agent_link":%s}}`, log, address, password, extra, linkJSON)
 	if err := os.WriteFile(e.path, []byte(data), 0600); err != nil {
 		e.t.Fatal(err)
 	}
@@ -204,7 +218,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	}
 	settle()
 	text := e.logText()
-	for _, field := range []string{"agent.connect_timeout", "agent.ping_idle", "agent.ping_timeout", "agent.retry_delay"} {
+	for _, field := range []string{"agent.connect_timeout", "advanced.agent_link.ping_idle", "advanced.agent_link.ping_timeout", "agent.retry_delay"} {
 		want := " [warn] " + field + " changed; the new value applies from the next connection\n"
 		if strings.Count(text, want) != 1 {
 			t.Errorf("log lacks exactly one %q:\n%s", want, text)
@@ -213,7 +227,7 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	if strings.Count(text, "connected to") != 1 || strings.Contains(text, "reconnecting") {
 		t.Fatalf("timing settings reconnected:\n%s", text)
 	}
-	if s.options.Load().PingIdle != 40*time.Second {
+	if s.options.Load().AgentLink.PingIdle != 40*time.Second {
 		t.Error("new timing settings not stored")
 	}
 

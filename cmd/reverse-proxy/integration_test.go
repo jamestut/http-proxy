@@ -29,6 +29,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/listen/listentest"
 	"http-proxy/internal/proxy"
 	"http-proxy/internal/reverse"
@@ -159,7 +160,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	agentDone := make(chan error, 1)
 	go func() {
 		agentDone <- reverse.Run(ctx, func() reverse.ClientOptions {
-			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addrs()[0].String(), Username: "edge", Password: agentPassword.Load().(string), ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, PingIdle: time.Second, PingTimeout: time.Second, Handler: proxy.NewProxyHandler(&agentCurrent, nil)}
+			return reverse.ClientOptions{Address: "https://" + r.agentListener.Addrs()[0].String(), Username: "edge", Password: agentPassword.Load().(string), ProxyURL: proxyURL, Roots: roots, ConnectTimeout: time.Second, RetryDelay: 50 * time.Millisecond, AgentLink: advanced.AgentLinkConfig{PingIdle: time.Second, PingTimeout: time.Second}, Handler: proxy.NewProxyHandler(&agentCurrent, nil)}
 		})
 	}()
 	proxyAddress, _ := url.Parse("http://" + r.clientListener.Addrs()[0].String())
@@ -354,8 +355,7 @@ func TestEndToEndUnencryptedAgentAndH2CClient(t *testing.T) {
 				Password:       "secret",
 				ConnectTimeout: time.Second,
 				RetryDelay:     50 * time.Millisecond,
-				PingIdle:       time.Second,
-				PingTimeout:    time.Second,
+				AgentLink:      advanced.AgentLinkConfig{PingIdle: time.Second, PingTimeout: time.Second},
 				Handler:        proxy.NewProxyHandler(&agentCurrent, nil),
 			}
 		})

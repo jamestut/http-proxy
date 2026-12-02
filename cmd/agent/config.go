@@ -26,8 +26,6 @@ type rawAgent struct {
 	CA             *string          `json:"ca"`
 	ConnectTimeout *int             `json:"connect_timeout"`
 	RetryDelay     *int             `json:"retry_delay"`
-	PingIdle       *int             `json:"ping_idle"`
-	PingTimeout    *int             `json:"ping_timeout"`
 }
 
 type fileConfig struct {
@@ -39,7 +37,7 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that the agent accepts.
-const advancedGroups = advanced.Targets | advanced.Upstreams | advanced.TCP
+const advancedGroups = advanced.Targets | advanced.Upstreams | advanced.AgentLink | advanced.TCP
 
 type snapshot struct {
 	log      logging.Config
@@ -113,8 +111,6 @@ func parseConfig(path string) (*snapshot, error) {
 	}{
 		{"agent.connect_timeout", a.ConnectTimeout, 30 * time.Second, &opts.ConnectTimeout},
 		{"agent.retry_delay", a.RetryDelay, 5 * time.Second, &opts.RetryDelay},
-		{"agent.ping_idle", a.PingIdle, 30 * time.Second, &opts.PingIdle},
-		{"agent.ping_timeout", a.PingTimeout, 15 * time.Second, &opts.PingTimeout},
 	} {
 		if *d.dest, err = configfile.Seconds(d.field, d.value, d.fallback); err != nil {
 			return nil, err
@@ -132,6 +128,7 @@ func parseConfig(path string) (*snapshot, error) {
 	cfg.TCP = adv.TCP
 	cfg.UpstreamPing = adv.Upstreams
 	opts.TCP = adv.TCP
+	opts.AgentLink = adv.AgentLink
 	return &snapshot{log: logConfig, proxy: cfg, options: opts, advanced: adv, plain: u.Scheme == "http"}, nil
 }
 

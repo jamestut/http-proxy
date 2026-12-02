@@ -53,15 +53,7 @@
 
     // Wait time in seconds before reconnecting after a failed or lost connection.
     // Optional | Default: 5 | Reload: next connection (logs warning)
-    "retry_delay": 5,
-
-    // Idle time in seconds on the connection before checking that the reverse proxy is still alive.
-    // Optional | Default: 30 | Reload: next connection (logs warning)
-    "ping_idle": 30,
-
-    // Time in seconds to wait for the reverse proxy's ping response before closing the connection.
-    // Optional | Default: 15 | Reload: next connection (logs warning)
-    "ping_timeout": 15
+    "retry_delay": 5
   },
 
   // --------------------------------------------------------------------------
@@ -203,6 +195,31 @@
 
       // Seconds to wait for the reply to an HTTP/2 PING frame before closing the connection.
       // Optional | Default: 15 | Reload: applies to new requests
+      "ping_timeout": 15
+    },
+
+    // The HTTP/2 link to the reverse proxy, which carries one tunnel per stream.
+    // See docs/reverse-proxy.md.
+    // Optional | Default: all defaults below | Reload: see keys inside
+    "agent_link": {
+      // Most tunnels that the reverse proxy may have open through this agent at once. The reverse
+      // proxy has the same key, and the lower of the two limits applies.
+      // Optional | Default: 250 | Reload: next connection (logs warning)
+      "max_tunnels": 250,
+
+      // KiB of data that one tunnel may hold unread. Once a tunnel's destination or client stops
+      // reading, the tunnel waits when this much is buffered, and the other tunnels go on.
+      // At least 64. max_tunnels x tunnel_buffer must not be more than 2097151 (HTTP/2 limit).
+      // Optional | Default: 1024 | Reload: next connection (logs warning)
+      "tunnel_buffer": 1024,
+
+      // Seconds the link may be quiet before an HTTP/2 PING frame is sent to check that the
+      // other end is alive.
+      // Optional | Default: 30 | Reload: next connection (logs warning)
+      "ping_idle": 30,
+
+      // Seconds to wait for the reply to an HTTP/2 PING frame before closing the link.
+      // Optional | Default: 15 | Reload: next connection (logs warning)
       "ping_timeout": 15
     },
 

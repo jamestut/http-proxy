@@ -64,15 +64,30 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	if e.cert != "" || e.key != "" {
 		listener["tls"] = map[string]any{"cert": e.cert, "key": e.key}
 	}
+	// The keys of advanced.agent_link go in that group, so that the tests
+	// can pass them with the settings of the agent listener.
+	link := map[string]any{}
 	for k, v := range agentListener {
-		listener[k] = v
+		switch k {
+		case "ping_idle", "ping_timeout", "max_tunnels", "tunnel_buffer":
+			link[k] = v
+		default:
+			listener[k] = v
+		}
 	}
 	value := map[string]any{"listen": listenObject(e.t, clientAddrs...), "agent_listener": listener, "log": log, "proxy": map[string]any{}}
 	if e.proxy != nil {
 		value["proxy"] = e.proxy
 	}
-	if e.advanced != nil {
-		value["advanced"] = e.advanced
+	if e.advanced != nil || len(link) > 0 {
+		adv := map[string]any{}
+		for k, v := range e.advanced {
+			adv[k] = v
+		}
+		if len(link) > 0 {
+			adv["agent_link"] = link
+		}
+		value["advanced"] = adv
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
@@ -144,7 +159,7 @@ func TestReloadLogSettingsAndLogFileRejection(t *testing.T) {
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": log.file: changing the log file requires a restart" {
 		t.Fatalf("error = %v", err)
 	}
-	if s.current.Load() != before || strings.Count(e.log(), "agent_listener.ping_idle changed") != 1 {
+	if s.current.Load() != before || strings.Count(e.log(), "advanced.agent_link.ping_idle changed") != 1 {
 		t.Errorf("rejected reload applied changes:\n%s", e.log())
 	}
 }
@@ -172,8 +187,8 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 	}
 	log := e.log()
 	for _, want := range []string{
-		" [warn] agent_listener.ping_idle changed; the new value applies to agents that connect afterwards\n",
-		" [warn] agent_listener.ping_timeout changed; the new value applies to agents that connect afterwards\n",
+		" [warn] advanced.agent_link.ping_idle changed; the new value applies to agents that connect afterwards\n",
+		" [warn] advanced.agent_link.ping_timeout changed; the new value applies to agents that connect afterwards\n",
 	} {
 		if strings.Count(log, want) != 1 {
 			t.Errorf("log lacks exactly one %q:\n%s", want, log)
@@ -287,7 +302,7 @@ func TestRejectedReloadDoesNotWarn(t *testing.T) {
 	if strings.Contains(e.log(), "[warn]") {
 		t.Errorf("rejected reload warned:\n%s", e.log())
 	}
-	if s.current.Load().pingIdle == 10*time.Second {
+	if s.current.Load().advanced.AgentLink.PingIdle == 10*time.Second {
 		t.Error("rejected reload changed the ping setting")
 	}
 }

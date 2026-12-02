@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/control"
 )
 
@@ -24,7 +25,7 @@ func TestLoadConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.options.ConnectTimeout != 30*time.Second || cfg.options.RetryDelay != 5*time.Second || cfg.options.PingIdle != 30*time.Second || cfg.options.PingTimeout != 15*time.Second {
+	if cfg.options.ConnectTimeout != 30*time.Second || cfg.options.RetryDelay != 5*time.Second || cfg.options.AgentLink != (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second}) {
 		t.Fatalf("unexpected default timeouts: %+v", cfg.options)
 	}
 	if cfg.options.ProxyURL == nil || cfg.options.ProxyURL.User.Username() != "user" {
@@ -47,7 +48,7 @@ func TestLoadConfig(t *testing.T) {
 	for _, invalid := range []string{
 		strings.Replace(data, "https://example.com:8443", "ftp://proxy.example.net:8443", 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":null`, 1),
-		strings.Replace(data, `"connect_proxy"`, `"ping_idle":0,"connect_proxy"`, 1),
+		strings.Replace(data, `"connect_proxy"`, `"ping_idle":30,"connect_proxy"`, 1),
 		strings.Replace(data, `"http://localhost:3128"`, `"http://user:pass@localhost:3128"`, 1),
 		strings.Replace(data, `"http://localhost:3128"`, `"https://localhost:3128"`, 1),
 		strings.Replace(data, `"auth":{"type":"basic","username":"agent1","password":"secret"}`, `"username":"agent1","password":"secret"`, 1),
@@ -82,8 +83,9 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"Agent","password":"x"}},"proxy":{}}`, "agent.auth.username: must contain only lowercase ASCII letters and digits"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"retry_delay":-1},"proxy":{}}`, "agent.retry_delay: must be a number of seconds greater than 0, not -1"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_timeout":0},"proxy":{}}`, "agent.connect_timeout: must be a number of seconds greater than 0, not 0"},
-		{`{"agent":{"address":"https://example.com",` + auth + `,"ping_idle":9223372037},"proxy":{}}`, "agent.ping_idle: is too large"},
-		{`{"agent":{"address":"https://example.com",` + auth + `,"ping_timeout":"15s"},"proxy":{}}`, "agent.ping_timeout: must be a number, not a string"},
+		{`{"agent":{"address":"https://example.com",` + auth + `,"ping_idle":30},"proxy":{}}`, `agent: unknown field "ping_idle"`},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{},"advanced":{"agent_link":{"ping_idle":9223372037}}}`, "advanced.agent_link.ping_idle: is too large"},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{},"advanced":{"agent_link":{"ping_timeout":"15s"}}}`, "advanced.agent_link.ping_timeout: must be a number, not a string"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"retry_delay":1.5},"proxy":{}}`, "agent.retry_delay: must be a whole number, not 1.5"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_proxy":{"host":"socks5://proxy"}},"proxy":{}}`, "agent.connect_proxy.host: must be an HTTP proxy URL"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"ca":"missing.pem"},"proxy":{}}`, "agent.ca: open "},

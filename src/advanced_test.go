@@ -45,6 +45,7 @@ func TestAdvancedUpstreamsAndTCPConfig(t *testing.T) {
 		`{"proxy":{},"advanced":{"tcp":{"keepalive_idle":0}}}`:          "advanced.tcp.keepalive_idle: must be a number of seconds greater than 0, not 0",
 		`{"proxy":{},"advanced":{"tcp":{"retransmit_timeout":"soon"}}}`: "advanced.tcp.retransmit_timeout: must be a number, not a string",
 		`{"proxy":{},"advanced":{"tcp":{"keepalive":5}}}`:               `advanced.tcp: unknown field "keepalive"`,
+		`{"proxy":{},"advanced":{"agent_link":{}}}`:                     `advanced: unknown field "agent_link"`,
 	} {
 		runtimeWrite(t, path, body)
 		if _, err := loadConfig(path); err == nil || err.Error() != "config "+path+": "+want {

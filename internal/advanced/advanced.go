@@ -32,6 +32,8 @@ const (
 	Targets
 	// Upstreams are the shared HTTP/2 connections to upstream proxies.
 	Upstreams
+	// AgentLink is the HTTP/2 connection between a reverse proxy and an agent.
+	AgentLink
 	// TCP is the tuning of every TCP connection.
 	TCP
 )
@@ -42,6 +44,7 @@ type Config struct {
 	Listeners ListenersConfig
 	Targets   TargetsConfig
 	Upstreams UpstreamsConfig
+	AgentLink AgentLinkConfig
 	TCP       TCPConfig
 }
 
@@ -79,6 +82,7 @@ var groups = []groupDef{
 	define("listeners", Listeners, parseListeners, checkListeners, warnListeners),
 	define("targets", Targets, parseTargets, nil, nil),
 	define("upstreams", Upstreams, parseUpstreams, nil, nil),
+	define("agent_link", AgentLink, parseAgentLink, nil, nil),
 	define("tcp", TCP, parseTCP, nil, warnTCP),
 }
 

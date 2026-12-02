@@ -21,8 +21,6 @@ type agentListenerConfig struct {
 	Listen          []configfile.ListenEntry `json:"listen"`
 	TLS             *proxy.TLSSettings       `json:"tls"`
 	ShutdownTimeout *int                     `json:"shutdown_timeout"`
-	PingIdle        *int                     `json:"ping_idle"`
-	PingTimeout     *int                     `json:"ping_timeout"`
 }
 
 type fileConfig struct {
@@ -35,15 +33,13 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that reverse-proxy accepts.
-const advancedGroups = advanced.Listeners | advanced.Targets | advanced.TCP
+const advancedGroups = advanced.Listeners | advanced.Targets | advanced.AgentLink | advanced.TCP
 
 type config struct {
 	listen      configfile.Listen
 	agentListen configfile.Listen
 	certificate *tls.Certificate
 	shutdown    time.Duration
-	pingIdle    time.Duration
-	pingTimeout time.Duration
 	log         logging.Config
 	proxy       *proxy.Config
 	advanced    advanced.Config
@@ -84,12 +80,6 @@ func parseConfig(path string) (*config, error) {
 		return nil, err
 	}
 	if cfg.shutdown, err = configfile.Seconds("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
-		return nil, err
-	}
-	if cfg.pingIdle, err = configfile.Seconds("agent_listener.ping_idle", agent.PingIdle, 30*time.Second); err != nil {
-		return nil, err
-	}
-	if cfg.pingTimeout, err = configfile.Seconds("agent_listener.ping_timeout", agent.PingTimeout, 15*time.Second); err != nil {
 		return nil, err
 	}
 	if cfg.proxy, err = proxy.ParseConfig(raw.Proxy, path, proxy.Reverse); err != nil {

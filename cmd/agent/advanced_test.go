@@ -55,7 +55,7 @@ func TestAdvancedUpstreamsAndTCPConfig(t *testing.T) {
 		`,"advanced":{"tcp":{"keepalive_count":0}}`:    "advanced.tcp.keepalive_count: must be a number greater than 0, not 0",
 		`,"advanced":{"tcp":{"keepalive_idle":"x"}}`:   "advanced.tcp.keepalive_idle: must be a number, not a string",
 		`,"advanced":{"tcp":{"retransmit_timeout":0}}`: "advanced.tcp.retransmit_timeout: must be a number of seconds greater than 0, not 0",
-		`,"advanced":{"agent_link":{}}`:                `advanced: unknown field "agent_link"`,
+		`,"advanced":{"listeners":{}}`:                 `advanced: unknown field "listeners"`,
 	} {
 		if _, err := load(advancedObject); err == nil || err.Error() != "config "+path+": "+want {
 			t.Errorf("%s: error = %v, want %q", advancedObject, err, want)
@@ -108,5 +108,62 @@ func TestAdvancedTCPReloadWarns(t *testing.T) {
 	}
 	if got := s.options.Load().TCP; got.KeepAliveIdle != 20*time.Second {
 		t.Errorf("tcp = %+v", got)
+	}
+}
+
+func TestAdvancedAgentLinkConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	load := func(advancedObject string) (*snapshot, error) {
+		writeAgentConfig(t, path, filepath.Join(filepath.Dir(path), "agent.log"), advancedObject)
+		return loadConfig(path)
+	}
+	cfg, err := load("")
+	if want := (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second}); err != nil || cfg.options.AgentLink != want {
+		t.Fatalf("defaults = %+v, %v", cfg.options.AgentLink, err)
+	}
+	cfg, err = load(`,"advanced":{"agent_link":{"max_tunnels":3,"tunnel_buffer":64,"ping_idle":4,"ping_timeout":5}}`)
+	if want := (advanced.AgentLinkConfig{MaxTunnels: 3, TunnelBuffer: 64, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second}); err != nil || cfg.options.AgentLink != want {
+		t.Fatalf("config = %+v, %v", cfg.options.AgentLink, err)
+	}
+	for advancedObject, want := range map[string]string{
+		`,"advanced":{"agent_link":{"max_tunnels":0}}`:                         "advanced.agent_link.max_tunnels: must be a number greater than 0, not 0",
+		`,"advanced":{"agent_link":{"tunnel_buffer":63}}`:                      "advanced.agent_link.tunnel_buffer: must be at least 64 KiB, not 63",
+		`,"advanced":{"agent_link":{"max_tunnels":2049,"tunnel_buffer":1024}}`: "advanced.agent_link: max_tunnels x tunnel_buffer must not be more than 2097151 KiB, but is 2049 x 1024 KiB",
+		`,"advanced":{"agent_link":{"ping_idle":0}}`:                           "advanced.agent_link.ping_idle: must be a number of seconds greater than 0, not 0",
+		`,"advanced":{"agent_link":{"bogus":1}}`:                               `advanced.agent_link: unknown field "bogus"`,
+	} {
+		if _, err := load(advancedObject); err == nil || err.Error() != "config "+path+": "+want {
+			t.Errorf("%s: error = %v, want %q", advancedObject, err, want)
+		}
+	}
+}
+
+// TestAdvancedAgentLinkReload checks that every setting of the link applies to
+// the next connection, with a warning, and does not reconnect.
+func TestAdvancedAgentLinkReload(t *testing.T) {
+	dir := t.TempDir()
+	path, logFile := filepath.Join(dir, "config.json"), filepath.Join(dir, "agent.log")
+	writeAgentConfig(t, path, logFile, "")
+	s, err := newService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.log.Close()
+	writeAgentConfig(t, path, logFile, `,"advanced":{"agent_link":{"max_tunnels":5,"tunnel_buffer":100,"ping_idle":40,"ping_timeout":25}}`)
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(logFile)
+	for _, key := range []string{"max_tunnels", "tunnel_buffer", "ping_idle", "ping_timeout"} {
+		want := " [warn] advanced.agent_link." + key + " changed; the new value applies from the next connection\n"
+		if strings.Count(string(data), want) != 1 {
+			t.Errorf("log lacks exactly one %q:\n%s", want, data)
+		}
+	}
+	if strings.Contains(string(data), "reconnecting") {
+		t.Errorf("reload reconnected:\n%s", data)
+	}
+	if got := s.options.Load().AgentLink; got != (advanced.AgentLinkConfig{MaxTunnels: 5, TunnelBuffer: 100, PingIdle: 40 * time.Second, PingTimeout: 25 * time.Second}) {
+		t.Errorf("link = %+v", got)
 	}
 }

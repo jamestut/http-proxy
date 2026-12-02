@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,14 +36,16 @@ const defaultConnectTimeout = 30 * time.Second
 
 // Server manages authenticated reverse connections.
 type Server struct {
-	auth                  func(string, string) (string, bool)
-	timeout               time.Duration
-	replace               sync.Mutex
-	pending               sync.WaitGroup
-	mu                    sync.Mutex
-	sessions              map[string]*session
-	closed                bool
-	pingIdle, pingTimeout time.Duration
+	auth     func(string, string) (string, bool)
+	timeout  time.Duration
+	replace  sync.Mutex
+	pending  sync.WaitGroup
+	mu       sync.Mutex
+	sessions map[string]*session
+	closed   bool
+	// agentLink tunes the link of each agent that registers afterwards, and
+	// limits the tunnels that Dial opens.
+	agentLink advanced.AgentLinkConfig
 	// connectTimeout is how long Dial may take to open a tunnel.
 	connectTimeout time.Duration
 	log            *logging.Logger
@@ -53,6 +56,9 @@ type session struct {
 	conn   *carrier
 	done   chan struct{}
 	remote string
+	// tunnels is how many tunnels are open on the connection. Server.mu
+	// guards it.
+	tunnels int
 	// user and pass are what the agent authenticated with, kept to check them
 	// again after the configuration changes. They are never logged.
 	user, pass string
@@ -76,10 +82,12 @@ func (s *Server) SetShutdownTimeout(timeout time.Duration) {
 	s.mu.Unlock()
 }
 
-// SetPing configures health checks for subsequently registered connections.
-func (s *Server) SetPing(idle, timeout time.Duration) {
+// SetAgentLink configures the link of the agents that register afterwards:
+// the receive windows, and the health checks. The limit on open tunnels
+// applies to later calls of Dial, also on connections that exist.
+func (s *Server) SetAgentLink(link advanced.AgentLinkConfig) {
 	s.mu.Lock()
-	s.pingIdle, s.pingTimeout = idle, timeout
+	s.agentLink = link.WithDefaults()
 	s.mu.Unlock()
 }
 
@@ -135,7 +143,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectUnaccepted(w, "server closed", http.StatusServiceUnavailable)
 		return
 	}
-	idle, timeout := s.pingIdle, s.pingTimeout
+	link := s.agentLink.WithDefaults()
 	s.mu.Unlock()
 	s.replace.Unlock()
 	controller := http.NewResponseController(w)
@@ -146,12 +154,23 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	f.Flush()
 	c := newCarrier(r.Body, flushWriter{w, f})
-	tr := &http2.Transport{AllowHTTP: true, ReadIdleTimeout: idle, PingTimeout: timeout}
-	cc, err := tr.NewClientConn(c)
+	tr, err := linkTransport(&http.HTTP2Config{
+		MaxReceiveBufferPerStream:     link.StreamWindow(),
+		MaxReceiveBufferPerConnection: clientConnWindow(link.ConnWindow()),
+		SendPingTimeout:               link.PingIdle,
+		PingTimeout:                   link.PingTimeout,
+	})
+	var cc *http2.ClientConn
+	if err == nil {
+		cc, err = tr.NewClientConn(c)
+	}
 	if err == nil {
 		err = controller.SetWriteDeadline(time.Time{})
 	}
 	if err != nil {
+		if cc != nil {
+			cc.Close()
+		}
 		c.Close()
 		return
 	}
@@ -281,14 +300,32 @@ func (s *Server) Close() {
 	s.pending.Wait()
 }
 
-// Dial opens a CONNECT stream to target through the named agent.
+// Dial opens a CONNECT stream to target through the named agent. An agent
+// may have no more tunnels open than advanced.agent_link.max_tunnels allows,
+// and the tunnel's slot is free again when the returned connection is closed.
 func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error) {
 	s.mu.Lock()
 	sess := s.sessions[name]
 	limit := s.connectTimeout
+	maxTunnels := s.agentLink.WithDefaults().MaxTunnels
+	if sess != nil && sess.tunnels >= maxTunnels {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of advanced.agent_link.max_tunnels", name, sess.tunnels)
+	}
+	if sess != nil {
+		sess.tunnels++
+	}
 	s.mu.Unlock()
 	if sess == nil {
 		return nil, fmt.Errorf("reverse agent %q is not connected", name)
+	}
+	var released sync.Once
+	release := func() {
+		released.Do(func() {
+			s.mu.Lock()
+			sess.tunnels--
+			s.mu.Unlock()
+		})
 	}
 	if limit <= 0 {
 		limit = defaultConnectTimeout
@@ -297,37 +334,51 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	ctx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(limit, cancel)
 	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "http://"+target, pr)
+	// The transport closes the request body when the stream has ended, which
+	// frees the slot even if the caller never closes the connection.
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "http://"+target, &tunnelBody{PipeReader: pr, release: release})
 	if err != nil {
 		timer.Stop()
 		cancel()
 		pr.Close()
 		pw.Close()
+		release()
 		return nil, err
 	}
 	req.Host = target
 	resp, err := sess.cc.RoundTrip(req)
 	timer.Stop()
 	if err != nil {
+		expired := ctx.Err() != nil
 		cancel()
 		pr.Close()
 		pw.Close()
+		release()
+		// A connection that is at the agent's limit of streams does not take
+		// another request.
+		if st := sess.cc.State(); !expired && !st.Closed && !st.Closing && st.MaxConcurrentStreams > 0 && st.StreamsActive+st.StreamsReserved >= int(st.MaxConcurrentStreams) {
+			return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of its advanced.agent_link.max_tunnels", name, st.MaxConcurrentStreams)
+		}
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		cancel()
 		resp.Body.Close()
 		pw.Close()
+		release()
 		return nil, fmt.Errorf("reverse CONNECT: %s", resp.Status)
 	}
-	return &streamConn{reader: resp.Body, writer: pw, cancel: cancel}, nil
+	return &streamConn{reader: resp.Body, writer: pw, cancel: cancel, release: release}, nil
 }
 
 type ClientOptions struct {
-	Address, Username, Password                       string
-	ProxyURL                                          *url.URL
-	Roots                                             *x509.CertPool
-	ConnectTimeout, RetryDelay, PingIdle, PingTimeout time.Duration
+	Address, Username, Password string
+	ProxyURL                    *url.URL
+	Roots                       *x509.CertPool
+	ConnectTimeout, RetryDelay  time.Duration
+	// AgentLink tunes the link to the reverse proxy. The zero value stands
+	// for the defaults.
+	AgentLink advanced.AgentLinkConfig
 	// TCP is applied to the connection to the reverse proxy, or to the proxy
 	// it goes through. The zero value stands for the defaults.
 	TCP     advanced.TCPConfig
@@ -460,24 +511,50 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		return false, false, err
 	}
 	req.SetBasicAuth(opts.Username, opts.Password)
-	tr := &http2.Transport{ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}
-	if useTLS {
-		tr.TLSClientConfig = &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}
-	} else {
-		tr.AllowHTTP = true
+	link := opts.AgentLink.WithDefaults()
+	tr, err := linkTransport(&http.HTTP2Config{
+		// The reverse proxy's reply carries the whole link from the reverse
+		// proxy to this agent. See TuneAgentServer for why its windows are
+		// as large as HTTP/2 allows.
+		MaxReceiveBufferPerStream:     maxWindow,
+		MaxReceiveBufferPerConnection: clientConnWindow(maxWindow),
+		SendPingTimeout:               link.PingIdle,
+		PingTimeout:                   link.PingTimeout,
+	})
+	if err != nil {
+		return false, false, err
 	}
-	tr.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-		return dialReverse(ctx, network, addr, cfg, useTLS, opts.ProxyURL, opts.ConnectTimeout, opts.TCP)
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if useTLS {
+			port = "443"
+		}
 	}
-	defer tr.CloseIdleConnections()
+	tlsConfig := &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}
 	var timer *time.Timer
 	if opts.ConnectTimeout > 0 {
 		timer = time.AfterFunc(opts.ConnectTimeout, cancel)
 	}
-	resp, err := tr.RoundTrip(req)
-	if timer != nil {
-		timer.Stop()
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+		}
 	}
+	conn, err := dialReverse(requestCtx, "tcp", net.JoinHostPort(u.Hostname(), port), tlsConfig, useTLS, opts.ProxyURL, opts.ConnectTimeout, opts.TCP)
+	if err != nil {
+		stopTimer()
+		return false, false, err
+	}
+	cc, err := tr.NewClientConn(conn)
+	if err != nil {
+		stopTimer()
+		conn.Close()
+		return false, false, err
+	}
+	defer cc.Close()
+	resp, err := cc.RoundTrip(req)
+	stopTimer()
 	if err != nil {
 		return false, false, err
 	}
@@ -515,7 +592,13 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	})
 	done := make(chan struct{})
 	go func() {
-		(&http2.Server{ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})
+		(&http2.Server{
+			ReadIdleTimeout:              link.PingIdle,
+			PingTimeout:                  link.PingTimeout,
+			MaxConcurrentStreams:         uint32(link.MaxTunnels),
+			MaxUploadBufferPerStream:     int32(link.StreamWindow()),
+			MaxUploadBufferPerConnection: int32(link.ConnWindow()),
+		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})
 		close(done)
 	}()
 	select {
@@ -536,6 +619,53 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		return true, false, ctx.Err()
 	}
 }
+
+// maxWindow is the largest HTTP/2 flow control window, 2^31-1 bytes.
+const maxWindow = math.MaxInt32
+
+// initialWindow is the HTTP/2 window that every connection and stream starts
+// with.
+const initialWindow = 65535
+
+// clientConnWindow returns the receive buffer setting of an HTTP/2 client that
+// gives its connection a window of total bytes. The client announces its
+// setting as an increase of the initial window, unlike the server, where
+// the setting is the window. The setting has a minimum, so a total below
+// twice the initial window comes out larger than asked for.
+func clientConnWindow(total int) int {
+	return max(total-initialWindow, initialWindow)
+}
+
+// linkTransport returns an HTTP/2 client that is configured through the
+// HTTP/2 settings of a net/http transport, the only way to set its receive
+// windows. The returned transport does not dial: callers use NewClientConn
+// with a connection of their own.
+func linkTransport(conf *http.HTTP2Config) (*http2.Transport, error) {
+	return http2.ConfigureTransports(&http.Transport{HTTP2: conf})
+}
+
+// TuneAgentServer sets the HTTP/2 receive windows of the server that agents
+// connect to, which must be the server of Server.Handler.
+//
+// An agent's registration is one HTTP/2 request whose body carries every
+// frame from the agent to the reverse proxy and whose reply carries every frame
+// back. This outer stream must not throttle the inner link: with net/http's
+// default window of 1 MiB per connection, the traffic of all tunnels together
+// could not exceed one window per round trip. So the windows of the outer
+// stream and connection are as large as HTTP/2 allows. This is safe, because
+// the inner link reads the outer stream continuously, so the outer buffers stay
+// nearly empty, and the inner windows, which agent_link.tunnel_buffer and
+// max_tunnels set, bound how much data waits in memory for a tunnel that does
+// not read. A client that is not an agent is rejected at once and its
+// connection closed, so the windows give it no room to park data.
+func TuneAgentServer(srv *http.Server) {
+	if srv.HTTP2 == nil {
+		srv.HTTP2 = &http.HTTP2Config{}
+	}
+	srv.HTTP2.MaxReceiveBufferPerStream = maxWindow
+	srv.HTTP2.MaxReceiveBufferPerConnection = maxWindow
+}
+
 func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, useTLS bool, proxy *url.URL, timeout time.Duration, tcp advanced.TCPConfig) (net.Conn, error) {
 	d := tcp.Dialer()
 	d.Timeout = timeout
@@ -665,17 +795,32 @@ type dummyAddr string
 func (a dummyAddr) Network() string { return "reverse" }
 func (a dummyAddr) String() string  { return string(a) }
 
+// tunnelBody is the request body of a tunnel. Closing it releases the tunnel's
+// slot.
+type tunnelBody struct {
+	*io.PipeReader
+	release func()
+}
+
+func (b *tunnelBody) Close() error {
+	err := b.PipeReader.Close()
+	b.release()
+	return err
+}
+
 type streamConn struct {
 	cancel context.CancelFunc
-	reader io.ReadCloser
-	writer *io.PipeWriter
-	once   sync.Once
+	// release frees the tunnel's slot of its agent.
+	release func()
+	reader  io.ReadCloser
+	writer  *io.PipeWriter
+	once    sync.Once
 }
 
 func (c *streamConn) Read(p []byte) (int, error)  { return c.reader.Read(p) }
 func (c *streamConn) Write(p []byte) (int, error) { return c.writer.Write(p) }
 func (c *streamConn) Close() error {
-	c.once.Do(func() { c.cancel(); c.writer.Close(); c.reader.Close() })
+	c.once.Do(func() { c.cancel(); c.writer.Close(); c.reader.Close(); c.release() })
 	return nil
 }
 func (c *streamConn) CloseWrite() error                { return c.writer.Close() }

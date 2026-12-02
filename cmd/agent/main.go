@@ -131,14 +131,13 @@ func changedSettings(old, cfg *reverse.ClientOptions) (reconnect, later []string
 		old, new time.Duration
 	}{
 		{"agent.connect_timeout", old.ConnectTimeout, cfg.ConnectTimeout},
-		{"agent.ping_idle", old.PingIdle, cfg.PingIdle},
-		{"agent.ping_timeout", old.PingTimeout, cfg.PingTimeout},
 		{"agent.retry_delay", old.RetryDelay, cfg.RetryDelay},
 	} {
 		if d.old != d.new {
 			later = append(later, d.field)
 		}
 	}
+	later = append(later, advanced.AgentLinkChanges(old.AgentLink, cfg.AgentLink, true)...)
 	return reconnect, later
 }
 
