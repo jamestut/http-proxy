@@ -84,7 +84,7 @@ advanced.listeners.auth_timeout changed; the new value applies to connections ac
 advanced.tcp.keepalive_idle changed; the new value applies to connections accepted or opened afterwards
 ```
 
-The first is from the agent, and the second from the reverse proxy. If the same reload also changes a setting that makes the agent reconnect, the new connection uses the new values and the agent logs no warning. The comment on each key in the example files says which outcome it has.
+The first is from the agent, and the second from the reverse proxy. If the same reload also changes a setting that makes the agent reconnect, the new connection uses the new values, and the agent logs no warning for the keys of `agent` and `advanced.agent_link`. A change to a key of `advanced.tcp` still logs its warning, because the key also applies to the connections that the agent opens for later requests. The comment on each key in the example files says which outcome it has.
 
 ## Advanced settings
 

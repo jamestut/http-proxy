@@ -227,20 +227,20 @@
     // See docs/advanced.md#peers-that-vanish.
     // Optional | Default: all defaults below | Reload: see keys inside
     "tcp": {
-      // Seconds sent data may stay unacknowledged before the system closes the connection. Unset
-      // means the system default. Read the Linux warning at docs/advanced.md#retransmit-timeout.
+      // Seconds (at most 2147483) sent data may stay unacknowledged before the connection is closed.
+      // Unset means the system default. See the Linux warning at docs/advanced.md#retransmit-timeout.
       // Optional | Default: unset (system default) | Reload: next connection (logs warning)
       // "retransmit_timeout": 30,
 
-      // Seconds a connection may be quiet before TCP keepalive probes start.
+      // Seconds a connection may be quiet before TCP keepalive probes start, at most 32767.
       // Optional | Default: 15 | Reload: next connection (logs warning)
       "keepalive_idle": 15,
 
-      // Seconds between TCP keepalive probes.
+      // Seconds between TCP keepalive probes, at most 32767.
       // Optional | Default: 15 | Reload: next connection (logs warning)
       "keepalive_interval": 15,
 
-      // Number of unanswered TCP keepalive probes after which the connection is closed.
+      // Number of unanswered TCP keepalive probes after which the connection is closed, at most 127.
       // Optional | Default: 9 | Reload: next connection (logs warning)
       "keepalive_count": 9
     }
