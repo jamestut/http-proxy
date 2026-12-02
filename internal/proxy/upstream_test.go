@@ -404,3 +404,79 @@ func TestUpstreamConnectTimeoutCoversTheWholeConnection(t *testing.T) {
 		}
 	})
 }
+
+func TestUpstreamLastWaiterLeavingAsTheAttemptEndsClosesTheConnection(t *testing.T) {
+	var connections atomic.Int32
+	f := newUpstreamFixture(t, startH1TunnelServer(t, &connections), false, 0)
+	var opened *fakeConn
+	f.p.netDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		c, err := f.gate.dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		opened = &fakeConn{Conn: c}
+		return opened, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	returned := make(chan struct{})
+	// The only request leaves the moment the result of its attempt is
+	// recorded, and the hook waits for it to have gone.
+	f.p.attemptRecorded = func() {
+		cancel()
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	go func() {
+		defer close(returned)
+		if conn, err := f.dial(ctx); err == nil {
+			conn.Close()
+		}
+	}()
+	waitFor(t, "the request to wait", func() bool { return f.waiting() == 1 })
+	close(f.gate.release)
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request did not return")
+	}
+	waitFor(t, "the attempt to finish", func() bool {
+		pool := f.p.pool(f.cfg, "up")
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.attempt == nil
+	})
+	waitFor(t, "the connection to the upstream to be closed", func() bool { return opened != nil && opened.closed.Load() })
+}
+
+func TestUpstreamAbandonedHTTP2ConnectionThatIsNotKeptIsClosed(t *testing.T) {
+	var connections atomic.Int32
+	f := newUpstreamFixture(t, startH2CTunnelServer(t, &connections, 0), true, 0)
+	close(f.gate.release)
+	// The pool already has a connection that works, so a new one is not kept.
+	first := receive(t, f.dialAsync(context.Background(), 1)[0])
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	defer first.conn.Close()
+	pool := f.p.pool(f.cfg, "up")
+	waitFor(t, "the connection to take requests", func() bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.conn != nil && pool.conn.CanTakeNewRequest()
+	})
+	a := &upstreamAttempt{done: make(chan struct{}), cancel: func() {}}
+	f.p.runAttempt(context.Background(), f.cfg, pool, a, "up", f.up, f.up.URL.Host)
+	if a.err != nil || a.cc == nil {
+		t.Fatalf("attempt: cc=%v err=%v", a.cc, a.err)
+	}
+	waitFor(t, "the connection that nobody waited for to close", func() bool { return a.cc.State().Closed })
+	pool.mu.Lock()
+	kept := pool.conn
+	pool.mu.Unlock()
+	if kept == a.cc || !kept.CanTakeNewRequest() {
+		t.Error("the pool lost its working connection")
+	}
+}

@@ -45,6 +45,8 @@ type upstreamAttempt struct {
 	waiters int
 	// claimed is set once conn belongs to a waiter, or has been closed.
 	claimed bool
+	// usedCC is set when a request that woke may use cc.
+	usedCC bool
 }
 
 func (p *proxyHandler) pool(cfg *Config, name string) *upstreamPool {
@@ -119,6 +121,7 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		var conn net.Conn
 		pool.mu.Lock()
 		a.waiters--
+		a.usedCC = a.usedCC || a.cc != nil
 		if a.conn != nil && !a.claimed {
 			a.claimed, conn = true, a.conn
 		}
@@ -148,13 +151,32 @@ func (p *proxyHandler) runAttempt(ctx context.Context, cfg *Config, pool *upstre
 		pool.attempt = nil
 	}
 	pool.remember(conn, cc)
-	if conn != nil && a.waiters == 0 {
+	if a.waiters == 0 {
 		// Every request gave up while connecting.
-		a.claimed = true
-		_ = conn.Close()
+		pool.discard(a)
 	}
-	pool.mu.Unlock()
+	// The channel closes before the unlock, so that a request that leaves
+	// finds the result and cleans up after it, instead of finding an attempt
+	// that is still running and that nobody will clean up after.
 	close(a.done)
+	pool.mu.Unlock()
+	if p.attemptRecorded != nil {
+		p.attemptRecorded()
+	}
+}
+
+// discard closes what a finished attempt connected and nobody will use,
+// because no request waits for it. The caller holds the mutex of the pool.
+func (pool *upstreamPool) discard(a *upstreamAttempt) {
+	if a.conn != nil && !a.claimed {
+		a.claimed = true
+		_ = a.conn.Close()
+	}
+	// A shared HTTP/2 connection stays open, but one that the pool did not
+	// keep would idle until its timeout.
+	if a.cc != nil && !a.usedCC && pool.conn != a.cc {
+		_ = a.cc.Close()
+	}
 }
 
 // leave takes a request that stopped waiting for a out of its waiters. If
@@ -169,10 +191,7 @@ func (pool *upstreamPool) leave(a *upstreamAttempt) {
 	}
 	select {
 	case <-a.done:
-		if a.conn != nil && !a.claimed {
-			a.claimed = true
-			_ = a.conn.Close()
-		}
+		pool.discard(a)
 	default:
 		if pool.attempt == a {
 			pool.attempt = nil

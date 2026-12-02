@@ -8,6 +8,7 @@ package deadline
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,4 +32,35 @@ func Of(ctx context.Context, limit time.Duration) time.Time {
 		return carried
 	}
 	return own
+}
+
+// Timer cancels an operation when its time is up, and tells afterwards
+// whether it did. Checking the context is not enough to tell a timeout from
+// a client that left, and a timer that fires as the operation succeeds must
+// still make it fail, or the caller gets a result whose context is dead.
+type Timer struct {
+	t     *time.Timer
+	fired atomic.Bool
+}
+
+// Start calls cancel at t. If t has passed already it returns
+// context.DeadlineExceeded without starting anything, so the operation is not
+// begun at all.
+func Start(t time.Time, cancel func()) (*Timer, error) {
+	d := time.Until(t)
+	if d <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	w := new(Timer)
+	w.t = time.AfterFunc(d, func() {
+		w.fired.Store(true)
+		cancel()
+	})
+	return w, nil
+}
+
+// Stop ends the timer and reports whether it fired, even if its callback is
+// still running. Call it once, as soon as the operation has returned.
+func (w *Timer) Stop() (fired bool) {
+	return !w.t.Stop() || w.fired.Load()
 }

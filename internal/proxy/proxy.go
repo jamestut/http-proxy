@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/deadline"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
@@ -36,10 +37,14 @@ type proxyHandler struct {
 	// unless a test replaces them.
 	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 	wait   func(d time.Duration) (fire <-chan time.Time, stop func())
-	log    *logging.Logger
-	mu     sync.Mutex
-	config *Config
-	pools  map[string]*upstreamPool
+	// attemptRecorded is called by runAttempt once the result of a shared
+	// connection attempt is recorded and the requests waiting for it can
+	// wake. Tests use it to make the last request leave at that moment.
+	attemptRecorded func()
+	log             *logging.Logger
+	mu              sync.Mutex
+	config          *Config
+	pools           map[string]*upstreamPool
 }
 
 // NewProxyHandler returns a handler that routes requests by the current
@@ -504,11 +509,11 @@ func setUpstreamAuth(h http.Header, auth *Credential) {
 }
 
 // connectH1 asks the upstream proxy on conn to open a tunnel to target. The
-// reply must arrive by deadline.
-func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target string, deadline time.Time) (net.Conn, error) {
+// reply must arrive by end.
+func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target string, end time.Time) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	_ = conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(end)
 	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
 	setUpstreamAuth(req.Header, auth)
 	if err := req.Write(conn); err != nil {
@@ -542,16 +547,41 @@ func (c *bufferedConn) CloseWrite() error {
 	return nil
 }
 
+// connectH2Hook, if set, is called when the reply to the CONNECT has arrived,
+// before the timer is checked. Tests use it to make the timer fire at that
+// moment.
+var connectH2Hook atomic.Pointer[func()]
+
 // connectH2 opens a tunnel to target on the HTTP/2 connection to an upstream
-// proxy. The reply must arrive by deadline, which does not limit the tunnel.
-func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, target string, deadline time.Time) (net.Conn, error) {
+// proxy. The reply must arrive by end, which does not limit the tunnel.
+func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, target string, end time.Time) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(time.Until(deadline), cancel)
+	timer, err := deadline.Start(end, cancel)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	reader, writer := io.Pipe()
 	req := (&http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: make(http.Header), Body: reader}).WithContext(ctx)
 	setUpstreamAuth(req.Header, auth)
 	resp, err := cc.RoundTrip(req)
-	timer.Stop()
+	if hook := connectH2Hook.Load(); hook != nil {
+		(*hook)()
+	}
+	// A timer that fired as the reply arrived has canceled the context of the
+	// tunnel, which must not be returned as if it worked.
+	if timedOut := timer.Stop(); timedOut {
+		cancel()
+		reader.Close()
+		writer.Close()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return nil, err
+	}
 	if err != nil {
 		cancel()
 		reader.Close()
