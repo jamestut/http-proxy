@@ -32,6 +32,9 @@ func authHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/accept":
 		MarkAccepted(r.Context())
+	case "/slow":
+		// A handler that is still running when its connection is closed.
+		time.Sleep(4 * testAuthTimeout)
 	case "/hijack":
 		MarkAccepted(r.Context())
 		conn, _, err := w.(http.Hijacker).Hijack()
@@ -375,5 +378,24 @@ func TestNewServerSendsHTTP2Pings(t *testing.T) {
 		if p, ok := frame.(*http2.PingFrame); ok && !p.IsAck() {
 			return
 		}
+	}
+}
+
+func TestReloadClosingAnUnacceptedConnectionStopsItsAuthTimer(t *testing.T) {
+	g, address, logged := authServer(t, false, authLimits())
+	c := connect(t, address, false)
+	// The request is not accepted, and its handler is still running when the
+	// reload closes the connection, so net/http does not close it first.
+	if _, err := io.WriteString(c.conn, "GET /slow HTTP/1.1\r\nHost: test\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(testAuthTimeout / 4)
+	g.Reload(listed(t, local(listentest.FreePort(t))))
+	if !c.closed() {
+		t.Fatal("the reload did not close the connection of the removed address")
+	}
+	time.Sleep(6 * testAuthTimeout)
+	if strings.Contains(logged(), "no accepted request") {
+		t.Errorf("the auth timeout was logged for a connection the reload closed:\n%s", logged())
 	}
 }

@@ -75,6 +75,9 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	if l.authTimeout != nil {
 		if d := time.Duration(l.authTimeout.Load()); d > 0 {
 			c.authTimer.Store(time.AfterFunc(d, func() {
+				if c.closed.Load() {
+					return
+				}
 				if l.onAuthTimeout != nil {
 					l.onAuthTimeout(c, d)
 				}
@@ -103,7 +106,9 @@ func (l *trackedListener) closeAll() int {
 	l.mu.Unlock()
 	_ = l.Close()
 	for c := range conns {
-		_ = c.Conn.Close()
+		// Close stops the auth timer, so a reload that closes the connection
+		// is not followed by a log line about the auth timeout.
+		_ = c.Close()
 	}
 	return len(conns)
 }
@@ -121,6 +126,9 @@ type trackedConn struct {
 	// nil if there is no such limit, and stopped once the connection is
 	// accepted.
 	authTimer atomic.Pointer[time.Timer]
+	// closed is set when the connection is closed, so that a timer that has
+	// already fired does not report a connection that is gone.
+	closed atomic.Bool
 }
 
 // accept stops the authentication timer for good.
@@ -175,6 +183,7 @@ func (c *trackedConn) SetReadDeadline(t time.Time) error {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		c.closed.Store(true)
 		c.stopAuthTimer()
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
