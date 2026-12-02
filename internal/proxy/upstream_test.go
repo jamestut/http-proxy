@@ -203,6 +203,8 @@ func TestUpstreamConcurrentRequestsShareOneDial(t *testing.T) {
 	const n = 5
 	results := f.dialAsync(context.Background(), n)
 	waitFor(t, "all requests to wait for one attempt", func() bool { return f.waiting() == n })
+	// The goroutine that dials may not have started yet.
+	waitFor(t, "the dial to start", func() bool { return f.gate.started.Load() >= 1 })
 	if got := f.gate.started.Load(); got != 1 {
 		t.Fatalf("dials while waiting = %d, want 1", got)
 	}
@@ -429,11 +431,14 @@ func TestUpstreamLastWaiterLeavingAsTheAttemptEndsClosesTheConnection(t *testing
 		case <-time.After(5 * time.Second):
 		}
 	}
+	var dialErr error
 	go func() {
 		defer close(returned)
-		if conn, err := f.dial(ctx); err == nil {
+		conn, err := f.dial(ctx)
+		if err == nil {
 			conn.Close()
 		}
+		dialErr = err
 	}()
 	waitFor(t, "the request to wait", func() bool { return f.waiting() == 1 })
 	close(f.gate.release)
@@ -441,6 +446,9 @@ func TestUpstreamLastWaiterLeavingAsTheAttemptEndsClosesTheConnection(t *testing
 	case <-returned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the request did not return")
+	}
+	if dialErr == nil {
+		t.Error("a request that left got a tunnel")
 	}
 	waitFor(t, "the attempt to finish", func() bool {
 		pool := f.p.pool(f.cfg, "up")
@@ -478,5 +486,78 @@ func TestUpstreamAbandonedHTTP2ConnectionThatIsNotKeptIsClosed(t *testing.T) {
 	pool.mu.Unlock()
 	if kept == a.cc || !kept.CanTakeNewRequest() {
 		t.Error("the pool lost its working connection")
+	}
+}
+
+// Requests that took the connection of an attempt from the pool have tunnels
+// on it by the time the last request that waited for the attempt leaves. The
+// pool may even have moved on to another connection. Leaving must not close
+// the connection under those tunnels.
+func TestUpstreamLeavingDoesNotCloseAConnectionThePoolKept(t *testing.T) {
+	var connections atomic.Int32
+	address := startH2CTunnelServer(t, &connections, 0)
+	f := newUpstreamFixture(t, address, true, 0)
+	close(f.gate.release)
+	pool := f.p.pool(f.cfg, "up")
+	// A request waits for an attempt that ends in cc1, and the pool keeps it.
+	a := &upstreamAttempt{done: make(chan struct{}), cancel: func() {}, waiters: 1}
+	pool.mu.Lock()
+	pool.attempt = a
+	pool.mu.Unlock()
+	f.p.runAttempt(context.Background(), f.cfg, pool, a, "up", f.up, f.up.URL.Host)
+	if a.err != nil || a.cc == nil {
+		t.Fatalf("attempt: cc=%v err=%v", a.cc, a.err)
+	}
+	waitFor(t, "the connection to take requests", func() bool { return a.cc.CanTakeNewRequest() })
+	// Before that request leaves, others take cc1 from the pool and open a
+	// tunnel, and then the pool replaces cc1 by cc2.
+	tunnel, err := connectH2(context.Background(), a.cc, nil, "example.com:80", time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	cc2 := h2cClient(t, address)
+	pool.mu.Lock()
+	if pool.conn != a.cc {
+		t.Fatal("the pool did not keep the connection of the attempt")
+	}
+	pool.conn = cc2
+	pool.mu.Unlock()
+	pool.leave(a)
+	// The tunnel still works, and the connection was not closed.
+	echoes(t, tunnel)
+	if a.cc.State().Closed {
+		t.Fatal("the connection under a tunnel was closed")
+	}
+}
+
+// The waiter that leaves finds the result of the attempt, and closes the
+// connection that nobody claimed. Unlike a real request, which may also wake
+// at that moment, this always goes through leave.
+func TestUpstreamLeaveClosesTheHTTP1ConnectionNobodyClaimed(t *testing.T) {
+	var connections atomic.Int32
+	f := newUpstreamFixture(t, startH1TunnelServer(t, &connections), false, 0)
+	var opened *fakeConn
+	f.p.netDial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		c, err := f.gate.dial(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		opened = &fakeConn{Conn: c}
+		return opened, nil
+	}
+	close(f.gate.release)
+	pool := f.p.pool(f.cfg, "up")
+	a := &upstreamAttempt{done: make(chan struct{}), cancel: func() {}, waiters: 1}
+	pool.mu.Lock()
+	pool.attempt = a
+	pool.mu.Unlock()
+	f.p.runAttempt(context.Background(), f.cfg, pool, a, "up", f.up, f.up.URL.Host)
+	if opened == nil || opened.closed.Load() {
+		t.Fatal("the attempt did not leave an open connection for its waiter")
+	}
+	pool.leave(a)
+	if !opened.closed.Load() {
+		t.Fatal("leaving did not close the connection that nobody claimed")
 	}
 }

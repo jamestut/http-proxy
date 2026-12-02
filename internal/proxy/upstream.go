@@ -45,8 +45,9 @@ type upstreamAttempt struct {
 	waiters int
 	// claimed is set once conn belongs to a waiter, or has been closed.
 	claimed bool
-	// usedCC is set when a request that woke may use cc.
-	usedCC bool
+	// usedCC is set when a request that woke may use cc, and ccKept when
+	// the pool took cc as its shared connection when the attempt ended.
+	usedCC, ccKept bool
 }
 
 func (p *proxyHandler) pool(cfg *Config, name string) *upstreamPool {
@@ -150,7 +151,9 @@ func (p *proxyHandler) runAttempt(ctx context.Context, cfg *Config, pool *upstre
 	if pool.attempt == a {
 		pool.attempt = nil
 	}
-	pool.remember(conn, cc)
+	// Whether the pool kept cc is decided here, under the lock. Later the
+	// pool replaces its connection, which says nothing about this one.
+	a.ccKept = pool.remember(conn, cc)
 	if a.waiters == 0 {
 		// Every request gave up while connecting.
 		pool.discard(a)
@@ -172,9 +175,10 @@ func (pool *upstreamPool) discard(a *upstreamAttempt) {
 		a.claimed = true
 		_ = a.conn.Close()
 	}
-	// A shared HTTP/2 connection stays open, but one that the pool did not
-	// keep would idle until its timeout.
-	if a.cc != nil && !a.usedCC && pool.conn != a.cc {
+	// A connection that the pool kept, or that a request used, may carry
+	// tunnels by now and stays open. One that nobody took would idle until
+	// its timeout.
+	if a.cc != nil && !a.ccKept && !a.usedCC {
 		_ = a.cc.Close()
 	}
 }
@@ -200,18 +204,21 @@ func (pool *upstreamPool) leave(a *upstreamAttempt) {
 	}
 }
 
-// remember records what a new connection negotiated. The caller holds the
+// remember records what a new connection negotiated, and reports whether the
+// pool took the HTTP/2 connection cc as its shared one. The caller holds the
 // mutex of the pool.
-func (pool *upstreamPool) remember(conn net.Conn, cc *http2.ClientConn) {
+func (pool *upstreamPool) remember(conn net.Conn, cc *http2.ClientConn) (kept bool) {
 	switch {
 	case cc != nil:
 		pool.h1 = false
 		if pool.conn == nil || !pool.conn.CanTakeNewRequest() {
 			pool.conn = cc
+			return true
 		}
 	case conn != nil:
 		pool.h1 = true
 	}
+	return false
 }
 
 // dialAlone connects to an upstream that negotiated HTTP/1.1 last time,
