@@ -320,6 +320,18 @@ func Seconds(field string, value *int, fallback time.Duration) (time.Duration, e
 	return time.Duration(*value) * time.Second, nil
 }
 
+// Count validates an optional whole number, such as 9, that counts something.
+// A nil value selects fallback. The value must be greater than 0.
+func Count(field string, value *int, fallback int) (int, error) {
+	if value == nil {
+		return fallback, nil
+	}
+	if *value <= 0 {
+		return 0, fmt.Errorf("%s: must be a number greater than 0, not %d", field, *value)
+	}
+	return *value, nil
+}
+
 // Resolve returns path relative to the directory of the configuration file at
 // config, unless path is absolute.
 func Resolve(config, path string) string {

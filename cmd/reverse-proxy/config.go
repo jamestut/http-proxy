@@ -35,7 +35,7 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that reverse-proxy accepts.
-const advancedGroups = advanced.Listeners | advanced.Targets
+const advancedGroups = advanced.Listeners | advanced.Targets | advanced.TCP
 
 type config struct {
 	listen      configfile.Listen
@@ -99,6 +99,7 @@ func parseConfig(path string) (*config, error) {
 		return nil, err
 	}
 	cfg.proxy.ConnectTimeout = cfg.advanced.Targets.ConnectTimeout
+	cfg.proxy.TCP = cfg.advanced.TCP
 	return cfg, nil
 }
 

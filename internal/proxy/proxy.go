@@ -467,24 +467,25 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 }
 
 // dialTCP opens a TCP connection to address within limit.
-func (p *proxyHandler) dialTCP(ctx context.Context, limit time.Duration, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, limit)
+func (p *proxyHandler) dialTCP(ctx context.Context, cfg *Config, address string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, cfg.connectTimeout())
 	defer cancel()
-	return p.rawDial(ctx, address)
+	return p.rawDial(ctx, cfg, address)
 }
 
-// rawDial opens a TCP connection to address, which only ctx limits.
-func (p *proxyHandler) rawDial(ctx context.Context, address string) (net.Conn, error) {
+// rawDial opens a TCP connection to address, which only ctx limits, with the
+// advanced.tcp settings of cfg.
+func (p *proxyHandler) rawDial(ctx context.Context, cfg *Config, address string) (net.Conn, error) {
 	if p.netDial != nil {
 		return p.netDial(ctx, "tcp", address)
 	}
-	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	return cfg.TCP.Dialer().DialContext(ctx, "tcp", address)
 }
 
 func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string, info *requestInfo) (net.Conn, error) {
 	info.setRoute(route)
 	if route == nil {
-		return p.dialTCP(ctx, cfg.connectTimeout(), target)
+		return p.dialTCP(ctx, cfg, target)
 	}
 	up := cfg.Upstreams[*route]
 	if up == nil {

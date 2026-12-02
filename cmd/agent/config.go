@@ -39,13 +39,14 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that the agent accepts.
-const advancedGroups = advanced.Targets
+const advancedGroups = advanced.Targets | advanced.Upstreams | advanced.TCP
 
 type snapshot struct {
-	log     logging.Config
-	proxy   *proxy.Config
-	options reverse.ClientOptions
-	plain   bool
+	log      logging.Config
+	proxy    *proxy.Config
+	options  reverse.ClientOptions
+	advanced advanced.Config
+	plain    bool
 }
 
 func loadConfig(path string) (*snapshot, error) {
@@ -128,7 +129,10 @@ func parseConfig(path string) (*snapshot, error) {
 		return nil, err
 	}
 	cfg.ConnectTimeout = adv.Targets.ConnectTimeout
-	return &snapshot{log: logConfig, proxy: cfg, options: opts, plain: u.Scheme == "http"}, nil
+	cfg.TCP = adv.TCP
+	cfg.UpstreamPing = adv.Upstreams
+	opts.TCP = adv.TCP
+	return &snapshot{log: logConfig, proxy: cfg, options: opts, advanced: adv, plain: u.Scheme == "http"}, nil
 }
 
 // describe summarises the connection target for log messages.

@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
@@ -327,7 +328,10 @@ type ClientOptions struct {
 	ProxyURL                                          *url.URL
 	Roots                                             *x509.CertPool
 	ConnectTimeout, RetryDelay, PingIdle, PingTimeout time.Duration
-	Handler                                           http.Handler
+	// TCP is applied to the connection to the reverse proxy, or to the proxy
+	// it goes through. The zero value stands for the defaults.
+	TCP     advanced.TCPConfig
+	Handler http.Handler
 	// Log receives the client's messages. It may be nil.
 	Log *logging.Logger
 	// Change, if not nil, ends the connection made with these options as
@@ -463,7 +467,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		tr.AllowHTTP = true
 	}
 	tr.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-		return dialReverse(ctx, network, addr, cfg, useTLS, opts.ProxyURL, opts.ConnectTimeout)
+		return dialReverse(ctx, network, addr, cfg, useTLS, opts.ProxyURL, opts.ConnectTimeout, opts.TCP)
 	}
 	defer tr.CloseIdleConnections()
 	var timer *time.Timer
@@ -532,8 +536,9 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		return true, false, ctx.Err()
 	}
 }
-func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, useTLS bool, proxy *url.URL, timeout time.Duration) (net.Conn, error) {
-	d := net.Dialer{Timeout: timeout}
+func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, useTLS bool, proxy *url.URL, timeout time.Duration, tcp advanced.TCPConfig) (net.Conn, error) {
+	d := tcp.Dialer()
+	d.Timeout = timeout
 	dialAddr := addr
 	if proxy != nil {
 		if proxy.Scheme != "http" || proxy.Host == "" {

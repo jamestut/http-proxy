@@ -69,7 +69,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.proxy.Certificate != nil {
 		clientScheme = "HTTPS"
 	}
-	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.listen, s.log)
+	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +82,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.certificate != nil {
 		agentScheme = "HTTPS"
 	}
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.agentListen, s.log)
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.agentListen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -157,6 +157,8 @@ func (s *service) Reload() error {
 	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
 	s.clientListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
 	s.agentListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
+	s.clientListener.SetTCP(cfg.advanced.TCP)
+	s.agentListener.SetTCP(cfg.advanced.TCP)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)

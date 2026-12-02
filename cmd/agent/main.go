@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
@@ -33,9 +34,12 @@ type service struct {
 	path    string
 	current atomic.Pointer[proxy.Config]
 	options atomic.Pointer[reverse.ClientOptions]
-	handler http.Handler
-	log     *logging.Logger
-	mu      sync.Mutex
+	// advanced is the "advanced" setting of the active configuration. Reload
+	// holds mu while it uses it.
+	advanced advanced.Config
+	handler  http.Handler
+	log      *logging.Logger
+	mu       sync.Mutex
 }
 
 func start(path string) (cli.Service, error) {
@@ -59,6 +63,7 @@ func newService(path string) (*service, error) {
 	cfg.options.Log = s.log
 	cfg.options.Change = reverse.NewChange()
 	s.options.Store(&cfg.options)
+	s.advanced = cfg.advanced
 	s.log.Infof("connecting to %s", cfg.describe())
 	cfg.logWarnings(s.log)
 	return s, nil
@@ -70,6 +75,9 @@ func (s *service) Reload() error {
 	cfg, err := loadConfig(s.path)
 	if err != nil {
 		return err
+	}
+	if err := advanced.CheckReload(s.advanced, cfg.advanced); err != nil {
+		return configfile.Wrap(s.path, err)
 	}
 	// The log reload is the last step that can fail, and it changes nothing when it does.
 	if err := s.log.Reload(cfg.log); err != nil {
@@ -89,6 +97,8 @@ func (s *service) Reload() error {
 	// that the client reconnects with them.
 	s.options.Store(&cfg.options)
 	cfg.logWarnings(s.log)
+	advanced.WarnReload(s.log, s.advanced, cfg.advanced)
+	s.advanced = cfg.advanced
 	if len(changed) > 0 {
 		old.Change.Trigger(strings.Join(changed, ", "))
 		return nil

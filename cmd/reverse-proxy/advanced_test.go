@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"http-proxy/internal/advanced"
 )
 
 func TestAdvancedListenersConfig(t *testing.T) {
@@ -88,5 +90,69 @@ func TestAdvancedTargetsConfig(t *testing.T) {
 	e.write(nil, map[string]any{})
 	if cfg, err = loadConfig(e.path); err != nil || cfg.proxy.ConnectTimeout != 4*time.Second {
 		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+}
+
+func TestAdvancedTCPConfig(t *testing.T) {
+	e := newLogTestEnv(t)
+	e.write(nil, map[string]any{})
+	cfg, err := loadConfig(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := advanced.TCPConfig{KeepAliveIdle: 15 * time.Second, KeepAliveInterval: 15 * time.Second, KeepAliveCount: 9}
+	if cfg.advanced.TCP != want || cfg.proxy.TCP != want {
+		t.Errorf("defaults = %+v, %+v", cfg.advanced.TCP, cfg.proxy.TCP)
+	}
+	e.advanced = map[string]any{"tcp": map[string]any{"keepalive_idle": 1, "keepalive_interval": 2, "keepalive_count": 3}}
+	e.write(nil, map[string]any{})
+	want = advanced.TCPConfig{KeepAliveIdle: time.Second, KeepAliveInterval: 2 * time.Second, KeepAliveCount: 3}
+	if cfg, err = loadConfig(e.path); err != nil || cfg.advanced.TCP != want || cfg.proxy.TCP != want {
+		t.Errorf("config = %+v, %v", cfg, err)
+	}
+
+	for _, tc := range []struct {
+		advanced map[string]any
+		want     string
+	}{
+		{map[string]any{"tcp": map[string]any{"keepalive_count": 0}}, "advanced.tcp.keepalive_count: must be a number greater than 0, not 0"},
+		{map[string]any{"tcp": map[string]any{"keepalive_interval": 0}}, "advanced.tcp.keepalive_interval: must be a number of seconds greater than 0, not 0"},
+		{map[string]any{"tcp": map[string]any{"retransmit_timeout": 0}}, "advanced.tcp.retransmit_timeout: must be a number of seconds greater than 0, not 0"},
+		{map[string]any{"tcp": map[string]any{"bogus": 1}}, `advanced.tcp: unknown field "bogus"`},
+	} {
+		e.advanced = tc.advanced
+		e.write(nil, map[string]any{})
+		if _, err := loadConfig(e.path); err == nil || err.Error() != "config "+e.path+": "+tc.want {
+			t.Errorf("%v: error = %v, want %q", tc.advanced, err, tc.want)
+		}
+	}
+}
+
+func TestAdvancedTCPReload(t *testing.T) {
+	e := newLogTestEnv(t)
+	e.advanced = map[string]any{"tcp": map[string]any{"keepalive_idle": 5}}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	s := e.start()
+
+	keys, tcp := []string{"keepalive_idle"}, map[string]any{"keepalive_idle": 6}
+	if advanced.RetransmitSupported() {
+		keys, tcp = append(keys, "retransmit_timeout"), map[string]any{"keepalive_idle": 6, "retransmit_timeout": 30}
+	}
+	e.advanced = map[string]any{"tcp": tcp}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		want := " [warn] advanced.tcp." + key + " changed; the new value applies to connections accepted or opened afterwards\n"
+		if strings.Count(e.log(), want) != 1 {
+			t.Errorf("log lacks exactly one %q:\n%s", want, e.log())
+		}
+	}
+	if strings.Count(e.log(), "advanced.tcp.") != len(keys) {
+		t.Errorf("unexpected warnings:\n%s", e.log())
+	}
+	if got := s.current.Load().proxy.TCP.KeepAliveIdle; got != 6*time.Second {
+		t.Errorf("proxy keepalive_idle = %v", got)
 	}
 }

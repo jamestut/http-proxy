@@ -20,7 +20,7 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that http-proxy accepts.
-const advancedGroups = advanced.Listeners | advanced.Targets
+const advancedGroups = advanced.Listeners | advanced.Targets | advanced.Upstreams | advanced.TCP
 
 type config struct {
 	listen   configfile.Listen
@@ -59,5 +59,7 @@ func parseConfig(path string) (*config, error) {
 		return nil, err
 	}
 	p.ConnectTimeout = adv.Targets.ConnectTimeout
+	p.TCP = adv.TCP
+	p.UpstreamPing = adv.Upstreams
 	return &config{listen: listen, log: logConfig, proxy: p, advanced: adv}, nil
 }

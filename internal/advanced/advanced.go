@@ -30,6 +30,10 @@ const (
 	Listeners Group = 1 << iota
 	// Targets are the limits on reaching the destination of a request.
 	Targets
+	// Upstreams are the shared HTTP/2 connections to upstream proxies.
+	Upstreams
+	// TCP is the tuning of every TCP connection.
+	TCP
 )
 
 // Config is the validated "advanced" object. The settings of a group that the
@@ -37,6 +41,8 @@ const (
 type Config struct {
 	Listeners ListenersConfig
 	Targets   TargetsConfig
+	Upstreams UpstreamsConfig
+	TCP       TCPConfig
 }
 
 // groupDef describes one group: its key, the type its object decodes into,
@@ -72,6 +78,8 @@ func define[T any](key string, bit Group, parse func(cfg *Config, raw *T) error,
 var groups = []groupDef{
 	define("listeners", Listeners, parseListeners, checkListeners, warnListeners),
 	define("targets", Targets, parseTargets, nil, nil),
+	define("upstreams", Upstreams, parseUpstreams, nil, nil),
+	define("tcp", TCP, parseTCP, nil, warnTCP),
 }
 
 // SettingsType returns the type that the "advanced" object of a program that

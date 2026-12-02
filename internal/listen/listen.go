@@ -110,6 +110,9 @@ type Options struct {
 	// request, see MarkAccepted. Zero means no limit. SetAuthTimeout changes
 	// it for later connections.
 	AuthTimeout time.Duration
+	// TCP is applied to every connection the listeners accept.
+	// SetTCP changes it for later connections.
+	TCP advanced.TCPConfig
 }
 
 // Group is the listeners of one "listen" setting. Its addresses change when
@@ -121,6 +124,8 @@ type Group struct {
 	listen func(network, address string) (net.Listener, error)
 
 	authTimeout atomic.Int64
+	tcp         atomic.Pointer[advanced.TCPConfig]
+	tcpErrors   *logging.RateLimiter
 
 	mu             sync.Mutex
 	listeners      map[netip.AddrPort]*listener
@@ -158,6 +163,8 @@ func Open(opts Options, cfg configfile.Listen, log *logging.Logger) (*Group, err
 func open(opts Options, cfg configfile.Listen, log *logging.Logger, listen func(network, address string) (net.Listener, error)) (*Group, error) {
 	g := &Group{opts: opts, log: log, listen: listen, listeners: map[netip.AddrPort]*listener{}, stop: make(chan struct{})}
 	g.authTimeout.Store(int64(opts.AuthTimeout))
+	g.SetTCP(opts.TCP)
+	g.tcpErrors = logging.NewRateLimiter(tcpErrorInterval)
 	if err := g.open(cfg); err != nil {
 		g.Close()
 		return nil, err
@@ -214,6 +221,8 @@ func (g *Group) add(addr netip.AddrPort) error {
 	l := &listener{trackedListener: newTrackedListener(ln)}
 	l.authTimeout = &g.authTimeout
 	l.onAuthTimeout = g.logAuthTimeout
+	l.tcp = &g.tcp
+	l.onTCPError = g.logTCPError
 	g.listeners[addr] = l
 	if g.serving {
 		g.start(l)
@@ -255,6 +264,19 @@ func (g *Group) listening() string {
 // now on.
 func (g *Group) SetAuthTimeout(d time.Duration) {
 	g.authTimeout.Store(int64(d))
+}
+
+// tcpErrorInterval limits how often a failure to apply the TCP settings is
+// logged, because every connection would log it.
+const tcpErrorInterval = 10 * time.Second
+
+// SetTCP changes the TCP settings for the connections accepted from now on.
+func (g *Group) SetTCP(cfg advanced.TCPConfig) {
+	g.tcp.Store(&cfg)
+}
+
+func (g *Group) logTCPError(c net.Conn, err error) {
+	g.tcpErrors.Warnf(g.log, "could not apply the advanced.tcp settings to the connection from %s: %v", c.RemoteAddr(), err)
 }
 
 func (g *Group) logAuthTimeout(c *trackedConn, d time.Duration) {

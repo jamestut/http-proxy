@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+
+	"http-proxy/internal/advanced"
 )
 
 // upstreamPool holds the connection to one upstream proxy for one
@@ -93,14 +95,14 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		}
 		if pool.h1 {
 			pool.mu.Unlock()
-			return p.dialAlone(ctx, waitCtx, pool, name, up, address, target, deadline)
+			return p.dialAlone(ctx, waitCtx, cfg, pool, name, up, address, target, deadline)
 		}
 		a := pool.attempt
 		if a == nil {
 			attemptCtx, cancelAttempt := context.WithTimeout(context.Background(), limit)
 			a = &upstreamAttempt{done: make(chan struct{}), cancel: cancelAttempt}
 			pool.attempt = a
-			go p.runAttempt(attemptCtx, pool, a, name, up, address)
+			go p.runAttempt(attemptCtx, cfg, pool, a, name, up, address)
 		}
 		a.waiters++
 		pool.mu.Unlock()
@@ -134,9 +136,9 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 
 // runAttempt connects to the upstream for the requests that wait for a, and
 // records the result in the pool before it wakes them.
-func (p *proxyHandler) runAttempt(ctx context.Context, pool *upstreamPool, a *upstreamAttempt, name string, up *Upstream, address string) {
+func (p *proxyHandler) runAttempt(ctx context.Context, cfg *Config, pool *upstreamPool, a *upstreamAttempt, name string, up *Upstream, address string) {
 	defer a.cancel()
-	conn, cc, err := p.connectUpstream(ctx, name, up, address)
+	conn, cc, err := p.connectUpstream(ctx, cfg, name, up, address)
 	pool.mu.Lock()
 	a.conn, a.cc, a.err = conn, cc, err
 	if pool.attempt == a {
@@ -193,8 +195,8 @@ func (pool *upstreamPool) remember(conn net.Conn, cc *http2.ClientConn) {
 // dialAlone connects to an upstream that negotiated HTTP/1.1 last time,
 // without waiting for any other request. If it negotiates HTTP/2 this time,
 // the new connection becomes the shared one again.
-func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, pool *upstreamPool, name string, up *Upstream, address, target string, deadline time.Time) (net.Conn, error) {
-	conn, cc, err := p.connectUpstream(waitCtx, name, up, address)
+func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, cfg *Config, pool *upstreamPool, name string, up *Upstream, address, target string, deadline time.Time) (net.Conn, error) {
+	conn, cc, err := p.connectUpstream(waitCtx, cfg, name, up, address)
 	if err != nil {
 		return nil, err
 	}
@@ -211,8 +213,8 @@ func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, pool *upstreamPoo
 // ctx limits, through TLS if the upstream is HTTPS. It returns an HTTP/2
 // connection if the upstream speaks HTTP/2, and the plain connection
 // otherwise.
-func (p *proxyHandler) connectUpstream(ctx context.Context, name string, up *Upstream, address string) (net.Conn, *http2.ClientConn, error) {
-	conn, err := p.rawDial(ctx, address)
+func (p *proxyHandler) connectUpstream(ctx context.Context, cfg *Config, name string, up *Upstream, address string) (net.Conn, *http2.ClientConn, error) {
+	conn, err := p.rawDial(ctx, cfg, address)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -225,7 +227,7 @@ func (p *proxyHandler) connectUpstream(ctx context.Context, name string, up *Ups
 		if tlsConn.ConnectionState().NegotiatedProtocol != "h2" {
 			return tlsConn, nil, nil
 		}
-		cc, err := (&http2.Transport{IdleConnTimeout: 30 * time.Second}).NewClientConn(tlsConn)
+		cc, err := upstreamTransport(cfg, false).NewClientConn(tlsConn)
 		if err != nil {
 			tlsConn.Close()
 			return nil, nil, err
@@ -234,7 +236,7 @@ func (p *proxyHandler) connectUpstream(ctx context.Context, name string, up *Ups
 		return nil, cc, nil
 	}
 	if up.H2C {
-		cc, err := (&http2.Transport{AllowHTTP: true, IdleConnTimeout: 30 * time.Second}).NewClientConn(conn)
+		cc, err := upstreamTransport(cfg, true).NewClientConn(conn)
 		if err != nil {
 			conn.Close()
 			return nil, nil, err
@@ -243,4 +245,25 @@ func (p *proxyHandler) connectUpstream(ctx context.Context, name string, up *Ups
 		return nil, cc, nil
 	}
 	return conn, nil, nil
+}
+
+// upstreamTransport returns the HTTP/2 transport of a shared connection to an
+// upstream proxy. The connection sends an HTTP/2 PING frame when it has been
+// quiet for the ping idle time of cfg, and ends if the reply does not come in
+// time, so that a vanished upstream does not leave requests hanging. It uses
+// h2c if plain is true.
+func upstreamTransport(cfg *Config, plain bool) *http2.Transport {
+	ping := cfg.UpstreamPing
+	if ping.PingIdle <= 0 {
+		ping.PingIdle = advanced.DefaultPingIdle
+	}
+	if ping.PingTimeout <= 0 {
+		ping.PingTimeout = advanced.DefaultPingTimeout
+	}
+	return &http2.Transport{
+		AllowHTTP:       plain,
+		IdleConnTimeout: 30 * time.Second,
+		ReadIdleTimeout: ping.PingIdle,
+		PingTimeout:     ping.PingTimeout,
+	}
 }

@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 )
@@ -43,7 +44,14 @@ type Config struct {
 	// any route. The programs set it from advanced.targets.connect_timeout;
 	// zero means the default.
 	ConnectTimeout time.Duration
-	policy         policy
+	// TCP is applied to every TCP connection the program opens, from
+	// advanced.tcp. The zero value stands for the defaults.
+	TCP advanced.TCPConfig
+	// UpstreamPing is the ping setting of the shared HTTP/2 connections to
+	// upstream proxies, from advanced.upstreams. The zero value stands for the
+	// defaults.
+	UpstreamPing advanced.UpstreamsConfig
+	policy       policy
 }
 
 // connectTimeout returns the time limit for reaching a destination.

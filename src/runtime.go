@@ -49,7 +49,7 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy), AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.listen, s.log)
+	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy), AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +97,7 @@ func (s *service) Reload() error {
 	cfg.proxy.LogWarnings(s.log)
 	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
 	s.listeners.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
+	s.listeners.SetTCP(cfg.advanced.TCP)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.

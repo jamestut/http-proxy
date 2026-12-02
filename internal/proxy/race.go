@@ -42,7 +42,7 @@ func (p *proxyHandler) dialHost(ctx context.Context, cfg *Config, host, port str
 			targets = append(targets, net.JoinHostPort(addrs[end].String(), port))
 		}
 		info.setRoute(nil)
-		conn, err := p.race(limited, targets)
+		conn, err := p.race(limited, cfg, targets)
 		if err == nil {
 			return conn, nil
 		}
@@ -120,7 +120,7 @@ type raceResult struct {
 // complete wins: the other attempts are canceled, and any that connected
 // anyway are closed. If every attempt fails, or ctx ends first, the error is
 // that of the first attempt.
-func (p *proxyHandler) race(ctx context.Context, targets []string) (net.Conn, error) {
+func (p *proxyHandler) race(ctx context.Context, cfg *Config, targets []string) (net.Conn, error) {
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Every attempt sends its result, so that none is left blocked.
@@ -130,7 +130,7 @@ func (p *proxyHandler) race(ctx context.Context, targets []string) (net.Conn, er
 		i := started
 		started++
 		go func() {
-			conn, err := p.rawDial(raceCtx, targets[i])
+			conn, err := p.rawDial(raceCtx, cfg, targets[i])
 			results <- raceResult{i, conn, err}
 		}()
 	}
