@@ -16,11 +16,10 @@ import (
 	"time"
 )
 
-const (
-	dialTimeout = 5 * time.Second
-	// requestTimeout limits one control exchange, including the reload.
-	requestTimeout = 10 * time.Second
-)
+const dialTimeout = 5 * time.Second
+
+// readTimeout limits how long the server waits to read a control request.
+var readTimeout = 5 * time.Second
 
 type request struct {
 	Action string `json:"action"`
@@ -134,7 +133,7 @@ func (i *Instance) Serve(reload func() error) {
 
 func handle(conn net.Conn, reload func() error) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(requestTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 	var req request
 	result := response{OK: true}
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
@@ -166,7 +165,6 @@ func SendReload(program, configPath string) error {
 		return fmt.Errorf("connect to control socket: %w", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(requestTimeout))
 	if err := json.NewEncoder(conn).Encode(request{Action: "reload"}); err != nil {
 		return fmt.Errorf("send reload request: %w", err)
 	}
