@@ -159,10 +159,11 @@
   // Advanced
   // --------------------------------------------------------------------------
   // Tuning keys that most configurations never set. Every group and key is optional.
-  // See docs/configuration.md.
+  // See docs/advanced.md.
   // Optional | Default: all defaults below | Reload: see keys inside
   "advanced": {
     // Limits for connections from clients (listen) and agents (agent_listener.listen).
+    // See docs/advanced.md#clients-that-do-not-authenticate.
     // Optional | Default: all defaults below | Reload: see keys inside
     "listeners": {
       // Seconds a new connection has to make its first accepted request (one that passes
@@ -193,13 +194,13 @@
     "targets": {
       // Seconds a request has to reach its destination by any route: the DNS lookup, connecting to
       // its addresses, an upstream proxy's CONNECT reply, or an agent opening the tunnel.
-      // See docs/routing.md.
+      // See docs/advanced.md#reaching-a-destination.
       // Optional | Default: 30 | Reload: applies to new requests
       "connect_timeout": 30
     },
 
     // The HTTP/2 link to each connected agent, which carries one tunnel per stream.
-    // See docs/reverse-proxy.md.
+    // See docs/advanced.md#the-agent-link.
     // Optional | Default: all defaults below | Reload: see keys inside
     "agent_link": {
       // Most tunnels that may be open through one agent at once. A request over the limit fails
@@ -224,11 +225,12 @@
     },
 
     // Settings of every TCP connection the program accepts or opens.
+    // See docs/advanced.md#peers-that-vanish.
     // Optional | Default: all defaults below | Reload: see keys inside
     "tcp": {
       // Seconds that sent data may stay unacknowledged before the system closes the connection.
       // Unset means the system default. On Linux it also ends connections to peers that are alive
-      // but have stopped reading. See docs/configuration.md.
+      // but have stopped reading. See docs/advanced.md#retransmit-timeout.
       // Optional | Default: unset (system default) | Reload: next connection (logs warning)
       // "retransmit_timeout": 30,
 

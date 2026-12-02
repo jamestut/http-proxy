@@ -1,0 +1,105 @@
+# Advanced settings
+
+The optional `advanced` object holds the tuning keys that most configurations never set. The defaults suit most networks. This page explains what the keys protect against and how they interact. Each key, with its default and what a [reload](reload.md#outcomes) does with it, is in the `advanced` section at the end of each example file:
+
+- [`examples/http-proxy.example.jsonc`](../examples/http-proxy.example.jsonc)
+- [`examples/reverse-proxy.example.jsonc`](../examples/reverse-proxy.example.jsonc)
+- [`examples/agent.example.jsonc`](../examples/agent.example.jsonc)
+
+The object has these groups. A program accepts only the groups that apply to it, and rejects any other group like an unknown key. All time values are whole seconds. See [Time values](configuration.md#time-values).
+
+| Group | What it tunes | `http-proxy` | `reverse-proxy` | `agent` |
+| --- | --- | --- | --- | --- |
+| `listeners` | The connections that clients and agents make to the program. | yes | yes | no |
+| `targets` | Reaching the destination of a request. | yes | yes | yes |
+| `upstreams` | The shared HTTP/2 connections to upstream proxies. | yes | no | yes |
+| `agent_link` | The HTTP/2 link between a reverse proxy and an agent. | no | yes | yes |
+| `tcp` | Every TCP connection that a program accepts or opens. | yes | yes | yes |
+
+In `reverse-proxy`, the `listeners` group applies to the client addresses (`listen`) and to the agent addresses (`agent_listener.listen`) alike.
+
+## Clients that do not authenticate
+
+A client that connects but never authenticates must not be able to hold a connection open. Three things make sure of it.
+
+- A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` from the agent listener, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body.
+- A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program logs that at the `debug` level. Once a connection has had an accepted request, this timer never runs again.
+- A client has `header_timeout` to send the headers of a request, and for HTTP/2 without TLS (h2c) the HTTP/2 preface.
+
+A client without valid credentials can therefore hold a connection for at most `auth_timeout`. A flood of failed agent logins also cannot flood the log. See [Failed agent logins](logging.md#failed-agent-logins).
+
+## Idle connections
+
+`idle_timeout` closes a connection that has no request in progress and waits for the next one. It only counts time with no request in progress. A CONNECT tunnel, such as `ssh`, `nc`, or `telnet` through the proxy, is not idle, and neither is a response that streams for a long time, such as server-sent events or a long poll. `idle_timeout` never closes them, however quiet they are.
+
+On an HTTP/2 connection from a client or an agent, the program sends an HTTP/2 PING frame after `ping_idle` seconds without traffic, and closes the connection if the peer does not answer within `ping_timeout` seconds. This finds a peer that has vanished without closing the connection, even while a tunnel on it is quiet.
+
+## Connections that stay open
+
+The programs keep a connection open for as long as both ends want it. They do not cut a tunnel or a response for being slow. A client that is alive but stops reading, such as a paused `less`, a terminal after Ctrl-S, or a program stopped in a debugger, keeps its tunnel or response open indefinitely. This is deliberate. A time limit on it would also cut a user who is only away for a while.
+
+A tunnel that is stalled this way holds memory only up to a limit. Through an agent, `agent_link.tunnel_buffer` bounds the data that one stalled tunnel holds, and the other tunnels go on. See [The agent link](#the-agent-link).
+
+## Peers that vanish
+
+If a peer disappears without closing its connection, for example because its machine lost power or a firewall dropped the connection, the program learns of it by one of these:
+
+- **TCP keepalive**. While a connection is quiet, the system sends probes. `tcp.keepalive_idle` is the quiet time before the first probe, `tcp.keepalive_interval` the time between probes, and `tcp.keepalive_count` the number of unanswered probes that end the connection. Keepalive only detects peers that vanished while the connection was idle.
+- **The retransmission limit of the system**. A peer that vanishes while the program is sending data to it never acknowledges that data. The system gives up after its own retransmission limit, which is about 15 minutes by default on Linux.
+- **HTTP/2 pings**, for the connections that use HTTP/2. See [Idle connections](#idle-connections).
+
+The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. A reload changes it for connections made afterwards. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection.
+
+### Retransmit timeout
+
+`tcp.retransmit_timeout` replaces the retransmission limit of the system for the connections of the program. It is not set by default, which leaves the limit of the system alone. Set it to find a vanished peer sooner than the system does.
+
+Take care on Linux. On Linux, the setting also ends a connection to a peer that is alive but has stopped reading, once its data has gone unacknowledged for longer than the value. That is the stalled tunnel that [Connections that stay open](#connections-that-stay-open) keeps open when the key is not set. It was tested on Linux 7.2: a peer that had stopped reading was dropped after the limit. macOS kept such a connection. On Linux the setting also caps keepalive probing: a connection ends after at most `retransmit_timeout` seconds without an answer, whatever the keepalive keys say.
+
+Only Linux and macOS support the key. On any other system, a configuration that sets it is rejected.
+
+## Reaching a destination
+
+`targets.connect_timeout` is the total time that a request has for reaching its destination, by any route. The time counts from the start of the request's connect, which includes the DNS lookup, the TCP connections, the TLS handshake with an upstream proxy, the reply of an upstream proxy to a CONNECT request, and, in `reverse-proxy`, the agent opening the tunnel. When it is up, the request fails with `502`, and the program logs the reason. The same key limits the agent when it connects out for a request. The time that the agent has to connect to the reverse proxy is `agent.connect_timeout`, which is a different key.
+
+### Names with several addresses
+
+A host name can resolve to several addresses, and some of them may not work. The program tries them like this, so that a broken first address does not make every request wait:
+
+1. It takes the addresses in the order that the resolver returns them, alternating between the two IP families, and starting with the family that the resolver returned first. With IPv6 first, the order is IPv6, IPv4, IPv6, IPv4, and so on.
+2. It starts a connection to the first address. If nothing has connected after 250 ms, it starts the next address, and so on, while the earlier attempts keep running. An attempt that fails, such as a refused connection, starts the next address at once.
+3. The first attempt that completes the TCP handshake wins. The program cancels the others, and closes any that connected at the same moment.
+4. If no attempt connects within `targets.connect_timeout` from the start of the DNS lookup, the request fails. The error in the log is the one of the first attempt.
+
+Only addresses that your rules route directly are raced. An address that the `ip` rules route through an upstream proxy is never raced. The program tries it alone, in its place in the order. If that fails, the request fails, and the program never falls back to a direct connection. See [How a destination is routed](routing.md#how-a-destination-is-routed).
+
+### Upstream proxies
+
+All requests that use one upstream proxy share one HTTP/2 connection to it when the upstream supports HTTP/2. While the program is still connecting to the upstream, other requests for it wait for that connection instead of starting their own. A client that goes away stops waiting. If the connection fails, all waiting requests fail together with its error. When an upstream only supports HTTP/1.1, which carries one tunnel per connection, requests connect in parallel.
+
+`upstreams.ping_idle` and `upstreams.ping_timeout` check the shared HTTP/2 connection with HTTP/2 PING frames, in the same way as for [idle connections](#idle-connections). A connection that fails the check is closed, and the next request connects again.
+
+## The agent link
+
+The agent connects out to the reverse proxy with one HTTP/2 connection, the link. Each tunnel that the reverse proxy opens through the agent is one stream on it. See [Reverse proxy and agent](reverse-proxy.md). The `agent_link` group has the same keys in `reverse-proxy` and in `agent`.
+
+`agent_link.ping_idle` and `agent_link.ping_timeout` check the link with HTTP/2 PING frames, in the same way as for [idle connections](#idle-connections). When a check fails, the agent connects again.
+
+### Tunnel limit
+
+`agent_link.max_tunnels` is the number of tunnels that can be open on the link at once. Both programs enforce it, and the lower of the two values applies. At the limit, a new request fails at once with `502`, and the log names the setting, such as `reverse agent "remote" already has <number> open tunnels, the limit of advanced.agent_link.max_tunnels`. The reverse proxy counts the tunnels of each agent apart.
+
+### Tunnel buffer
+
+`agent_link.tunnel_buffer` is the amount of data that one tunnel may hold that has not been read yet, in KiB. It is the HTTP/2 window of one tunnel, on each side of the link:
+
+- At the agent, it holds the data for a destination that reads slowly.
+- At the reverse proxy, it holds the data for a client that reads slowly.
+
+When a tunnel has this much data waiting, only that tunnel waits. The link has room for every tunnel to fill its window, which is `max_tunnels` x `tunnel_buffer`, so one stalled tunnel never blocks the others. This is also the most memory that the tunnels of a link can hold on each side. The program rejects a configuration where `max_tunnels` x `tunnel_buffer` is more than the largest HTTP/2 window, and the error names both keys.
+
+The window also limits the speed of one tunnel. A sender has to wait for the window to be read and acknowledged, so the speed of one tunnel is at most about `tunnel_buffer` divided by the round trip time between the reverse proxy and the agent. With a buffer of 1 MiB and a round trip of 100 ms, that is about 84 Mbit/s. A larger buffer allows a higher speed on a long link, and it raises the memory that each stalled tunnel can hold.
+
+## Reload
+
+A reload changes some keys at once, some only for later connections, and some not at all. Each key's example comment says which. A reload that changes a key that needs a restart is rejected, and one that changes a key that applies later logs a `warn`. See [Settings for later connections](reload.md#settings-for-later-connections) and [Advanced listener settings](reload.md#advanced-listener-settings).

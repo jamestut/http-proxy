@@ -95,3 +95,7 @@ The programs never log passwords.
 ## Time values
 
 Every time value in the configuration is a whole number of seconds greater than 0, written as a JSON number, such as `30`. Anything else is rejected with an error such as `agent.retry_delay: must be a number of seconds greater than 0, not -1`.
+
+## Advanced settings
+
+The optional `advanced` object, the last in each file, holds the tuning keys that most configurations never set: time limits, connection limits, and TCP settings. Every group and every key in it is optional. See [Advanced settings](advanced.md).

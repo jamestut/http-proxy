@@ -69,7 +69,7 @@ On the reverse proxy machine, send a test request:
 curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I https://example.com/
 ```
 
-A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the log says `reverse agent "remote" is not connected`, the agent for that upstream is not connected.
+A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the log says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels`, the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
 
 ## Agent connections
 
@@ -77,6 +77,7 @@ A `407` response means the client credentials are wrong or missing. A `502` resp
 - Removing an upstream and reloading the reverse proxy also makes its agent exit. Renaming an upstream counts as removing the old name and adding a new one, so the old agent exits and does not come back under the recommended [service manager setup](#run-under-a-service-manager). Start the agent again after you rename an upstream.
 - Changing an upstream's credentials and reloading the reverse proxy disconnects its agent, which keeps retrying. It reconnects once its own `agent.auth` matches. Update the agent right after the reverse proxy, and [reload](reload.md#agent-connection-settings) it.
 - A request routed to an upstream with no connected agent fails. It never falls back to a direct connection.
+- The agent and the reverse proxy share one HTTP/2 connection, the link, which carries every tunnel of the agent. The number of tunnels, the data that each tunnel may hold unread, and the checks that find a dead link are set in `advanced.agent_link`. See [The agent link](advanced.md#the-agent-link).
 
 An agent that exits because it was replaced or removed exits with status `0`, after it logs `the reverse proxy asked this agent to exit`.
 
@@ -94,7 +95,7 @@ If a connection that worked is lost, the warning says `lost` instead of `failed`
 | --- | --- | --- |
 | `dial tcp <address>: connect: connection refused` or `i/o timeout` | Nothing answers at the address. The reverse proxy is not running, the address or port is wrong, or a firewall blocks it. | Check `agent.address`. Check that the reverse proxy logged `listening for agents on` that port, and that a firewall allows it. |
 | `tls: failed to verify certificate: x509: ...` | The agent does not trust the certificate, the host in `agent.address` is not in it, or it has expired. The text after `x509:` says which, such as `certificate signed by unknown authority`, `certificate is valid for proxy.example.net, not proxy.other.net` for a host name, or `cannot validate certificate for 10.0.0.5 because it doesn't contain any IP SANs` for an IP address that a certificate for names lacks. On macOS it can be a system status code, such as `OSStatus -26276`. | For a self-signed certificate or a private CA, set `agent.ca` to its file. Use a host in `agent.address` that is in the certificate. Make a new certificate if it has expired. |
-| `the reverse proxy rejected the credentials for "<user>" (401 Unauthorized)` | `agent.auth` does not match the `auth` of any upstream. The reverse proxy logs `agent from <address> failed authentication as "<user>"`. | Make `agent.auth` identical to the `auth` of the upstream, including after you change the credentials on the reverse proxy. |
+| `the reverse proxy rejected the credentials for "<user>" (401 Unauthorized)` | `agent.auth` does not match the `auth` of any upstream. The reverse proxy logs `agent from <address> failed authentication as "<user>"`, at most once every 10 seconds. See [Failed agent logins](logging.md#failed-agent-logins). | Make `agent.auth` identical to the `auth` of the upstream, including after you change the credentials on the reverse proxy. |
 | `proxy CONNECT: 407 Proxy Authentication Required` | The proxy in `agent.connect_proxy` refused the agent. Another status means that the proxy refused for another reason. | Check `host` and `auth` of `agent.connect_proxy`. |
 | `server did not negotiate HTTP/2` or `registration failed: <status>` | Something answers at the address, but it is not the agent listener of a reverse proxy. | Check that `agent.address` is an address from `agent_listener.listen`. |
 

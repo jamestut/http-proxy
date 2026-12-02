@@ -28,9 +28,9 @@ The access log file is created at startup whenever it is set, even while the acc
 | Level | What it covers |
 | --- | --- |
 | `error` | A failed reload, a listen address that cannot be opened during a reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
-| `warn` | Insecure settings, default listen addresses that are skipped, reload changes that apply only to later connections, failed agent logins, a lost or failed agent connection, and failed proxy requests. |
+| `warn` | Insecure settings, default listen addresses that are skipped, reload changes that apply only to later connections, failed agent logins (see [Failed agent logins](#failed-agent-logins)), a lost or failed agent connection, and failed proxy requests. |
 | `info` | Each listening address, addresses that stop listening, agent connections, reloads, and shutdown. |
-| `debug` | Detail for diagnosing problems, such as TLS handshake errors from clients and tunnels through an agent. |
+| `debug` | Detail for diagnosing problems, such as TLS handshake errors from clients, connections that are closed for not authenticating in time, and tunnels through an agent. |
 
 ## Main log
 
@@ -49,6 +49,16 @@ A failed proxy request is always logged as a warning with its error, even when t
 The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted`, and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
 
 If the program stops with an error while the main log is a file, the error is also written to that file, as an `error` line that starts with `stopped:`. Otherwise it would appear only on standard error, which nobody may be reading.
+
+### Failed agent logins
+
+`reverse-proxy` logs a failed login of an agent as a `warn`, such as `agent from 203.0.113.9:51234 failed authentication as "remote"`, or `agent from 203.0.113.9:51234 sent no credentials`. A client that tries again and again must not flood the log, so the program logs at most one of these lines every 10 seconds. The next line that it logs says how many it left out since the previous one:
+
+```text
+2026-11-28T10:15:20.001+07:00 [warn] agent from 203.0.113.9:51234 failed authentication as "remote" (37 similar messages suppressed)
+```
+
+A connection that does not authenticate in time is closed, and that is logged at the `debug` level. See [Clients that do not authenticate](advanced.md#clients-that-do-not-authenticate).
 
 ## Access log
 
