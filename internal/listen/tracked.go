@@ -40,6 +40,9 @@ type trackedListener struct {
 	// onAuthTimeout runs when a connection is closed for not being accepted
 	// in time.
 	onAuthTimeout func(*trackedConn, time.Duration)
+	// beforeAuthTimeout runs first in the auth timer's callback. Tests use
+	// it to make the timer race with acceptance and closing.
+	beforeAuthTimeout func(*trackedConn)
 }
 
 func newTrackedListener(ln net.Listener) *trackedListener {
@@ -75,7 +78,12 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	if l.authTimeout != nil {
 		if d := time.Duration(l.authTimeout.Load()); d > 0 {
 			c.authTimer.Store(time.AfterFunc(d, func() {
-				if c.closed.Load() {
+				if l.beforeAuthTimeout != nil {
+					l.beforeAuthTimeout(c)
+				}
+				// Only a connection that is still waiting times out. Being
+				// accepted, closing, and timing out exclude each other.
+				if !c.state.CompareAndSwap(connPending, connClosed) {
 					return
 				}
 				if l.onAuthTimeout != nil {
@@ -126,13 +134,26 @@ type trackedConn struct {
 	// nil if there is no such limit, and stopped once the connection is
 	// accepted.
 	authTimer atomic.Pointer[time.Timer]
-	// closed is set when the connection is closed, so that a timer that has
-	// already fired does not report a connection that is gone.
-	closed atomic.Bool
+	// state is connPending until the connection is accepted or closed, and
+	// then never changes. The auth timer closes the connection only if it is
+	// the one that moves it from connPending to connClosed.
+	state atomic.Int32
 }
 
-// accept stops the authentication timer for good.
+const (
+	// connPending is a connection that is waiting to be accepted.
+	connPending int32 = iota
+	// connAccepted is a connection that made an accepted request.
+	connAccepted
+	// connClosed is a connection that was closed before it was accepted.
+	connClosed
+)
+
+// accept stops the authentication timer for good. If the timer's callback has
+// already started, accepting still wins as long as the callback has not
+// closed the connection yet.
 func (c *trackedConn) accept() {
+	c.state.CompareAndSwap(connPending, connAccepted)
 	c.stopAuthTimer()
 }
 
@@ -183,7 +204,7 @@ func (c *trackedConn) SetReadDeadline(t time.Time) error {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
-		c.closed.Store(true)
+		c.state.CompareAndSwap(connPending, connClosed)
 		c.stopAuthTimer()
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
