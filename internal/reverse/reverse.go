@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/http2"
@@ -30,6 +31,13 @@ import (
 const failedLoginInterval = 10 * time.Second
 
 const stopPath = "/_reverse/terminate"
+
+// limitHeader is set on the 503 reply of an agent that refuses a tunnel
+// because it has max_tunnels open already, so the reverse proxy can say so.
+const (
+	limitHeader     = "X-Reverse-Limit"
+	limitMaxTunnels = "max_tunnels"
+)
 
 // Server manages authenticated reverse connections.
 type Server struct {
@@ -215,10 +223,26 @@ func (s *Server) stop(sess *session) {
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://reverse"+stopPath, nil)
-	resp, err := sess.cc.RoundTrip(req)
-	if err == nil {
-		resp.Body.Close()
+	// The link keeps one stream for this request, but the streams of tunnels
+	// that have just ended may not be gone yet, so try again while the
+	// connection is usable.
+	for {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://reverse"+stopPath, nil)
+		resp, err := sess.cc.RoundTrip(req)
+		if err == nil {
+			resp.Body.Close()
+			break
+		}
+		if st := sess.cc.State(); ctx.Err() != nil || st.Closed || st.Closing {
+			break
+		}
+		select {
+		case <-sess.done:
+		case <-ctx.Done():
+		case <-time.After(20 * time.Millisecond):
+			continue
+		}
+		break
 	}
 	select {
 	case <-sess.done:
@@ -297,6 +321,13 @@ func (s *Server) Close() {
 	s.pending.Wait()
 }
 
+// dialHook, if set, is called when Dial has the reply of the agent, before it
+// checks its timer. Tests use it to make the timer fire at that moment.
+var dialHook atomic.Pointer[func()]
+
+// registerHook is dialHook for the registration of an agent.
+var registerHook atomic.Pointer[func()]
+
 // Dial opens a CONNECT stream to target through the named agent. An agent
 // may have no more tunnels open than advanced.agent_link.max_tunnels allows,
 // and the tunnel's slot is free again when the returned connection is closed.
@@ -331,8 +362,14 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	s.log.Debugf("opening a tunnel to %s through agent %q", target, name)
 	ctx, cancel := context.WithCancel(ctx)
 	// The connection ends by its own limit, or by the time that the request
-	// has left if a dial before this one used some of it.
-	timer := time.AfterFunc(time.Until(deadline.Of(ctx, limit)), cancel)
+	// has left if a dial before this one used some of it. A time that has
+	// passed fails at once, before anything is sent.
+	timer, err := deadline.Start(deadline.Of(ctx, limit), cancel)
+	if err != nil {
+		cancel()
+		release()
+		return nil, err
+	}
 	pr, pw := io.Pipe()
 	// The transport closes the request body when the stream has ended, which
 	// frees the slot even if the caller never closes the connection.
@@ -347,7 +384,24 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	}
 	req.Host = target
 	resp, err := sess.cc.RoundTrip(req)
-	timer.Stop()
+	if hook := dialHook.Load(); hook != nil {
+		(*hook)()
+	}
+	// A timer that fired as the reply arrived has canceled the context of
+	// the tunnel, which must not be returned as if it worked.
+	if timer.Stop() {
+		cancel()
+		pr.Close()
+		pw.Close()
+		if resp != nil {
+			resp.Body.Close()
+		}
+		release()
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return nil, err
+	}
 	if err != nil {
 		expired := ctx.Err() != nil
 		cancel()
@@ -357,7 +411,8 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 		// A connection that is at the agent's limit of streams does not take
 		// another request.
 		if st := sess.cc.State(); !expired && !st.Closed && !st.Closing && st.MaxConcurrentStreams > 0 && st.StreamsActive+st.StreamsReserved >= int(st.MaxConcurrentStreams) {
-			return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of its advanced.agent_link.max_tunnels", name, st.MaxConcurrentStreams)
+			// The agent keeps one stream for the request to exit.
+			return nil, fmt.Errorf("reverse agent %q already has %d open tunnels, the limit of its advanced.agent_link.max_tunnels", name, st.MaxConcurrentStreams-1)
 		}
 		return nil, err
 	}
@@ -366,6 +421,9 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 		resp.Body.Close()
 		pw.Close()
 		release()
+		if resp.Header.Get(limitHeader) == limitMaxTunnels {
+			return nil, fmt.Errorf("reverse agent %q refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels", name)
+		}
 		return nil, fmt.Errorf("reverse CONNECT: %s", resp.Status)
 	}
 	return &streamConn{reader: resp.Body, writer: pw, cancel: cancel, release: release}, nil
@@ -532,29 +590,46 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		}
 	}
 	tlsConfig := &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}
-	var timer *time.Timer
+	// The connection, with the reply to the registration, is limited by
+	// connect_timeout. The timer reports whether it fired, which a canceled
+	// context does not tell from a shutdown.
+	var timer *deadline.Timer
 	if opts.ConnectTimeout > 0 {
-		timer = time.AfterFunc(opts.ConnectTimeout, cancel)
-	}
-	stopTimer := func() {
-		if timer != nil {
-			timer.Stop()
+		if timer, err = deadline.Start(time.Now().Add(opts.ConnectTimeout), cancel); err != nil {
+			return false, false, err
 		}
+	}
+	timedOut := func(err error) error {
+		if timer != nil && timer.Stop() && (err == nil || errors.Is(err, context.Canceled)) {
+			return context.DeadlineExceeded
+		}
+		return err
 	}
 	conn, err := dialReverse(requestCtx, "tcp", net.JoinHostPort(u.Hostname(), port), tlsConfig, useTLS, opts.ProxyURL, opts.ConnectTimeout, opts.TCP)
 	if err != nil {
-		stopTimer()
-		return false, false, err
+		return false, false, timedOut(err)
 	}
 	cc, err := tr.NewClientConn(conn)
 	if err != nil {
-		stopTimer()
 		conn.Close()
-		return false, false, err
+		return false, false, timedOut(err)
 	}
 	defer cc.Close()
 	resp, err := cc.RoundTrip(req)
-	stopTimer()
+	if hook := registerHook.Load(); hook != nil {
+		(*hook)()
+	}
+	if timer != nil && timer.Stop() {
+		// The timer fired as the reply arrived, so the context of the
+		// registration is canceled and the connection would not work.
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if err == nil || errors.Is(err, context.Canceled) {
+			err = context.DeadlineExceeded
+		}
+		return false, false, err
+	}
 	if err != nil {
 		return false, false, err
 	}
@@ -570,6 +645,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	c := newCarrier(resp.Body, pw)
 	defer c.Close()
 	exitRequested := make(chan struct{}, 1)
+	var open atomic.Int64
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == stopPath {
 			w.WriteHeader(http.StatusOK)
@@ -586,6 +662,15 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			http.Error(w, "no handler", http.StatusServiceUnavailable)
 			return
 		}
+		// The link allows one stream more than max_tunnels, which is kept for
+		// the request to exit, so the limit on tunnels is enforced here.
+		if open.Add(1) > int64(link.MaxTunnels) {
+			open.Add(-1)
+			w.Header().Set(limitHeader, limitMaxTunnels)
+			http.Error(w, "too many open tunnels", http.StatusServiceUnavailable)
+			return
+		}
+		defer open.Add(-1)
 		// The reverse proxy's address is not the client's.
 		r.RemoteAddr = ""
 		opts.Handler.ServeHTTP(w, r)
@@ -593,9 +678,11 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	done := make(chan struct{})
 	go func() {
 		(&http2.Server{
-			ReadIdleTimeout:              link.PingIdle,
-			PingTimeout:                  link.PingTimeout,
-			MaxConcurrentStreams:         uint32(link.MaxTunnels),
+			ReadIdleTimeout: link.PingIdle,
+			PingTimeout:     link.PingTimeout,
+			// One more than max_tunnels, so that the request to exit always
+			// finds a free stream. The handler enforces max_tunnels.
+			MaxConcurrentStreams:         uint32(link.MaxTunnels) + 1,
 			MaxUploadBufferPerStream:     int32(link.StreamWindow()),
 			MaxUploadBufferPerConnection: int32(link.ConnWindow()),
 		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})

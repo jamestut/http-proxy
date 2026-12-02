@@ -32,6 +32,14 @@ type linkOptions struct {
 // the agent is connected.
 func startLink(t *testing.T, o linkOptions, handler http.Handler) *Server {
 	t.Helper()
+	s, _ := startLinkAgent(t, o, handler)
+	return s
+}
+
+// startLinkAgent is startLink, and also returns the channel that receives the
+// result of Run when the agent stops.
+func startLinkAgent(t *testing.T, o linkOptions, handler http.Handler) (*Server, <-chan error) {
+	t.Helper()
 	s := NewServer(func(u, p string) (string, bool) { return "agent", u == "agent" && p == "secret" }, time.Second, nil)
 	s.SetAgentLink(o.Reverse)
 	s.SetConnectTimeout(3 * time.Second)
@@ -48,14 +56,20 @@ func startLink(t *testing.T, o linkOptions, handler http.Handler) *Server {
 			return ClientOptions{Address: ts.URL, Username: "agent", Password: "secret", Roots: roots, RetryDelay: 10 * time.Millisecond, AgentLink: o.Agent, Handler: handler}
 		})
 	}()
+	exited := make(chan error, 1)
+	go func() {
+		err := <-done
+		exited <- err
+		close(exited)
+	}()
 	t.Cleanup(func() {
 		cancel()
-		<-done
+		<-exited
 		s.Close()
 		ts.Close()
 	})
 	waitConnected(t, s)
-	return s
+	return s, exited
 }
 
 // dialHandler serves CONNECT requests by connecting to the destination over
@@ -301,9 +315,9 @@ func TestMaxTunnelsLowerLimitWins(t *testing.T) {
 		want           string
 	}{
 		{"reverse proxy lower", 2, 250, "already has 2 open tunnels, the limit of advanced.agent_link.max_tunnels"},
-		{"agent lower", 250, 2, "already has 2 open tunnels, the limit of its advanced.agent_link.max_tunnels"},
+		{"agent lower", 250, 2, "refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels"},
 		{"reverse proxy lower than agent", 2, 3, "already has 2 open tunnels, the limit of advanced.agent_link.max_tunnels"},
-		{"agent lower than reverse proxy", 3, 2, "already has 2 open tunnels, the limit of its advanced.agent_link.max_tunnels"},
+		{"agent lower than reverse proxy", 3, 2, "refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := startLink(t, linkOptions{
