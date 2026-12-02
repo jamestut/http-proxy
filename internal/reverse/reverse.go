@@ -407,9 +407,10 @@ func runAttempt(ctx context.Context, opts ClientOptions) (connected, stopped boo
 // reverse proxy asked the agent to exit.
 func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, err error) {
 	u, err := url.Parse(opts.Address)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return false, false, errors.New("reverse proxy address must be an HTTPS URL")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false, false, errors.New("reverse proxy address must be an HTTP or HTTPS URL")
 	}
+	useTLS := u.Scheme == "https"
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
@@ -420,9 +421,14 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		return false, false, err
 	}
 	req.SetBasicAuth(opts.Username, opts.Password)
-	tr := &http2.Transport{TLSClientConfig: &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}, ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}
+	tr := &http2.Transport{ReadIdleTimeout: opts.PingIdle, PingTimeout: opts.PingTimeout}
+	if useTLS {
+		tr.TLSClientConfig = &tls.Config{RootCAs: opts.Roots, MinVersion: tls.VersionTLS12}
+	} else {
+		tr.AllowHTTP = true
+	}
 	tr.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-		return dialTLS(ctx, network, addr, cfg, opts.ProxyURL, opts.ConnectTimeout)
+		return dialReverse(ctx, network, addr, cfg, useTLS, opts.ProxyURL, opts.ConnectTimeout)
 	}
 	defer tr.CloseIdleConnections()
 	var timer *time.Timer
@@ -491,7 +497,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		return true, false, ctx.Err()
 	}
 }
-func dialTLS(ctx context.Context, network, addr string, cfg *tls.Config, proxy *url.URL, timeout time.Duration) (net.Conn, error) {
+func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, useTLS bool, proxy *url.URL, timeout time.Duration) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout}
 	dialAddr := addr
 	if proxy != nil {
@@ -532,6 +538,10 @@ func dialTLS(ctx context.Context, network, addr string, cfg *tls.Config, proxy *
 		if br.Buffered() != 0 {
 			return fail(errors.New("unexpected buffered proxy data"))
 		}
+	}
+	if !useTLS {
+		c.SetDeadline(time.Time{})
+		return c, nil
 	}
 	conf := cfg.Clone()
 	if conf.ServerName == "" {

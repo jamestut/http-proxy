@@ -39,6 +39,7 @@ In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic ca
 - `host` is an `http://` or `https://` proxy URL, with no credentials, path, or query.
 - `auth` holds the credentials for the upstream, if it needs them. See [Credentials](configuration.md#credentials).
 - `ca` is the CA file for an `https://` host. See [Trusted certificates](tls.md#trusted-certificates).
+- `h2c` connects to an `http://` host using HTTP/2 without TLS (h2c, prior knowledge) to multiplex CONNECT tunnels over one connection. It is valid only with an `http://` host. An `https://` host negotiates HTTP/2 via TLS ALPN with HTTP/1.1 fallback.
 
 The upstream must support CONNECT, because the program uses it for every request, including plain HTTP requests. If the upstream fails, the request fails with `502`. It never falls back to a direct connection.
 

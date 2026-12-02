@@ -20,6 +20,7 @@ func TestExampleHasEveryKey(t *testing.T) {
 			// to connect to and no CA to verify it with.
 			"proxy.upstreams.*.host": "is not supported by the reverse proxy",
 			"proxy.upstreams.*.ca":   "is not supported by the reverse proxy",
+			"proxy.upstreams.*.h2c":  "is not supported by the reverse proxy",
 		})
 	t.Logf("keys: %q", configtest.Sorted(keys))
 }

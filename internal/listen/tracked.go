@@ -1,23 +1,39 @@
 package listen
 
 import (
+	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
+	"time"
 )
+
+// h2Preface is the 24-byte HTTP/2 client connection preface. net/http peeks
+// the first 14 bytes and then all 24 bytes on unencrypted listeners with h2c
+// enabled before arming ReadHeaderTimeout, so trackedConn enforces
+// prefaceTimeout across those initial reads.
+const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 // trackedListener remembers the connections it accepted, so that they can be
 // closed together with the listener. The connections are the raw ones, below
 // TLS, and a hijacked connection stays one of them.
 type trackedListener struct {
 	net.Listener
-	mu     sync.Mutex
-	closed bool
-	conns  map[*trackedConn]struct{}
+	mu             sync.Mutex
+	closed         bool
+	prefaceTimeout time.Duration
+	conns          map[*trackedConn]struct{}
 }
 
 func newTrackedListener(ln net.Listener) *trackedListener {
 	return &trackedListener{Listener: ln, conns: map[*trackedConn]struct{}{}}
+}
+
+func (l *trackedListener) setPrefaceTimeout(d time.Duration) {
+	l.mu.Lock()
+	l.prefaceTimeout = d
+	l.mu.Unlock()
 }
 
 func (l *trackedListener) Accept() (net.Conn, error) {
@@ -31,7 +47,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	c := &trackedConn{Conn: conn, owner: l}
+	c := &trackedConn{Conn: conn, owner: l, prefaceTimeout: l.prefaceTimeout}
 	l.conns[c] = struct{}{}
 	return c, nil
 }
@@ -61,8 +77,52 @@ func (l *trackedListener) closeAll() int {
 
 type trackedConn struct {
 	net.Conn
-	owner *trackedListener
-	once  sync.Once
+	owner          *trackedListener
+	once           sync.Once
+	prefaceTimeout time.Duration
+	prefaceBuf     [len(h2Preface)]byte
+	prefaceLen     int
+	prefaceArmed   bool
+	prefaceDone    atomic.Bool
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	if c.prefaceTimeout == 0 || c.prefaceDone.Load() {
+		return c.Conn.Read(p)
+	}
+	if !c.prefaceArmed {
+		c.prefaceArmed = true
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.prefaceTimeout))
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		copied := copy(c.prefaceBuf[c.prefaceLen:], p[:n])
+		c.prefaceLen += copied
+		if (c.prefaceLen >= 14 && string(c.prefaceBuf[:14]) != h2Preface[:14]) || c.prefaceLen == len(c.prefaceBuf) {
+			if c.prefaceDone.CompareAndSwap(false, true) {
+				_ = c.Conn.SetReadDeadline(time.Time{})
+			}
+		}
+	}
+	if err != nil && c.prefaceDone.CompareAndSwap(false, true) {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			_ = c.Close()
+		} else {
+			_ = c.Conn.SetReadDeadline(time.Time{})
+		}
+	}
+	return n, err
+}
+
+func (c *trackedConn) SetDeadline(t time.Time) error {
+	c.prefaceDone.Store(true)
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *trackedConn) SetReadDeadline(t time.Time) error {
+	c.prefaceDone.Store(true)
+	return c.Conn.SetReadDeadline(t)
 }
 
 func (c *trackedConn) Close() error {

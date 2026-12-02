@@ -49,10 +49,11 @@
   // Required, even if it is empty.
   // Reload: see the keys inside.
   "proxy": {
-    // Certificate and key for serving clients over HTTPS, with HTTP/2. Both are
-    // PEM files and both are required. A relative path starts from the
-    // directory of this file. See docs/tls.md#serving-clients-over-https.
-    // Optional. Default: none; clients connect over plain HTTP.
+    // Certificate and key for serving clients over HTTPS, with HTTP/1.1 and
+    // HTTP/2. Both are PEM files and both are required. A relative path starts
+    // from the directory of this file. See docs/tls.md#serving-clients-over-https.
+    // Optional. Default: none; clients connect over plain HTTP, with HTTP/1.1
+    // and HTTP/2 without TLS (h2c).
     // Reload: restart to add or remove it. A changed cert or key is next
     // connection: new TLS connections use it, open ones keep the old one, and the
     // reload logs a warning. See docs/reload.md#certificates.
@@ -107,6 +108,17 @@
           // Required. Reload: applies to new requests.
           "password": "upstream-password"
         }
+      },
+      // A plain HTTP upstream, reached with HTTP/2 without TLS.
+      "local": {
+        // Required. Reload: applies to new requests.
+        "host": "http://127.0.0.1:8081",
+        // Connect to an http:// host using HTTP/2 without TLS (h2c, prior
+        // knowledge) to multiplex CONNECT tunnels over one connection. Valid
+        // only with an http:// host.
+        // Optional. Default: false.
+        // Reload: applies to new requests.
+        "h2c": true
       }
     },
 
@@ -139,6 +151,7 @@
     // Reload: applies to new requests.
     "ip": {
       "10.0.0.0/8": null,
+      "172.16.0.0/12": "local",
       "fd00::/8": null
     },
 

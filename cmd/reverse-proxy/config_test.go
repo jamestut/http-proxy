@@ -13,7 +13,8 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	cert, key, _ := testCertificate(t, dir)
 	path := filepath.Join(dir, "config.json")
-	base := map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}
+	tls := map[string]any{"cert": cert, "key": key}
+	base := map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}
 	write := func(value any) {
 		t.Helper()
 		data, err := json.Marshal(value)
@@ -29,6 +30,9 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cfg.certificate == nil {
+		t.Fatal("certificate is nil with agent_listener.tls set")
+	}
 	if got := strings.Join(cfg.listen.Strings(), " "); got != "127.0.0.1:8080 [::1]:8080" || !cfg.listen.Default {
 		t.Fatalf("client listen defaults = %s", got)
 	}
@@ -39,12 +43,25 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	for _, value := range []any{
+		map[string]any{"agent_listener": map[string]any{}, "proxy": map[string]any{}},
+		map[string]any{"agent_listener": map[string]any{"tls": map[string]any{}}, "proxy": map[string]any{}},
+	} {
+		write(value)
+		plain, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("plain agent_listener %v: %v", value, err)
+		}
+		if plain.certificate != nil {
+			t.Fatalf("plain agent_listener %v: certificate is non-nil", value)
+		}
+	}
+	for _, value := range []any{
 		map[string]any{"proxy": map[string]any{}},
-		map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ping_idle": 0}, "proxy": map[string]any{}},
-		map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{"upstreams": map[string]any{"agent": map[string]any{"host": "http://localhost"}}}},
-		map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}, "unknown": true},
-		map[string]any{"client_listen": "127.0.0.1:8080", "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}},
-		map[string]any{"listen": "127.0.0.1:8080", "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}},
+		map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_idle": 0}, "proxy": map[string]any{}},
+		map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"agent": map[string]any{"host": "http://localhost"}}}},
+		map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "unknown": true},
+		map[string]any{"client_listen": "127.0.0.1:8080", "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}},
+		map[string]any{"listen": "127.0.0.1:8080", "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}},
 	} {
 		write(value)
 		if _, err := loadConfig(path); err == nil {
@@ -56,41 +73,47 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 func TestConfigErrorMessages(t *testing.T) {
 	dir := t.TempDir()
 	cert, key, _ := testCertificate(t, dir)
+	tls := map[string]any{"cert": cert, "key": key}
 	path := filepath.Join(dir, "config.json")
 	for _, tc := range []struct {
 		value any
 		want  string
 	}{
 		{map[string]any{"proxy": map[string]any{}}, "agent_listener: is required"},
-		{map[string]any{"agent_listener": map[string]any{"key": key}, "proxy": map[string]any{}}, "agent_listener.cert: is required"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ping_idle": "30s"}, "proxy": map[string]any{}}, "agent_listener.ping_idle: must be a number, not a string"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ping_timeout": 1.5}, "proxy": map[string]any{}}, "agent_listener.ping_timeout: must be a whole number, not 1.5"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ping_idle": 0}, "proxy": map[string]any{}}, "agent_listener.ping_idle: must be a number of seconds greater than 0, not 0"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "shutdown_timeout": -1}, "proxy": map[string]any{}}, "agent_listener.shutdown_timeout: must be a number of seconds greater than 0, not -1"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ping_timeout": 9223372037}, "proxy": map[string]any{}}, "agent_listener.ping_timeout: is too large"},
-		{map[string]any{"listen": "127.0.0.1:8080", "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen: must be an array, not a string"},
-		{map[string]any{"listen": []any{}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen: must not be empty"},
-		{map[string]any{"listen": []any{map[string]any{"port": 8080}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen[0].host: is required"},
-		{map[string]any{"listen": []any{map[string]any{"host": "::1"}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen[0].port: is required"},
-		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 0}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen[0].port: must be from 1 to 65535, not 0"},
-		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 80.5}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, "listen[0].port: must be a whole number, not 80.5"},
-		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 1, "hosts": 1}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, `listen[0]: unknown field "hosts"`},
-		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 1}, map[string]any{"host": "localhost", "port": 1}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, `listen[1].host: must be an IP address such as "127.0.0.1" or "::1", not "localhost"`},
-		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8080}, map[string]any{"host": "::1", "port": 8080}, map[string]any{"host": "127.0.0.1", "port": 8080}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, `listen[2]: "127.0.0.1:8080" is listed twice`},
-		{map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8080}, map[string]any{"host": "127.0.0.1", "port": 8080}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, `listen[1]: "127.0.0.1:8080" is already covered by "0.0.0.0:8080"`},
-		{map[string]any{"agent_listener": map[string]any{"listen": []any{}, "cert": cert, "key": key}, "proxy": map[string]any{}}, "agent_listener.listen: must not be empty"},
-		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::"}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, "agent_listener.listen[0].port: is required"},
-		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::", "port": 65536}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, "agent_listener.listen[0].port: must be from 1 to 65535, not 65536"},
-		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 8443}, map[string]any{"host": "::", "port": 8443}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, `agent_listener.listen[1]: "[::]:8443" covers "[::1]:8443", which is already listed`},
-		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 8443}, map[string]any{"host": "127.0.0.1", "port": 8443}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, `agent_listener.listen[1]: "127.0.0.1:8443" is already listed in listen`},
-		{map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, `agent_listener.listen[0]: "127.0.0.1:8443" is already covered by "0.0.0.0:8443" in listen`},
-		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8443}}, "cert": cert, "key": key}, "proxy": map[string]any{}}, `agent_listener.listen[0]: "0.0.0.0:8443" covers "127.0.0.1:8443", which is already listed in listen`},
-		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{}}, `listen[0]: "127.0.0.1:8443" is already listed in the default agent_listener.listen`},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}}, "proxy: is required"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": nil}, "proxy: must be a JSON object"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{}}}}, "proxy.upstreams.edge.auth: is required"},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key, "ca": "ca.pem"}, "proxy": map[string]any{}}, `agent_listener: unknown field "ca"`},
-		{map[string]any{"agent_listener": map[string]any{"cert": cert, "key": key}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "extra": 1}}}}, `proxy.upstreams.edge: unknown field "extra"`},
+		{map[string]any{"agent_listener": map[string]any{"tls": map[string]any{"key": key}}, "proxy": map[string]any{}}, "agent_listener.tls: cert and key must be set together"},
+		{map[string]any{"agent_listener": map[string]any{"tls": map[string]any{"cert": cert}}, "proxy": map[string]any{}}, "agent_listener.tls: cert and key must be set together"},
+		{map[string]any{"agent_listener": map[string]any{"cert": cert}, "proxy": map[string]any{}}, `agent_listener: unknown field "cert"`},
+		{map[string]any{"agent_listener": map[string]any{"key": key}, "proxy": map[string]any{}}, `agent_listener: unknown field "key"`},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_idle": "30s"}, "proxy": map[string]any{}}, "agent_listener.ping_idle: must be a number, not a string"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_timeout": 1.5}, "proxy": map[string]any{}}, "agent_listener.ping_timeout: must be a whole number, not 1.5"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_idle": 0}, "proxy": map[string]any{}}, "agent_listener.ping_idle: must be a number of seconds greater than 0, not 0"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "shutdown_timeout": -1}, "proxy": map[string]any{}}, "agent_listener.shutdown_timeout: must be a number of seconds greater than 0, not -1"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_timeout": 9223372037}, "proxy": map[string]any{}}, "agent_listener.ping_timeout: is too large"},
+		{map[string]any{"listen": "127.0.0.1:8080", "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen: must be an array, not a string"},
+		{map[string]any{"listen": []any{}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen: must not be empty"},
+		{map[string]any{"listen": []any{map[string]any{"port": 8080}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen[0].host: is required"},
+		{map[string]any{"listen": []any{map[string]any{"host": "::1"}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen[0].port: is required"},
+		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 0}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen[0].port: must be from 1 to 65535, not 0"},
+		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 80.5}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen[0].port: must be a whole number, not 80.5"},
+		{map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 1, "hosts": 1}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[0]: unknown field "hosts"`},
+		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 1}, map[string]any{"host": "localhost", "port": 1}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[1].host: must be an IP address such as "127.0.0.1" or "::1", not "localhost"`},
+		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8080}, map[string]any{"host": "::1", "port": 8080}, map[string]any{"host": "127.0.0.1", "port": 8080}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[2]: "127.0.0.1:8080" is listed twice`},
+		{map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8080}, map[string]any{"host": "127.0.0.1", "port": 8080}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[1]: "127.0.0.1:8080" is already covered by "0.0.0.0:8080"`},
+		{map[string]any{"agent_listener": map[string]any{"listen": []any{}, "tls": tls}, "proxy": map[string]any{}}, "agent_listener.listen: must not be empty"},
+		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::"}}, "tls": tls}, "proxy": map[string]any{}}, "agent_listener.listen[0].port: is required"},
+		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::", "port": 65536}}, "tls": tls}, "proxy": map[string]any{}}, "agent_listener.listen[0].port: must be from 1 to 65535, not 65536"},
+		{map[string]any{"agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 8443}, map[string]any{"host": "::", "port": 8443}}, "tls": tls}, "proxy": map[string]any{}}, `agent_listener.listen[1]: "[::]:8443" covers "[::1]:8443", which is already listed`},
+		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "::1", "port": 8443}, map[string]any{"host": "127.0.0.1", "port": 8443}}, "tls": tls}, "proxy": map[string]any{}}, `agent_listener.listen[1]: "127.0.0.1:8443" is already listed in listen`},
+		{map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "tls": tls}, "proxy": map[string]any{}}, `agent_listener.listen[0]: "127.0.0.1:8443" is already covered by "0.0.0.0:8443" in listen`},
+		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"listen": []any{map[string]any{"host": "0.0.0.0", "port": 8443}}, "tls": tls}, "proxy": map[string]any{}}, `agent_listener.listen[0]: "0.0.0.0:8443" covers "127.0.0.1:8443", which is already listed in listen`},
+		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[0]: "127.0.0.1:8443" is already listed in the default agent_listener.listen`},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}}, "proxy: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": nil}, "proxy: must be a JSON object"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{}}}}, "proxy.upstreams.edge.auth: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ca": "ca.pem"}, "proxy": map[string]any{}}, `agent_listener: unknown field "ca"`},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "h2c": true}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "h2c": false}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "extra": 1}}}}, `proxy.upstreams.edge: unknown field "extra"`},
 	} {
 		data, err := json.Marshal(tc.value)
 		if err != nil {

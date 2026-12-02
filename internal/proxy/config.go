@@ -56,6 +56,8 @@ type Upstream struct {
 	Auth *Credential
 	// Roots verifies an HTTPS upstream; nil means the system trust pool.
 	Roots *x509.CertPool
+	// H2C connects to an HTTP upstream over unencrypted HTTP/2.
+	H2C bool
 }
 
 // BasicAuth is the configuration of a single Basic credential, used for
@@ -70,9 +72,11 @@ type rawUpstream struct {
 	Host *string    `json:"host"`
 	Auth *BasicAuth `json:"auth"`
 	CA   *string    `json:"ca"`
+	H2C  *bool      `json:"h2c"`
 }
 
-type rawTLS struct {
+// TLSSettings is a "tls" object holding PEM certificate and private key paths.
+type TLSSettings struct {
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
 }
@@ -87,7 +91,7 @@ type rawDefaults struct {
 // validation. It is exported so that tests of the programs can list the keys
 // the object accepts.
 type Settings struct {
-	TLS       *rawTLS                 `json:"tls"`
+	TLS       *TLSSettings            `json:"tls"`
 	Auth      *AuthConfig             `json:"auth"`
 	Upstreams map[string]*rawUpstream `json:"upstreams"`
 	Defaults  rawDefaults             `json:"defaults"`
@@ -136,6 +140,9 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 			if up.CA != nil {
 				return nil, fmt.Errorf("%s.ca: is not supported by the reverse proxy, where agents connect instead", field)
 			}
+			if up.H2C != nil {
+				return nil, fmt.Errorf("%s.h2c: is not supported by the reverse proxy, where agents connect instead", field)
+			}
 			if up.Auth == nil {
 				return nil, fmt.Errorf("%s.auth: is required to identify the agent", field)
 			}
@@ -154,6 +161,12 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 			if compiled.Roots, err = LoadCA(path, up.CA); err != nil {
 				return nil, fmt.Errorf("%s.ca: %w", field, err)
 			}
+			if up.H2C != nil {
+				if u.Scheme != "http" {
+					return nil, fmt.Errorf("%s.h2c: requires an http:// host", field)
+				}
+				compiled.H2C = *up.H2C
+			}
 		}
 		if up.Auth != nil {
 			cred, err := ParseBasicAuth(field+".auth", up.Auth)
@@ -168,20 +181,19 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		}
 		cfg.Upstreams[name] = compiled
 	}
-	if raw.TLS != nil {
+	if raw.TLS != nil && mode == Agent {
 		if (raw.TLS.Cert == "") != (raw.TLS.Key == "") {
 			return nil, errors.New("proxy.tls: cert and key must be set together")
 		}
 		if raw.TLS.Cert != "" {
-			if mode == Agent {
-				return nil, errors.New("proxy.tls.cert: is not supported by the agent, which has no proxy listener")
-			}
-			cert, err := LoadCertificate(configfile.Resolve(path, raw.TLS.Cert), configfile.Resolve(path, raw.TLS.Key))
-			if err != nil {
-				return nil, fmt.Errorf("proxy.tls.cert: %w", err)
-			}
-			cfg.Certificate = cert
+			return nil, errors.New("proxy.tls.cert: is not supported by the agent, which has no proxy listener")
 		}
+	} else {
+		cert, err := ParseTLS("proxy.tls", path, raw.TLS)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Certificate = cert
 	}
 	p, err := compilePolicy(raw, cfg.Upstreams)
 	if err != nil {
@@ -189,6 +201,25 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 	}
 	cfg.policy = p
 	return cfg, nil
+}
+
+// ParseTLS validates and loads a TLS certificate and private key pair from
+// raw, resolving paths relative to path. Errors name field.
+func ParseTLS(field, path string, raw *TLSSettings) (*tls.Certificate, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	if (raw.Cert == "") != (raw.Key == "") {
+		return nil, fmt.Errorf("%s: cert and key must be set together", field)
+	}
+	if raw.Cert == "" {
+		return nil, nil
+	}
+	cert, err := LoadCertificate(configfile.Resolve(path, raw.Cert), configfile.Resolve(path, raw.Key))
+	if err != nil {
+		return nil, fmt.Errorf("%s.cert: %w", field, err)
+	}
+	return cert, nil
 }
 
 // Warnings describes insecure settings that the program should log.

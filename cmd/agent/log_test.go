@@ -6,6 +6,10 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -109,6 +113,9 @@ type reloadEnv struct {
 func (e *reloadEnv) write(password, address string, agent map[string]any, log string) {
 	e.t.Helper()
 	extra := ""
+	if e.ca != "" {
+		extra += fmt.Sprintf(`,"ca":%q`, e.ca)
+	}
 	for k, v := range agent {
 		value, err := json.Marshal(v)
 		if err != nil {
@@ -116,7 +123,7 @@ func (e *reloadEnv) write(password, address string, agent map[string]any, log st
 		}
 		extra += fmt.Sprintf(",%q:%s", k, value)
 	}
-	data := fmt.Sprintf(`{"log":%s,"agent":{"address":%q,"ca":%q,"auth":{"type":"basic","username":"agent1","password":%q}%s},"proxy":{}}`, log, address, e.ca, password, extra)
+	data := fmt.Sprintf(`{"log":%s,"agent":{"address":%q,"auth":{"type":"basic","username":"agent1","password":%q}%s},"proxy":{}}`, log, address, password, extra)
 	if err := os.WriteFile(e.path, []byte(data), 0600); err != nil {
 		e.t.Fatal(err)
 	}
@@ -254,4 +261,114 @@ func TestReloadReconnectsOnlyForConnectionSettings(t *testing.T) {
 	if s.options.Load() != before || strings.Count(e.logText(), "connected to") != connects {
 		t.Errorf("rejected reload had an effect:\n%s", e.logText())
 	}
+}
+
+func TestPlainHTTPAddressWarning(t *testing.T) {
+	const wantWarn = "[warn] agent.address uses plain HTTP, so agent credentials and traffic are not encrypted\n"
+
+	server := reverse.NewServer(func(u, p string) (string, bool) {
+		return "agent1", u == "agent1" && p == "one"
+	}, time.Second, nil)
+	defer server.Close()
+
+	ts := httptest.NewUnstartedServer(server.Handler())
+	ts.EnableHTTP2 = true
+	ts.StartTLS()
+	defer ts.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	h2cSrv := &http.Server{
+		Handler:   server.Handler(),
+		Protocols: protocols,
+		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	h2cDone := make(chan struct{})
+	go func() {
+		defer close(h2cDone)
+		_ = h2cSrv.Serve(ln)
+	}()
+	defer func() {
+		h2cSrv.Close()
+		<-h2cDone
+	}()
+	h2cURL := "http://" + ln.Addr().String()
+
+	// Starting with plain HTTP logs the warning at startup and on reload.
+	dir := t.TempDir()
+	e := &reloadEnv{t: t, path: filepath.Join(dir, "config.json"), mainLog: filepath.Join(dir, "agent.log")}
+	logObject := fmt.Sprintf(`{"level":"info","file":%q}`, e.mainLog)
+	e.write("one", h2cURL, nil, logObject)
+	s, err := newService(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.waitLog(wantWarn, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	e.waitLog(`[info] connected to `+h2cURL+` as "agent1"`+"\n", 1)
+
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e.waitLog(wantWarn, 2)
+	cancel()
+	if err := <-done; err != nil {
+		t.Errorf("Serve: %v", err)
+	}
+	if err := s.log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reloading from HTTPS to plain HTTP logs the warning even though it reconnects.
+	dir2 := t.TempDir()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw})
+	if err := os.WriteFile(filepath.Join(dir2, "ca.pem"), certPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e2 := &reloadEnv{t: t, path: filepath.Join(dir2, "config.json"), mainLog: filepath.Join(dir2, "agent.log"), ca: "ca.pem"}
+	logObject2 := fmt.Sprintf(`{"level":"info","file":%q}`, e2.mainLog)
+	e2.write("one", ts.URL, nil, logObject2)
+	s2, err := newService(e2.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.log.Close()
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- s2.Serve(ctx2) }()
+	defer func() {
+		cancel2()
+		if err := <-done2; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+	e2.waitLog(`[info] connected to `+ts.URL+` as "agent1"`+"\n", 1)
+	if strings.Contains(e2.logText(), wantWarn) {
+		t.Fatalf("unexpected plain HTTP warning for HTTPS address:\n%s", e2.logText())
+	}
+
+	e2.ca = ""
+	e2.write("one", h2cURL, nil, logObject2)
+	if err := s2.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e2.waitLog(wantWarn, 1)
+	e2.waitLog(`[info] connected to `+h2cURL+` as "agent1"`+"\n", 1)
+
+	// An upper-case HTTP:// scheme also logs the plain HTTP warning.
+	upperURL := "HTTP://" + ln.Addr().String()
+	e2.write("one", upperURL, nil, logObject2)
+	if err := s2.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	e2.waitLog(wantWarn, 2)
+	e2.waitLog(`[info] connected to `+upperURL+` as "agent1"`+"\n", 1)
 }

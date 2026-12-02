@@ -48,7 +48,7 @@ Docs, examples and comments describe the current behaviour as if it had always w
 - `README.md` gets end users started: install, configure, run, verify. `docs/` has one page per topic. `CONTRIBUTING.md` covers building from source, tests, and other developer work.
 - When you change user-facing behaviour, update the `docs/` page that covers it and the example of every program it affects.
 - Each program's example in `examples/` documents every key that program accepts: what it does, whether it is required, its default, and what a reload does with it. The docs explain behaviour and link to the examples. They do not repeat defaults or per-key reload outcomes.
-- Examples must load as they are, apart from required keys that name real files, such as `agent_listener.cert`. Leave optional keys that need real files commented out.
+- Examples are valid configurations, but they need not load as they are, because that depends on the environment they run in: files that must exist, ports that must be free, permissions to read or bind, and so on. Set a key that names a real file, such as `tls.cert`, if it is required, and comment it out if it is optional. Comment out only that key, never the object around it or its siblings.
 - Keep each detail in one place, and link to it from elsewhere.
 
 ## Before finishing

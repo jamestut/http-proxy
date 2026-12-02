@@ -18,7 +18,7 @@ mv reverse-proxy-linux-x64 reverse-proxy
 
 ### 2. Create a certificate
 
-Agents connect to the reverse proxy over HTTPS, so it needs a certificate that matches the address they use. If you don't have one, create a self-signed certificate. Replace `proxy.example.net` with your host name:
+Agents can connect to the reverse proxy over HTTPS or over plain HTTP using HTTP/2 without TLS (h2c). On plain HTTP, agent credentials and traffic are not encrypted, and both programs log a warning. On an untrusted network, use HTTPS by setting `agent_listener.tls` and an `https://` URL in `agent.address`. If you don't have a certificate, create a self-signed certificate that matches the address agents use. Replace `proxy.example.net` with your host name:
 
 ```sh
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
@@ -34,7 +34,7 @@ For an IP address, use `subjectAltName=IP:<address>`. Keep the key on the revers
 Copy [`examples/reverse-proxy.example.jsonc`](../examples/reverse-proxy.example.jsonc) to `reverse-proxy.json`, and edit these keys:
 
 - `listen` is the list of addresses for proxy clients.
-- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and the certificate and key. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
+- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and optionally `agent_listener.tls` to serve agents over HTTPS. Uncomment `agent_listener.tls` if agents connect with an `https://` address. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
 - `proxy.auth` lists the client users.
 - Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
 - `proxy.defaults` and the routing rules decide which destinations go to which agent.
@@ -45,9 +45,9 @@ Replace the example passwords.
 
 Copy [`examples/agent.example.jsonc`](../examples/agent.example.jsonc) to `agent.json`, and edit these keys:
 
-- `agent.address` is the HTTPS URL of the agent listener.
+- `agent.address` is the `http://` or `https://` URL of the agent listener (use `https://` when `agent_listener.tls` is set, or `http://` otherwise).
 - `agent.auth` must be identical to the `auth` object of one upstream on the reverse proxy.
-- `agent.ca` is needed if the certificate is self-signed or from a private CA. Uncomment it and set it to the certificate file. See [Trusted certificates](tls.md#trusted-certificates).
+- `agent.ca` is needed for an `https://` address if the certificate is self-signed or from a private CA. Uncomment it and set it to the certificate file. See [Trusted certificates](tls.md#trusted-certificates).
 - `agent.connect_proxy` is needed only if the agent can reach the reverse proxy through an HTTP proxy only. Uncomment it and set the proxy. Remove its `auth` if that proxy needs none.
 
 The agent applies its own routing rules to the traffic it receives, in the same format as for `http-proxy`. The example has an upstream and a domain rule that you must edit. To connect to every destination directly, remove `upstreams` and `domain` from its `proxy` object. The agent has no clients of its own, so `proxy.auth` and `proxy.tls` are not allowed there.

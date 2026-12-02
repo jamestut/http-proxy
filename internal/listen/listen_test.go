@@ -20,9 +20,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/listen/listentest"
@@ -787,4 +790,215 @@ func TestReloadGroupsMovesAnAddressBetweenGroups(t *testing.T) {
 	}
 	stopOne()
 	stopOther()
+}
+
+func serveWithProtocols(t *testing.T, g *Group, readHeaderTimeout time.Duration) func() error {
+	t.Helper()
+	srv := &http.Server{
+		Protocols:         ServerProtocols(),
+		ReadHeaderTimeout: readHeaderTimeout,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "proto=%d", r.ProtoMajor)
+		}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.Serve(ctx, srv, false) }()
+	var once sync.Once
+	var result error
+	stop := func() error {
+		once.Do(func() {
+			cancel()
+			select {
+			case result = <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("Serve did not return")
+			}
+		})
+		return result
+	}
+	t.Cleanup(func() { stop() })
+	return stop
+}
+
+func assertStalledClientCloses(t *testing.T, address string, timeout time.Duration, initial string) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp4", address, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	start := time.Now()
+	if initial != "" {
+		if _, err := io.WriteString(conn, initial); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [1]byte
+	_, err = conn.Read(buf[:])
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("client with %q received unexpected data", initial)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("client with %q did not close within 2s", initial)
+	}
+	if elapsed >= 5*timeout {
+		t.Fatalf("client with %q closed after %v, want prompt close around %v", initial, elapsed, timeout)
+	}
+}
+
+func assertH2CReusePastTimeout(t *testing.T, address string, timeout time.Duration) {
+	t.Helper()
+	var dials atomic.Int32
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, addr)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	url := "http://" + address + "/"
+
+	for i := range 2 {
+		if i == 1 {
+			time.Sleep(2 * timeout)
+		}
+		resp, err := hc.Get(url)
+		if err != nil {
+			t.Fatalf("h2c request %d: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK || string(body) != "proto=2" {
+			t.Fatalf("h2c request %d: status=%d body=%q err=%v", i, resp.StatusCode, body, err)
+		}
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("h2c dialed %d connections, want 1 reused connection", got)
+	}
+}
+
+func TestServerProtocols(t *testing.T) {
+	p := ServerProtocols()
+	if !p.HTTP1() || !p.HTTP2() || !p.UnencryptedHTTP2() {
+		t.Fatalf("ServerProtocols() = %+v, want HTTP1, HTTP2, and UnencryptedHTTP2", p)
+	}
+}
+
+func TestPrefaceTimeoutClosesStalledClients(t *testing.T) {
+	log, _ := testLogger(t)
+	port := listentest.FreePort(t)
+	g, err := Open(testOptions, listed(t, local(port)), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const timeout = 100 * time.Millisecond
+	stop := serveWithProtocols(t, g, timeout)
+	waitServed(t, local(port))
+
+	for _, tc := range []struct {
+		name    string
+		initial string
+	}{
+		{name: "0_bytes", initial: ""},
+		{name: "5_bytes", initial: "GET /"},
+		{name: "14_bytes_h2_prefix", initial: "PRI * HTTP/2.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertStalledClientCloses(t, local(port), timeout, tc.initial)
+		})
+	}
+	if err := stop(); !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("Serve = %v, want ErrServerClosed", err)
+	}
+}
+
+func TestHTTP11WithinPrefaceTimeout(t *testing.T) {
+	log, _ := testLogger(t)
+	port := listentest.FreePort(t)
+	g, err := Open(testOptions, listed(t, local(port)), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := serveWithProtocols(t, g, 200*time.Millisecond)
+	waitServed(t, local(port))
+
+	t.Run("normal", func(t *testing.T) {
+		body, err := connect(t, local(port), false).get("/")
+		if err != nil || body != "proto=1" {
+			t.Fatalf("body=%q err=%v, want proto=1", body, err)
+		}
+	})
+
+	t.Run("split_writes", func(t *testing.T) {
+		c := connect(t, local(port), false)
+		c.conn.SetDeadline(time.Now().Add(3 * time.Second))
+		for _, part := range []string{"GET ", "/ HTTP/", "1.1\r\n", "Host: test\r\n\r\n"} {
+			if _, err := io.WriteString(c.conn, part); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		resp, err := http.ReadResponse(c.r, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != http.StatusOK || string(body) != "proto=1" {
+			t.Fatalf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+		}
+	})
+
+	if err := stop(); !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("Serve = %v, want ErrServerClosed", err)
+	}
+}
+
+func TestH2CClientSucceedsAndStaysAlivePastReadHeaderTimeout(t *testing.T) {
+	log, _ := testLogger(t)
+	port := listentest.FreePort(t)
+	g, err := Open(testOptions, listed(t, local(port)), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const timeout = 80 * time.Millisecond
+	stop := serveWithProtocols(t, g, timeout)
+	waitServed(t, local(port))
+
+	assertH2CReusePastTimeout(t, local(port), timeout)
+
+	if err := stop(); !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("Serve = %v, want ErrServerClosed", err)
+	}
+}
+
+func TestReloadAddedListenerInheritsPrefaceTimeoutAndH2C(t *testing.T) {
+	log, _ := testLogger(t)
+	ports := listentest.FreePorts(t, 2)
+	g, err := Open(testOptions, listed(t, local(ports[0])), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const timeout = 100 * time.Millisecond
+	stop := serveWithProtocols(t, g, timeout)
+	waitServed(t, local(ports[0]))
+
+	g.Reload(listed(t, local(ports[0]), local(ports[1])))
+	waitServed(t, local(ports[1]))
+
+	assertStalledClientCloses(t, local(ports[1]), timeout, "PRI * HTTP/2.0")
+	if body, err := connect(t, local(ports[1]), false).get("/"); err != nil || body != "proto=1" {
+		t.Fatalf("http1 on added listener: body=%q err=%v", body, err)
+	}
+	assertH2CReusePastTimeout(t, local(ports[1]), timeout)
+
+	if err := stop(); !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("Serve = %v, want ErrServerClosed", err)
+	}
 }

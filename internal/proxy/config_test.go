@@ -225,6 +225,98 @@ func TestAgentModeRejectsListenerSettings(t *testing.T) {
 	}
 }
 
+func TestUpstreamH2CConfig(t *testing.T) {
+	for _, mode := range []Mode{Standalone, Agent} {
+		cfg, err := ParseConfig([]byte(`{
+			"upstreams":{
+				"h2c":{"host":"http://proxy","h2c":true},
+				"h1":{"host":"http://proxy","h2c":false},
+				"default":{"host":"http://proxy"}
+			}
+		}`), "/config.json", mode)
+		if err != nil {
+			t.Fatalf("mode %v valid h2c config: %v", mode, err)
+		}
+		if !cfg.Upstreams["h2c"].H2C {
+			t.Errorf("mode %v: h2c = false, want true", mode)
+		}
+		if cfg.Upstreams["h1"].H2C {
+			t.Errorf("mode %v: h1 H2C = true, want false", mode)
+		}
+		if cfg.Upstreams["default"].H2C {
+			t.Errorf("mode %v: default H2C = true, want false", mode)
+		}
+		for _, body := range []string{
+			`{"upstreams":{"a":{"host":"https://proxy","h2c":true}}}`,
+			`{"upstreams":{"a":{"host":"https://proxy","h2c":false}}}`,
+		} {
+			_, err := ParseConfig([]byte(body), "/config.json", mode)
+			if want := "proxy.upstreams.a.h2c: requires an http:// host"; err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("mode %v %s: error = %v, want prefix %q", mode, body, err, want)
+			}
+		}
+	}
+	for _, body := range []string{
+		`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"},"h2c":true}}}`,
+		`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"},"h2c":false}}}`,
+	} {
+		_, err := ParseConfig([]byte(body), "/config.json", Reverse)
+		if want := "proxy.upstreams.a.h2c: is not supported by the reverse proxy, where agents connect instead"; err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("reverse %s: error = %v, want prefix %q", body, err, want)
+		}
+	}
+}
+
+func TestParseTLS(t *testing.T) {
+	if cert, err := ParseTLS("agent_listener.tls", "/config.json", nil); err != nil || cert != nil {
+		t.Fatalf("nil settings: cert=%v err=%v", cert, err)
+	}
+	if cert, err := ParseTLS("agent_listener.tls", "/config.json", &TLSSettings{}); err != nil || cert != nil {
+		t.Fatalf("empty settings: cert=%v err=%v", cert, err)
+	}
+	for _, raw := range []*TLSSettings{{Cert: "cert.pem"}, {Key: "key.pem"}} {
+		if _, err := ParseTLS("agent_listener.tls", "/config.json", raw); err == nil || err.Error() != "agent_listener.tls: cert and key must be set together" {
+			t.Fatalf("unpaired %+v: err=%v", raw, err)
+		}
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}, &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+	}, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	cert, err := ParseTLS("agent_listener.tls", cfgPath, &TLSSettings{Cert: "cert.pem", Key: "key.pem"})
+	if err != nil || cert == nil {
+		t.Fatalf("valid settings: cert=%v err=%v", cert, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseTLS("agent_listener.tls", cfgPath, &TLSSettings{Cert: "cert.pem", Key: "key.pem"}); err == nil || !strings.HasPrefix(err.Error(), "agent_listener.tls.cert: load certificate and key") {
+		t.Fatalf("bad cert: err=%v", err)
+	}
+}
+
 func TestSameCertificate(t *testing.T) {
 	newCert := func() *tls.Certificate {
 		_, key, err := ed25519.GenerateKey(rand.Reader)

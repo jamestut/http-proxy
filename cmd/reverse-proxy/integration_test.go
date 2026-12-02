@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -23,6 +26,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"http-proxy/internal/listen/listentest"
 	"http-proxy/internal/proxy"
@@ -102,7 +107,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
 			defaults["ip"] = "edge"
 		}
-		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "cert": cert, "key": key, "shutdown_timeout": 1}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
+		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": map[string]any{"cert": cert, "key": key}, "shutdown_timeout": 1}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -235,7 +240,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 
 	reloadWith := func(listen, agent []any) error {
 		t.Helper()
-		value := map[string]any{"listen": listen, "agent_listener": map[string]any{"listen": agent, "cert": cert, "key": key}, "proxy": map[string]any{}}
+		value := map[string]any{"listen": listen, "agent_listener": map[string]any{"listen": agent, "tls": map[string]any{"cert": cert, "key": key}}, "proxy": map[string]any{}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -264,5 +269,206 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 	}
 	if got := r.agentListener.Addrs(); len(got) != 1 || got[0].String() != agentAddress {
 		t.Errorf("agent addresses = %v, want only %s", got, agentAddress)
+	}
+}
+
+func testEchoServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestEndToEndUnencryptedAgentAndH2CClient(t *testing.T) {
+	dir := t.TempDir()
+	runtimeDir, err := os.MkdirTemp("/tmp", "rp-h2c-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(runtimeDir) })
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+
+	path := filepath.Join(dir, "reverse.json")
+	clientAddress, agentAddress := freeAddress(t), freeAddress(t)
+	cfgData, err := json.Marshal(map[string]any{
+		"listen":         listenObject(t, clientAddress),
+		"agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "shutdown_timeout": 1},
+		"proxy": map[string]any{
+			"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": "secret"}}},
+			"defaults":  map[string]any{"ip": "edge"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, cfgData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := newService(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- r.Serve(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-serverDone; err != nil {
+			t.Errorf("server: %v", err)
+		}
+	}()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprint(w, "through h2c agent")
+	}))
+	defer backend.Close()
+	echoAddr := testEchoServer(t)
+
+	agentCfg, err := proxy.ParseConfig([]byte(`{}`), path, proxy.Agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agentCurrent atomic.Pointer[proxy.Config]
+	agentCurrent.Store(agentCfg)
+	agentDone := make(chan error, 1)
+	go func() {
+		agentDone <- reverse.Run(ctx, func() reverse.ClientOptions {
+			return reverse.ClientOptions{
+				Address:        "http://" + r.agentListener.Addrs()[0].String(),
+				Username:       "edge",
+				Password:       "secret",
+				ConnectTimeout: time.Second,
+				RetryDelay:     50 * time.Millisecond,
+				PingIdle:       time.Second,
+				PingTimeout:    time.Second,
+				Handler:        proxy.NewProxyHandler(&agentCurrent, nil),
+			}
+		})
+	}()
+
+	proxyAddr := r.clientListener.Addrs()[0].String()
+	proxyURL := &url.URL{Scheme: "http", Host: proxyAddr}
+
+	// HTTP/1.1 regular HTTP through the unencrypted agent.
+	h1Client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   2 * time.Second,
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := h1Client.Get(backend.URL)
+		if err == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if readErr == nil && resp.ProtoMajor == 1 && resp.StatusCode == http.StatusOK && string(body) == "through h2c agent" {
+				break
+			}
+			err = fmt.Errorf("proto=%s status=%d body=%q err=%v", resp.Proto, resp.StatusCode, body, readErr)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("HTTP/1.1 via unencrypted agent did not become ready: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// HTTP/1.1 CONNECT tunnel through the unencrypted agent.
+	conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoAddr, echoAddr); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	connectResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectResp.Body.Close()
+	if connectResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP/1.1 CONNECT status = %d", connectResp.StatusCode)
+	}
+	if _, err := io.WriteString(conn, "h1 tunnel"); err != nil {
+		t.Fatal(err)
+	}
+	gotH1 := make([]byte, len("h1 tunnel"))
+	if _, err := io.ReadFull(br, gotH1); err != nil || string(gotH1) != "h1 tunnel" {
+		t.Fatalf("HTTP/1.1 echo: %q %v", gotH1, err)
+	}
+	conn.Close()
+
+	// h2c regular HTTP through the unencrypted agent.
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy:     http.ProxyURL(proxyURL),
+			Protocols: h2cProtocols,
+		},
+		Timeout: 2 * time.Second,
+	}
+	defer h2cClient.CloseIdleConnections()
+	resp, err := h2cClient.Get(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || string(body) != "through h2c agent" {
+		t.Fatalf("h2c regular HTTP: proto=%s status=%d body=%q err=%v", resp.Proto, resp.StatusCode, body, err)
+	}
+
+	// h2c CONNECT tunnel through the unencrypted agent.
+	h2cTr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, network, proxyAddr)
+		},
+	}
+	defer h2cTr.CloseIdleConnections()
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	reqCtx, reqCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer reqCancel()
+	h2cReq, err := http.NewRequestWithContext(reqCtx, http.MethodConnect, "http://"+proxyAddr, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2cReq.Host = echoAddr
+	h2cResp, err := h2cTr.RoundTrip(h2cReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h2cResp.Body.Close()
+	if h2cResp.ProtoMajor != 2 || h2cResp.StatusCode != http.StatusOK {
+		t.Fatalf("h2c CONNECT: %s %d", h2cResp.Proto, h2cResp.StatusCode)
+	}
+	if _, err := io.WriteString(pw, "h2c tunnel"); err != nil {
+		t.Fatal(err)
+	}
+	gotH2C := make([]byte, len("h2c tunnel"))
+	if _, err := io.ReadFull(h2cResp.Body, gotH2C); err != nil || string(gotH2C) != "h2c tunnel" {
+		t.Fatalf("h2c echo: %q %v", gotH2C, err)
+	}
+
+	cancel()
+	if err := <-agentDone; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("agent exit: %v", err)
 	}
 }

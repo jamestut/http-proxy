@@ -49,24 +49,25 @@ For the rules that an address must follow, and what each family covers, see [Lis
 
 ## Switching between HTTP and HTTPS
 
-Adding `proxy.tls` or removing it needs a restart, because it switches the client listener between HTTP and HTTPS. A reload that does this is rejected:
+Adding or removing `proxy.tls` or `agent_listener.tls` needs a restart, because it switches the client listener or the agent listener between HTTP and HTTPS. A reload that does this is rejected:
 
 ```text
 http-proxy: reload: config /etc/http-proxy/config.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
+reverse-proxy: reload: config /etc/http-proxy/reverse-proxy.json: agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart
 ```
 
 ## Certificates
 
-The certificate that a program serves to clients (`proxy.tls`) and the one that `reverse-proxy` serves to agents (`agent_listener.cert` and `agent_listener.key`) can change on a reload. To renew a certificate, replace its files, or point the keys at new files, and run `reload`. TLS handshakes after the reload use the new certificate, and connections that are already open keep the old one.
+The certificate that a program serves to clients (`proxy.tls`) and the one that `reverse-proxy` serves to agents (`agent_listener.tls`) can change on a reload. To renew a certificate, replace its files, or point the keys at new files, and run `reload`. TLS handshakes after the reload use the new certificate, and connections that are already open keep the old one.
 
 The program compares the loaded certificate and key, not the file names, so renewing the files in place counts as a change. It logs a `warn` for a change, and nothing for a certificate that is the same:
 
 ```text
 proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one
-agent_listener.cert and agent_listener.key changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one
+agent_listener.tls changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one
 ```
 
-If the new files cannot be loaded, the reload is rejected and the old certificate stays. Adding or removing `proxy.tls` is not a change of certificate. See [Switching between HTTP and HTTPS](#switching-between-http-and-https).
+If the new files cannot be loaded, the reload is rejected and the old certificate stays. Adding or removing `proxy.tls` or `agent_listener.tls` is not a change of certificate. See [Switching between HTTP and HTTPS](#switching-between-http-and-https).
 
 ## Agent connection settings
 

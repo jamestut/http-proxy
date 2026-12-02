@@ -60,6 +60,7 @@ func newService(path string) (*service, error) {
 	cfg.options.Change = reverse.NewChange()
 	s.options.Store(&cfg.options)
 	s.log.Infof("connecting to %s", cfg.describe())
+	cfg.logWarnings(s.log)
 	return s, nil
 }
 
@@ -87,6 +88,7 @@ func (s *service) Reload() error {
 	// The new options must be in place before the old connection ends, so
 	// that the client reconnects with them.
 	s.options.Store(&cfg.options)
+	cfg.logWarnings(s.log)
 	if len(changed) > 0 {
 		old.Change.Trigger(strings.Join(changed, ", "))
 		return nil

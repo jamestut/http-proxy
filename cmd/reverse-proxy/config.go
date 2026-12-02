@@ -18,8 +18,7 @@ const (
 
 type agentListenerConfig struct {
 	Listen          []configfile.ListenEntry `json:"listen"`
-	Cert            string                   `json:"cert"`
-	Key             string                   `json:"key"`
+	TLS             *proxy.TLSSettings       `json:"tls"`
 	ShutdownTimeout *int                     `json:"shutdown_timeout"`
 	PingIdle        *int                     `json:"ping_idle"`
 	PingTimeout     *int                     `json:"ping_timeout"`
@@ -74,14 +73,8 @@ func parseConfig(path string) (*config, error) {
 	if err = configfile.CheckListenOverlap("listen", cfg.listen, "agent_listener.listen", cfg.agentListen); err != nil {
 		return nil, err
 	}
-	if agent.Cert == "" {
-		return nil, errors.New("agent_listener.cert: is required")
-	}
-	if agent.Key == "" {
-		return nil, errors.New("agent_listener.key: is required")
-	}
-	if cfg.certificate, err = proxy.LoadCertificate(configfile.Resolve(path, agent.Cert), configfile.Resolve(path, agent.Key)); err != nil {
-		return nil, configfile.At("agent_listener.cert", err)
+	if cfg.certificate, err = proxy.ParseTLS("agent_listener.tls", path, agent.TLS); err != nil {
+		return nil, err
 	}
 	if cfg.shutdown, err = configfile.Seconds("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
 		return nil, err
@@ -96,4 +89,10 @@ func parseConfig(path string) (*config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func (cfg *config) logWarnings(log *logging.Logger) {
+	if cfg.certificate == nil {
+		log.Warnf("agent_listener.tls is not set, so agent credentials and traffic are not encrypted")
+	}
 }

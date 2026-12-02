@@ -14,14 +14,14 @@
     {"host": "::1", "port": 8080}
   ],
 
-  // Where agents connect, and the certificate they check. See
+  // Where agents connect, and the TLS settings for the listener. See
   // docs/reverse-proxy.md.
   // Required.
   // Reload: see the keys inside.
   "agent_listener": {
-    // Addresses that agents connect to over HTTPS. Each address accepts
-    // connections for its own IP family only. It must not share an address with
-    // listen. See docs/configuration.md#listen-addresses.
+    // Addresses that agents connect to. Each address accepts connections for its
+    // own IP family only. It must not share an address with listen. See
+    // docs/configuration.md#listen-addresses.
     // Optional. Default: 127.0.0.1 and ::1 on port 8443.
     // Reload: applies. Added addresses open, and removed ones close with their
     // connections, so an agent connected through a removed address disconnects
@@ -33,19 +33,17 @@
       {"host": "0.0.0.0", "port": 8443},
       {"host": "::", "port": 8443}
     ],
-    // PEM file of the certificate that agents check. It must match the host name
-    // or address in agent.address of each agent. A relative path starts from the
-    // directory of this file. See docs/reverse-proxy.md#2-create-a-certificate.
-    // Required.
-    // Reload: next connection. Agents that connect after the reload see the new
-    // certificate, connected agents keep the old one, and the reload logs a
-    // warning. See docs/reload.md#certificates.
-    "cert": "agent-server.crt",
-    // PEM file of the private key for cert. A relative path starts from the
-    // directory of this file.
-    // Required.
-    // Reload: next connection, as for cert.
-    "key": "agent-server.key",
+    // Certificate and key for serving agents over HTTPS. Both are PEM files and
+    // both are required. The certificate must match the host name or address in
+    // agent.address of each agent. A relative path starts from the directory of
+    // this file. See docs/reverse-proxy.md#2-create-a-certificate.
+    // Optional. Default: none; agents connect over plain HTTP using HTTP/2
+    // without TLS (h2c), and the program logs a warning.
+    // Reload: restart to add or remove it. A changed cert or key is next
+    // connection: agents that connect after the reload see the new certificate,
+    // connected agents keep the old one, and the reload logs a warning. See
+    // docs/reload.md#certificates.
+    // "tls": {"cert": "agent-server.crt", "key": "agent-server.key"},
     // Time that an agent has to disconnect after the reverse proxy asks it to
     // exit, because another agent replaced it or its upstream was removed, in
     // seconds. See docs/configuration.md#time-values.
@@ -101,10 +99,11 @@
   // Required, even if it is empty.
   // Reload: see the keys inside.
   "proxy": {
-    // Certificate and key for serving clients over HTTPS, with HTTP/2. Both are
-    // PEM files and both are required. A relative path starts from the
-    // directory of this file. See docs/tls.md#serving-clients-over-https.
-    // Optional. Default: none; clients connect over plain HTTP.
+    // Certificate and key for serving clients over HTTPS, with HTTP/1.1 and
+    // HTTP/2. Both are PEM files and both are required. A relative path starts
+    // from the directory of this file. See docs/tls.md#serving-clients-over-https.
+    // Optional. Default: none; clients connect over plain HTTP, with HTTP/1.1
+    // and HTTP/2 without TLS (h2c).
     // Reload: restart to add or remove it. A changed cert or key is next
     // connection: new TLS connections use it, open ones keep the old one, and the
     // reload logs a warning. See docs/reload.md#certificates.

@@ -588,3 +588,266 @@ func TestStalledUpstreamDoesNotBlockNewSnapshot(t *testing.T) {
 		t.Error("cancellation failed to interrupt handshake")
 	}
 }
+
+func startH2CServer(t *testing.T, handler http.Handler, allowHTTP1 bool, connState func(net.Conn, http.ConnState)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(allowHTTP1)
+	protocols.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Handler:   handler,
+		Protocols: protocols,
+		ConnState: connState,
+		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return ln.Addr().String()
+}
+
+func TestUpstreamH2CMultiplexAuthAndReload(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/hello" {
+			t.Errorf("origin path = %q", r.URL.Path)
+		}
+		fmt.Fprint(w, "origin ok")
+	}))
+	defer origin.Close()
+	echoAddr := testEcho(t)
+
+	var connections, streams atomic.Int32
+	var expectedAuth atomic.Value
+	expectedAuth.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("proxy:pass1")))
+
+	upAddr := startH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 2 || r.Method != http.MethodConnect {
+			t.Errorf("upstream got %s %s", r.Proto, r.Method)
+		}
+		if got, want := r.Header.Get("Proxy-Authorization"), expectedAuth.Load().(string); got != want {
+			t.Errorf("upstream Proxy-Authorization = %q, want %q", got, want)
+		}
+		streams.Add(1)
+		target, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		relay(r.Context(), target, r.Body, r.Body, &flushingWriter{w: w})
+	}), false, func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	})
+
+	u, _ := url.Parse("http://" + upAddr)
+	name := "proxy"
+	cfg := &Config{
+		Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass1"}, H2C: true}},
+		policy:    policy{defaults: rawDefaults{IP: &name}},
+	}
+	var current atomic.Pointer[Config]
+	current.Store(cfg)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
+	proxyServer := httptest.NewServer(p)
+	defer proxyServer.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	var conns [2]net.Conn
+	var errs [2]error
+	var wg sync.WaitGroup
+	for i := range conns {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			conns[i], errs[i] = p.dialTarget(ctx, cfg, echoAddr, nil)
+		}(i)
+	}
+	wg.Wait()
+	for i := range conns {
+		if errs[i] != nil {
+			t.Fatalf("h2c CONNECT %d: %v", i, errs[i])
+		}
+		defer conns[i].Close()
+		if _, err := conns[i].Write([]byte("abc")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 3)
+		if _, err := io.ReadFull(conns[i], buf); err != nil || string(buf) != "abc" {
+			t.Fatalf("stream %d: %q %v", i, buf, err)
+		}
+	}
+
+	proxyURL, _ := url.Parse(proxyServer.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get(origin.URL + "/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "origin ok" {
+		t.Fatalf("plain HTTP through h2c upstream: %d %q %v", resp.StatusCode, body, err)
+	}
+
+	if connections.Load() != 1 || streams.Load() != 3 {
+		t.Fatalf("connections=%d streams=%d, want 1 and 3", connections.Load(), streams.Load())
+	}
+
+	// Reloading must discard the old pooled h2c connection and open a new one.
+	expectedAuth.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("proxy:pass2")))
+	reloaded := &Config{
+		Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass2"}, H2C: true}},
+		policy:    policy{defaults: rawDefaults{IP: &name}},
+	}
+	current.Store(reloaded)
+	c2, err := p.dialTarget(ctx, reloaded, echoAddr, nil)
+	if err != nil {
+		t.Fatalf("post-reload h2c CONNECT: %v", err)
+	}
+	defer c2.Close()
+	if _, err := c2.Write([]byte("xyz")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "xyz" {
+		t.Fatalf("post-reload stream: %q %v", buf, err)
+	}
+	if connections.Load() != 2 || streams.Load() != 4 {
+		t.Fatalf("after reload: connections=%d streams=%d, want 2 and 4", connections.Load(), streams.Load())
+	}
+}
+
+func TestUpstreamHTTPWithoutH2CUsesHTTP1(t *testing.T) {
+	upAddr := startH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 || r.Method != http.MethodConnect {
+			t.Errorf("upstream got %s %s, want HTTP/1.1 CONNECT", r.Proto, r.Method)
+		}
+		h, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("missing hijacker")
+			return
+		}
+		conn, rw, err := h.Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		fmt.Fprint(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		_ = rw.Flush()
+		_, _ = io.Copy(conn, rw)
+	}), true, nil)
+
+	u, _ := url.Parse("http://" + upAddr)
+	name := "proxy"
+	cfg := &Config{
+		Upstreams: map[string]*Upstream{name: {URL: u, H2C: false}},
+		policy:    policy{defaults: rawDefaults{IP: &name}},
+	}
+	var current atomic.Pointer[Config]
+	current.Store(cfg)
+	p := NewProxyHandler(&current, nil).(*proxyHandler)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := p.dialTarget(ctx, cfg, "127.0.0.1:1234", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 5)
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "hello" {
+		t.Fatalf("relay: %q %v", got, err)
+	}
+}
+
+func TestDownstreamH2CRequestsAndConnect(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/path?x=1" {
+			t.Errorf("origin URL = %s, want /path?x=1", r.URL)
+		}
+		fmt.Fprint(w, "response")
+	}))
+	defer origin.Close()
+	originURL, _ := url.Parse(origin.URL)
+	echoAddr := testEcho(t)
+
+	var current atomic.Pointer[Config]
+	current.Store(&Config{})
+	proxyAddr := startH2CServer(t, NewProxyHandler(&current, nil), false, nil)
+
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, proxyAddr)
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Origin-form HTTP/2 request over h2c.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+originURL.Host+"/path?x=1", nil)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || string(body) != "response" {
+		t.Fatalf("origin-form h2c: proto=%s status=%d body=%q err=%v", resp.Proto, resp.StatusCode, body, err)
+	}
+
+	// Absolute-form HTTP/2 request over h2c (e.g. from http.Transport with h2c proxy).
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	proxyClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy:     http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
+			Protocols: protocols,
+		},
+	}
+	defer proxyClient.CloseIdleConnections()
+	resp, err = proxyClient.Get(origin.URL + "/path?x=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK || string(body) != "response" {
+		t.Fatalf("absolute-form h2c: proto=%s status=%d body=%q err=%v", resp.Proto, resp.StatusCode, body, err)
+	}
+
+	// CONNECT tunnel over h2c.
+	pr, pw := io.Pipe()
+	connReq, _ := http.NewRequestWithContext(ctx, http.MethodConnect, "http://"+proxyAddr, pr)
+	connReq.Host = echoAddr
+	connResp, err := tr.RoundTrip(connReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connResp.Body.Close()
+	defer pw.Close()
+	if connResp.ProtoMajor != 2 || connResp.StatusCode != http.StatusOK {
+		t.Fatalf("h2c CONNECT: %s %d", connResp.Proto, connResp.StatusCode)
+	}
+	if _, err := pw.Write([]byte("h2c tunnel")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("h2c tunnel"))
+	if _, err := io.ReadFull(connResp.Body, got); err != nil || string(got) != "h2c tunnel" {
+		t.Fatalf("h2c echo: %q %v", got, err)
+	}
+}

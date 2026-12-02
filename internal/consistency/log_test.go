@@ -120,7 +120,7 @@ func TestLogFilesAndReload(t *testing.T) {
 			return map[string]any{"listen": listenObject(t, freeAddress(t)), "log": log, "proxy": map[string]any{}}
 		},
 		"reverse-proxy": func(log map[string]any) map[string]any {
-			return map[string]any{"listen": listenObject(t, freeAddress(t)), "log": log, "agent_listener": map[string]any{"listen": listenObject(t, freeAddress(t)), "cert": cert, "key": key}, "proxy": map[string]any{}}
+			return map[string]any{"listen": listenObject(t, freeAddress(t)), "log": log, "agent_listener": map[string]any{"listen": listenObject(t, freeAddress(t)), "tls": map[string]any{"cert": cert, "key": key}}, "proxy": map[string]any{}}
 		},
 		"agent": func(log map[string]any) map[string]any {
 			return map[string]any{"log": log, "agent": map[string]any{"address": "https://" + freeAddress(t), "auth": map[string]any{"type": "basic", "username": "agent1", "password": "secret"}}, "proxy": map[string]any{}}

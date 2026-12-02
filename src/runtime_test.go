@@ -17,13 +17,18 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/http2"
 
 	"http-proxy/internal/control"
 	"http-proxy/internal/listen/listentest"
@@ -543,5 +548,173 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 	}
 	if status, reused := request("second"); status == http.StatusProxyAuthRequired || !reused {
 		t.Fatalf("new credentials after reload: status %d, reused %v", status, reused)
+	}
+}
+
+func TestRuntimeH2CRequestsConnectAndReload(t *testing.T) {
+	dir := runtimeTestDir(t)
+	path := filepath.Join(dir, "config.json")
+	addr := runtimeTestAddress(t)
+	writeConfig := func(password string) {
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, password)))
+	}
+	writeConfig("first")
+	runtimeStart(t, path)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/hello?x=1" {
+			t.Errorf("origin URI = %s, want /hello?x=1", r.URL.RequestURI())
+		}
+		fmt.Fprint(w, "origin ok")
+	}))
+	defer origin.Close()
+
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+		}
+	}()
+
+	var httpDials atomic.Int32
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	httpTransport := &http.Transport{
+		Proxy:     http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
+		Protocols: protocols,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			httpDials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+	}
+	defer httpTransport.CloseIdleConnections()
+	httpClient := &http.Client{Transport: httpTransport, Timeout: 5 * time.Second}
+
+	httpRequest := func(password string) (int, string, bool) {
+		t.Helper()
+		var reused bool
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, origin.URL+"/hello?x=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("client:"+password)))
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("http protocol = %s, want HTTP/2", resp.Proto)
+		}
+		return resp.StatusCode, string(body), reused
+	}
+
+	var connectDials atomic.Int32
+	connectTransport := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			connectDials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	defer connectTransport.CloseIdleConnections()
+
+	openTunnel := func(password string) (int, io.WriteCloser, io.ReadCloser) {
+		t.Helper()
+		pr, pw := io.Pipe()
+		req, err := http.NewRequest(http.MethodConnect, "http://"+addr, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = echo.Addr().String()
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("client:"+password)))
+		resp, err := connectTransport.RoundTrip(req)
+		if err != nil {
+			pw.Close()
+			t.Fatal(err)
+		}
+		if resp.ProtoMajor != 2 {
+			pw.Close()
+			resp.Body.Close()
+			t.Fatalf("CONNECT protocol = %s, want HTTP/2", resp.Proto)
+		}
+		return resp.StatusCode, pw, resp.Body
+	}
+
+	assertEcho := func(w io.Writer, r io.Reader, msg string) {
+		t.Helper()
+		if _, err := io.WriteString(w, msg); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(r, got); err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != msg {
+			t.Fatalf("echo = %q, want %q", got, msg)
+		}
+	}
+
+	if status, body, _ := httpRequest("first"); status != http.StatusOK || body != "origin ok" {
+		t.Fatalf("initial HTTP over h2c: status %d, body %q", status, body)
+	}
+
+	status, pw1, rb1 := openTunnel("first")
+	defer pw1.Close()
+	defer rb1.Close()
+	if status != http.StatusOK {
+		t.Fatalf("initial CONNECT over h2c: status %d", status)
+	}
+	assertEcho(pw1, rb1, "before reload")
+
+	// Reload while the h2c connections (and an active CONNECT tunnel) are open.
+	writeConfig("second")
+	if err := runtimeReload(t, path); err != nil {
+		t.Fatal(err)
+	}
+
+	assertEcho(pw1, rb1, "existing tunnel after reload")
+
+	if status, _, reused := httpRequest("first"); status != http.StatusProxyAuthRequired || !reused {
+		t.Fatalf("old credentials HTTP after reload: status %d, reused %v", status, reused)
+	}
+	if status, pwOld, rbOld := openTunnel("first"); status != http.StatusProxyAuthRequired {
+		pwOld.Close()
+		rbOld.Close()
+		t.Fatalf("old credentials CONNECT after reload: status %d, want 407", status)
+	} else {
+		pwOld.Close()
+		rbOld.Close()
+	}
+
+	if status, body, reused := httpRequest("second"); status != http.StatusOK || body != "origin ok" || !reused {
+		t.Fatalf("new credentials HTTP after reload: status %d, body %q, reused %v", status, body, reused)
+	}
+	status, pw2, rb2 := openTunnel("second")
+	defer pw2.Close()
+	defer rb2.Close()
+	if status != http.StatusOK {
+		t.Fatalf("new credentials CONNECT after reload: status %d", status)
+	}
+	assertEcho(pw2, rb2, "new tunnel after reload")
+
+	if got := httpDials.Load(); got != 1 {
+		t.Fatalf("http h2c dials = %d, want 1 reused connection", got)
+	}
+	if got := connectDials.Load(); got != 1 {
+		t.Fatalf("connect h2c dials = %d, want 1 reused connection", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -463,5 +465,337 @@ func TestClientVerifiesServerCertificate(t *testing.T) {
 	}
 	if n := registrations.Load(); n != 0 {
 		t.Fatalf("server received %d registrations from an unverified client", n)
+	}
+}
+
+func startH2CServer(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	protocols.SetUnencryptedHTTP2(true)
+	srv := &http.Server{
+		Handler:   handler,
+		Protocols: protocols,
+		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		srv.Close()
+		<-done
+	})
+	return "http://" + ln.Addr().String()
+}
+
+func echoConnectHandler(t *testing.T) http.Handler {
+	t.Helper()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			t.Errorf("unexpected method: %s", r.Method)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		buf := make([]byte, 128)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				w.Write(buf[:n])
+				w.(http.Flusher).Flush()
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+}
+
+func verifyEchoDial(t *testing.T, s *Server, name string) {
+	t.Helper()
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			c, err := s.Dial(ctx, name, "example.com:80")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			if _, err = c.Write([]byte("hello")); err != nil {
+				t.Error(err)
+				return
+			}
+			b := make([]byte, 5)
+			if _, err = io.ReadFull(c, b); err != nil || string(b) != "hello" {
+				t.Errorf("echo: %q %v", b, err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestH2CRegistrationDialDataAndRemove(t *testing.T) {
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
+	defer s.Close()
+	address := startH2CServer(t, s.Handler())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, func() ClientOptions {
+			return ClientOptions{
+				Address:    address,
+				Username:   "agent",
+				Password:   "secret",
+				RetryDelay: 10 * time.Millisecond,
+				Handler:    echoConnectHandler(t),
+			}
+		})
+	}()
+
+	waitConnected(t, s)
+	verifyEchoDial(t, s, "agent")
+
+	s.Remove("agent")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("agent exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not exit after Remove")
+	}
+}
+
+func TestH2CViaHTTPConnectProxy(t *testing.T) {
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
+	defer s.Close()
+	address := startH2CServer(t, s.Handler())
+	targetURL, err := url.Parse(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var connectTarget atomic.Value
+	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("proxyuser:proxypass"))
+	var badAuth atomic.Bool
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Proxy-Authorization") != wantAuth {
+			badAuth.Store(true)
+			http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
+			return
+		}
+		connectTarget.Store(r.Host)
+		upstream, err := net.DialTimeout("tcp", r.Host, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			upstream.Close()
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		clientConn, br, err := hj.Hijack()
+		if err != nil {
+			upstream.Close()
+			return
+		}
+		if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			upstream.Close()
+			clientConn.Close()
+			return
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(upstream, br)
+			if tc, ok := upstream.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			} else {
+				_ = upstream.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(clientConn, upstream)
+			if tc, ok := clientConn.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			} else {
+				_ = clientConn.Close()
+			}
+		}()
+		wg.Wait()
+		_ = upstream.Close()
+		_ = clientConn.Close()
+	}))
+	defer proxy.Close()
+
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyURL.User = url.UserPassword("proxyuser", "proxypass")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, func() ClientOptions {
+			return ClientOptions{
+				Address:    address,
+				Username:   "agent",
+				Password:   "secret",
+				ProxyURL:   proxyURL,
+				RetryDelay: 10 * time.Millisecond,
+				Handler:    echoConnectHandler(t),
+			}
+		})
+	}()
+
+	waitConnected(t, s)
+	if badAuth.Load() {
+		t.Fatal("proxy did not receive expected Proxy-Authorization")
+	}
+	if got, _ := connectTarget.Load().(string); got != targetURL.Host {
+		t.Fatalf("proxy CONNECT target = %q, want %q", got, targetURL.Host)
+	}
+	verifyEchoDial(t, s, "agent")
+
+	s.Remove("agent")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("agent exited with error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not exit after Remove")
+	}
+}
+
+func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler:   http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }),
+		Protocols: protocols,
+		ErrorLog:  log.New(io.Discard, "", 0),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	defer func() {
+		srv.Close()
+		<-done
+	}()
+
+	address := "http://" + ln.Addr().String()
+	connected, stopped, err := runOnce(context.Background(), ClientOptions{
+		Address:        address,
+		Username:       "agent",
+		Password:       "secret",
+		ConnectTimeout: time.Second,
+	})
+	if err == nil || connected || stopped {
+		t.Fatalf("runOnce = (%v, %v, %v), want (false, false, non-nil error)", connected, stopped, err)
+	}
+
+	var logs safeBuffer
+	logger, err := logging.Open(logging.Config{Level: slog.LevelInfo}, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	if err := Run(ctx, func() ClientOptions {
+		return ClientOptions{
+			Address:        address,
+			Username:       "agent",
+			Password:       "secret",
+			ConnectTimeout: time.Second,
+			RetryDelay:     20 * time.Millisecond,
+			Log:            logger,
+		}
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run error = %v, want context.DeadlineExceeded", err)
+	}
+	want := "[warn] connection to " + address + " failed: "
+	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms\n") {
+		t.Fatalf("logs = %q, want repeated %q", got, want)
+	}
+}
+
+func TestHTTP1RequestToH2CServerRejected(t *testing.T) {
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
+	defer s.Close()
+	address := startH2CServer(t, s.Handler())
+
+	client := &http.Client{Transport: &http.Transport{}}
+	req, err := http.NewRequest(http.MethodPost, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.SetBasicAuth("agent", "secret")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusHTTPVersionNotSupported {
+		t.Fatalf("status = %d, want %d (body: %q)", resp.StatusCode, http.StatusHTTPVersionNotSupported, body)
+	}
+	if !strings.Contains(string(body), "HTTP/2 POST required") {
+		t.Fatalf("body = %q, want %q", body, "HTTP/2 POST required")
+	}
+}
+
+func TestInvalidAddressSchemeRejected(t *testing.T) {
+	const wantErr = "reverse proxy address must be an HTTP or HTTPS URL"
+	for _, address := range []string{
+		"ftp://example.com",
+		"ws://example.com",
+		"http://",
+		"https://",
+		"",
+	} {
+		connected, stopped, err := runOnce(context.Background(), ClientOptions{
+			Address:  address,
+			Username: "agent",
+			Password: "secret",
+		})
+		if connected || stopped || err == nil || err.Error() != wantErr {
+			t.Errorf("runOnce(%q) = (%v, %v, %v), want (false, false, %q)", address, connected, stopped, err, wantErr)
+		}
 	}
 }

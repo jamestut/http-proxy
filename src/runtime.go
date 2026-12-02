@@ -53,7 +53,7 @@ func newService(path string) (_ *service, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig, s.log), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
 	if cfg.proxy.Certificate != nil {
 		s.http.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,

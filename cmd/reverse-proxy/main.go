@@ -78,7 +78,11 @@ func newService(path string) (_ *service, err error) {
 			s.clientListener.Close()
 		}
 	}()
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: "HTTPS"}, cfg.agentListen, s.log)
+	agentScheme := "HTTP"
+	if cfg.certificate != nil {
+		agentScheme = "HTTPS"
+	}
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme}, cfg.agentListen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -89,14 +93,18 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
-	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
-	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog(), TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}}
+	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	if cfg.certificate != nil {
+		s.agentHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}
+	}
 	s.clientListener.LogListening()
 	s.agentListener.LogListening()
 	cfg.proxy.LogWarnings(s.log)
+	cfg.logWarnings(s.log)
 	return s, nil
 }
 
@@ -121,6 +129,9 @@ func (s *service) Reload() error {
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
+	if (cfg.certificate == nil) != (old.certificate == nil) {
+		return configfile.Wrap(s.path, errors.New("agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart"))
+	}
 	// The log reload is the last step that can fail, and it changes nothing when it does.
 	if err := s.log.Reload(cfg.log); err != nil {
 		return configfile.Wrap(s.path, err)
@@ -139,6 +150,7 @@ func (s *service) Reload() error {
 	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
 	s.warnAgentListenerChanges(old, cfg)
 	cfg.proxy.LogWarnings(s.log)
+	cfg.logWarnings(s.log)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
@@ -160,7 +172,7 @@ func (s *service) warnAgentListenerChanges(old, cfg *config) {
 	if cfg.pingTimeout != old.pingTimeout {
 		s.log.Warnf("agent_listener.ping_timeout changed; %s", afterwards)
 	}
-	proxy.WarnCertificateChange(s.log, "agent_listener.cert and agent_listener.key", "agents", old.certificate, cfg.certificate)
+	proxy.WarnCertificateChange(s.log, "agent_listener.tls", "agents", old.certificate, cfg.certificate)
 }
 
 func (s *service) Serve(ctx context.Context) error {
@@ -171,7 +183,9 @@ func (s *service) Serve(ctx context.Context) error {
 	go func() {
 		errs <- s.clientListener.Serve(ctx, s.clientHTTP, s.proxyConfig.Load().Certificate != nil)
 	}()
-	go func() { errs <- s.agentListener.Serve(ctx, s.agentHTTP, true) }()
+	go func() {
+		errs <- s.agentListener.Serve(ctx, s.agentHTTP, s.current.Load().certificate != nil)
+	}()
 	var err error
 	stopped := 0
 	select {

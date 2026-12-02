@@ -39,6 +39,7 @@ type snapshot struct {
 	log     logging.Config
 	proxy   *proxy.Config
 	options reverse.ClientOptions
+	plain   bool
 }
 
 func loadConfig(path string) (*snapshot, error) {
@@ -63,8 +64,8 @@ func parseConfig(path string) (*snapshot, error) {
 		return nil, errors.New("agent: is required")
 	}
 	u, err := url.Parse(a.Address)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return nil, errors.New(`agent.address: must be an HTTPS URL without credentials, path, query, or fragment, such as "https://proxy.example.net:8443"`)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return nil, errors.New(`agent.address: must be an HTTP or HTTPS URL without credentials, path, query, or fragment, such as "https://proxy.example.net:8443"`)
 	}
 	if err := proxy.ValidateURLHost(u); err != nil {
 		return nil, configfile.At("agent.address", err)
@@ -91,6 +92,9 @@ func parseConfig(path string) (*snapshot, error) {
 		}
 		opts.ProxyURL = proxyURL
 	}
+	if a.CA != nil && u.Scheme != "https" {
+		return nil, errors.New("agent.ca: requires an https:// address")
+	}
 	if opts.Roots, err = proxy.LoadCA(path, a.CA); err != nil {
 		return nil, configfile.At("agent.ca", err)
 	}
@@ -113,7 +117,7 @@ func parseConfig(path string) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &snapshot{log: logConfig, proxy: cfg, options: opts}, nil
+	return &snapshot{log: logConfig, proxy: cfg, options: opts, plain: u.Scheme == "http"}, nil
 }
 
 // describe summarises the connection target for log messages.
@@ -123,4 +127,10 @@ func (s *snapshot) describe() string {
 		text += " via " + (&url.URL{Scheme: s.options.ProxyURL.Scheme, Host: s.options.ProxyURL.Host}).String()
 	}
 	return text
+}
+
+func (s *snapshot) logWarnings(log *logging.Logger) {
+	if s.plain {
+		log.Warnf("agent.address uses plain HTTP, so agent credentials and traffic are not encrypted")
+	}
 }

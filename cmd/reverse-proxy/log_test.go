@@ -57,7 +57,10 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	if clientAddrs == nil {
 		clientAddrs = []string{e.clients}
 	}
-	listener := map[string]any{"listen": listenObject(e.t, agentAddrs...), "cert": e.cert, "key": e.key}
+	listener := map[string]any{"listen": listenObject(e.t, agentAddrs...)}
+	if e.cert != "" || e.key != "" {
+		listener["tls"] = map[string]any{"cert": e.cert, "key": e.key}
+	}
 	for k, v := range agentListener {
 		listener[k] = v
 	}
@@ -178,7 +181,7 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert, key, _ := testCertificate(t, otherDir)
-	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "cert": cert, "key": key}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "tls": map[string]any{"cert": cert, "key": key}}, map[string]any{"file": e.mainLog})
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +206,7 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 	s := e.start()
 	const (
 		clientWarning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
-		agentWarning  = " [warn] agent_listener.cert and agent_listener.key changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one\n"
+		agentWarning  = " [warn] agent_listener.tls changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one\n"
 	)
 	reload := func() {
 		t.Helper()
@@ -224,7 +227,7 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentCert, agentKey, _ := testCertificate(t, agentDir)
-	e.write(map[string]any{"cert": agentCert, "key": agentKey}, map[string]any{"file": e.mainLog})
+	e.write(map[string]any{"tls": map[string]any{"cert": agentCert, "key": agentKey}}, map[string]any{"file": e.mainLog})
 	reload()
 	if count(agentWarning) != 1 || count("[warn]") != 1 {
 		t.Fatalf("new agent certificate:\n%s", e.log())
@@ -547,5 +550,65 @@ func TestListenListsMustNotOverlap(t *testing.T) {
 		t.Fatal("service started with overlapping listen lists")
 	} else if want := "config " + e.path + ": agent_listener.listen[0]: " + strconv.Quote(c1) + " is already listed in listen"; err.Error() != want {
 		t.Errorf("startup error = %v, want %q", err, want)
+	}
+}
+
+func TestReloadRejectsAgentListenerModeSwitch(t *testing.T) {
+	wantErr := "agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart"
+
+	// HTTPS -> HTTP is rejected.
+	e := newLogTestEnv(t)
+	e.write(nil, map[string]any{"file": e.mainLog})
+	s := e.start()
+	e.write(map[string]any{"tls": nil}, map[string]any{"file": e.mainLog})
+	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": "+wantErr {
+		t.Fatalf("removing agent_listener.tls: error = %v", err)
+	}
+	if s.current.Load().certificate == nil {
+		t.Error("rejected reload cleared agent certificate")
+	}
+	if strings.Contains(e.log(), "[warn]") {
+		t.Errorf("rejected reload warned:\n%s", e.log())
+	}
+
+	// HTTP -> HTTPS is rejected.
+	e2 := newLogTestEnv(t)
+	cert, key := e2.cert, e2.key
+	e2.cert, e2.key = "", ""
+	e2.write(nil, map[string]any{"file": e2.mainLog})
+	s2 := e2.start()
+	e2.write(map[string]any{"tls": map[string]any{"cert": cert, "key": key}}, map[string]any{"file": e2.mainLog})
+	if err := s2.Reload(); err == nil || err.Error() != "config "+e2.path+": "+wantErr {
+		t.Fatalf("adding agent_listener.tls: error = %v", err)
+	}
+	if s2.current.Load().certificate != nil {
+		t.Error("rejected reload set agent certificate")
+	}
+	if count := strings.Count(e2.log(), "[warn]"); count != 1 {
+		t.Errorf("expected only startup warning, got %d:\n%s", count, e2.log())
+	}
+}
+
+func TestPlainAgentListenerLogsAndReloads(t *testing.T) {
+	e := newLogTestEnv(t)
+	ports := listentest.FreePorts(t, 2)
+	a1, a2 := localAddr(ports[0]), localAddr(ports[1])
+	e.cert, e.key = "", ""
+	e.agentAddrs = []string{a1}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	s := e.start()
+
+	const plainWarning = " [warn] agent_listener.tls is not set, so agent credentials and traffic are not encrypted\n"
+	if log := e.log(); !strings.Contains(log, " [info] listening for agents on "+a1+" (HTTP)\n") || strings.Count(log, plainWarning) != 1 {
+		t.Fatalf("startup log:\n%s", log)
+	}
+
+	e.agentAddrs = []string{a1, a2}
+	e.write(nil, map[string]any{"file": e.mainLog})
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if log := e.log(); !strings.Contains(log, " [info] listening for agents on "+a2+" (HTTP)\n") || strings.Count(log, plainWarning) != 2 {
+		t.Fatalf("reload log:\n%s", log)
 	}
 }

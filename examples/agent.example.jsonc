@@ -3,9 +3,10 @@
   // Required.
   // Reload: see the keys inside.
   "agent": {
-    // HTTPS URL of an address in agent_listener.listen of the reverse proxy, with
-    // no credentials, path, or query. The host must match the certificate of the
-    // reverse proxy.
+    // URL of an address in agent_listener.listen of the reverse proxy: http://
+    // or https://, with no credentials, path, query, or fragment. An http://
+    // address uses HTTP/2 without TLS (h2c) and logs a warning. For https://,
+    // the host must match the certificate of the reverse proxy.
     // Required.
     // Reload: reconnects at once. Open tunnels through the agent close, and
     // requests for its upstream fail until it has reconnected.
@@ -36,10 +37,10 @@
     //   "host": "http://proxy.example.net:3128",
     //   "auth": {"type": "basic", "username": "proxyuser", "password": "connect-proxy-password"}
     // },
-    // PEM file of the CA that signed the certificate of the reverse proxy, or the
-    // certificate itself if it is self-signed. It adds to the system's trusted
-    // CAs. A relative path starts from the directory of this file. See
-    // docs/tls.md#trusted-certificates.
+    // PEM file of the CA that signed the certificate of an https:// reverse
+    // proxy, or the certificate itself if it is self-signed. It adds to the
+    // system's trusted CAs. Valid only with an https:// address. A relative path
+    // starts from the directory of this file. See docs/tls.md#trusted-certificates.
     // Optional. Default: none; only the system's CAs are trusted.
     // Reload: reconnects at once.
     // "ca": "proxy-ca.crt",
@@ -134,6 +135,17 @@
           // Required. Reload: applies to new requests.
           "password": "upstream-password"
         }
+      },
+      // A plain HTTP upstream, reached with HTTP/2 without TLS.
+      "local": {
+        // Required. Reload: applies to new requests.
+        "host": "http://127.0.0.1:8081",
+        // Connect to an http:// host using HTTP/2 without TLS (h2c, prior
+        // knowledge) to multiplex CONNECT tunnels over one connection. Valid
+        // only with an http:// host.
+        // Optional. Default: false.
+        // Reload: applies to new requests.
+        "h2c": true
       }
     },
 
@@ -165,7 +177,8 @@
     // Optional. Default: none; no rules, so defaults.ip applies.
     // Reload: applies to new requests.
     "ip": {
-      "10.0.0.0/8": null
+      "10.0.0.0/8": null,
+      "172.16.0.0/12": "local"
     },
 
     // Routes by destination domain name. Each key is a name or a *.name pattern,

@@ -550,6 +550,17 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 			p.log.Debugf("connected to upstream %q over HTTP/2", name)
 			return connectH2(ctx, cc, up.Auth, target)
 		}
+	} else if up.H2C {
+		cc, err := (&http2.Transport{AllowHTTP: true, IdleConnTimeout: 30 * time.Second}).NewClientConn(conn)
+		if err != nil {
+			conn.Close()
+			pool.mu.Unlock()
+			return nil, err
+		}
+		pool.conn = cc
+		pool.mu.Unlock()
+		p.log.Debugf("connected to upstream %q over HTTP/2 (h2c)", name)
+		return connectH2(ctx, cc, up.Auth, target)
 	}
 	pool.mu.Unlock()
 	return connectH1(ctx, conn, up.Auth, target)

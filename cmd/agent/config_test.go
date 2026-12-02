@@ -30,8 +30,22 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.options.ProxyURL == nil || cfg.options.ProxyURL.User.Username() != "user" {
 		t.Fatal("proxy credentials not loaded")
 	}
+	httpData := `{"agent":{"address":"http://example.com:8443","auth":{"type":"basic","username":"agent1","password":"secret"}},"proxy":{"upstreams":{"office":{"host":"http://proxy:3128","h2c":true}}}}`
+	if err := os.WriteFile(path, []byte(httpData), 0600); err != nil {
+		t.Fatal(err)
+	}
+	httpCfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if httpCfg.options.Address != "http://example.com:8443" {
+		t.Fatalf("unexpected address: %q", httpCfg.options.Address)
+	}
+	if !httpCfg.proxy.Upstreams["office"].H2C {
+		t.Fatal("upstream h2c not loaded")
+	}
 	for _, invalid := range []string{
-		strings.Replace(data, "https://example.com:8443", "http://example.com:8443", 1),
+		strings.Replace(data, "https://example.com:8443", "ftp://proxy.example.net:8443", 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":null`, 1),
 		strings.Replace(data, `"connect_proxy"`, `"ping_idle":0,"connect_proxy"`, 1),
 		strings.Replace(data, `"http://localhost:3128"`, `"http://user:pass@localhost:3128"`, 1),
@@ -63,7 +77,8 @@ func TestConfigErrorMessages(t *testing.T) {
 	for _, tc := range []struct{ data, want string }{
 		{`{"proxy":{}}`, "agent: is required"},
 		{`{"agent":{"address":"https://example.com"},"proxy":{}}`, "agent.auth: is required"},
-		{`{"agent":{"address":"http://example.com",` + auth + `},"proxy":{}}`, "agent.address: must be an HTTPS URL"},
+		{`{"agent":{"address":"ftp://proxy.example.net:8443",` + auth + `},"proxy":{}}`, "agent.address: must be an HTTP or HTTPS URL"},
+		{`{"agent":{"address":"http://example.com",` + auth + `,"ca":"ca.pem"},"proxy":{}}`, "agent.ca: requires an https:// address"},
 		{`{"agent":{"address":"https://example.com","auth":{"type":"basic","username":"Agent","password":"x"}},"proxy":{}}`, "agent.auth.username: must contain only lowercase ASCII letters and digits"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"retry_delay":-1},"proxy":{}}`, "agent.retry_delay: must be a number of seconds greater than 0, not -1"},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_timeout":0},"proxy":{}}`, "agent.connect_timeout: must be a number of seconds greater than 0, not 0"},
@@ -76,6 +91,7 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"agent":{"address":"https://example.com",` + auth + `,"tls":{"ca":"ca.pem"}},"proxy":{}}`, `agent: unknown field "tls"`},
 		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_proxy":{"host":1}},"proxy":{}}`, "agent.connect_proxy.host: must be a string, not a number"},
 		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"upstreams":{"office":{"host":"http://proxy","extra":1}}}}`, `proxy.upstreams.office: unknown field "extra"`},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"upstreams":{"office":{"host":"https://proxy","h2c":true}}}}`, "proxy.upstreams.office.h2c: requires an http:// host"},
 		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"auth":{"type":"basic","credentials":[]}}}`, "proxy.auth: is not supported by the agent"},
 		{`{"agent":{"address":"https://example.com",` + auth + `}}`, "proxy: is required"},
 		{"{\n  \"agent\": {,\n}", "invalid JSON at line 2, column 13"},

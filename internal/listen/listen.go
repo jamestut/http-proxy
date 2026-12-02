@@ -13,10 +13,21 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 )
+
+// ServerProtocols returns the HTTP protocols accepted by listeners: HTTP/1.1,
+// HTTP/2 over TLS, and unencrypted HTTP/2 (h2c) with prior knowledge.
+func ServerProtocols() *http.Protocols {
+	var p http.Protocols
+	p.SetHTTP1(true)
+	p.SetHTTP2(true)
+	p.SetUnencryptedHTTP2(true)
+	return &p
+}
 
 // Options describe a group of listeners.
 type Options struct {
@@ -38,16 +49,17 @@ type Group struct {
 	// listen opens one listener. Tests replace it.
 	listen func(network, address string) (net.Listener, error)
 
-	mu        sync.Mutex
-	listeners map[netip.AddrPort]*listener
-	shutdown  bool
-	srv       *http.Server
-	tls       bool
-	serving   bool
-	stopped   bool
-	result    error
-	stop      chan struct{}
-	wg        sync.WaitGroup
+	mu             sync.Mutex
+	listeners      map[netip.AddrPort]*listener
+	shutdown       bool
+	srv            *http.Server
+	tls            bool
+	prefaceTimeout time.Duration
+	serving        bool
+	stopped        bool
+	result         error
+	stop           chan struct{}
+	wg             sync.WaitGroup
 }
 
 // listener is one open address.
@@ -294,6 +306,11 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 		return http.ErrServerClosed
 	}
 	g.srv, g.tls, g.serving = srv, tls, true
+	if !tls && srv.ReadHeaderTimeout > 0 && srv.Protocols != nil && srv.Protocols.UnencryptedHTTP2() {
+		g.prefaceTimeout = srv.ReadHeaderTimeout
+	} else {
+		g.prefaceTimeout = 0
+	}
 	for _, l := range g.listeners {
 		g.start(l)
 	}
@@ -314,6 +331,7 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 
 // start serves l with the group's lock held.
 func (g *Group) start(l *listener) {
+	l.setPrefaceTimeout(g.prefaceTimeout)
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()
