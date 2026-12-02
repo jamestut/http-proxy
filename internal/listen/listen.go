@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/net/http2"
+
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
@@ -71,6 +73,67 @@ func CloseAfterReply(w http.ResponseWriter) {
 }
 
 type acceptedKey struct{}
+
+type h2HTTPSKey struct{}
+
+// IsHTTP2HTTPS reports whether the request arrived over an HTTP/2 TLS
+// connection with the :scheme pseudo-header set to "https". It requires
+// PreserveHTTP2Scheme to have been called on the serving http.Server (which
+// Group.Serve does automatically for TLS servers).
+func IsHTTP2HTTPS(ctx context.Context) bool {
+	v, _ := ctx.Value(h2HTTPSKey{}).(bool)
+	return v
+}
+
+// PreserveHTTP2Scheme configures HTTP/2 on srv so requests arriving over TLS
+// with :scheme="https" are recorded in their context before net/http's ALPN
+// wrapper unconditionally populates Request.TLS.
+func PreserveHTTP2Scheme(srv *http.Server) error {
+	h2s := &http2.Server{}
+	if err := http2.ConfigureServer(srv, h2s); err != nil {
+		return err
+	}
+	if srv.TLSNextProto == nil {
+		srv.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
+	}
+	if next := srv.TLSNextProto[http2.NextProtoTLS]; next != nil {
+		srv.TLSNextProto[http2.NextProtoTLS] = func(hs *http.Server, c *tls.Conn, h http.Handler) {
+			next(hs, c, h2SchemeHandler{next: h})
+		}
+		return nil
+	}
+	srv.TLSNextProto[http2.NextProtoTLS] = func(hs *http.Server, c *tls.Conn, h http.Handler) {
+		var ctx context.Context
+		if bc, ok := h.(interface{ BaseContext() context.Context }); ok {
+			ctx = bc.BaseContext()
+		}
+		h2s.ServeConn(c, &http2.ServeConnOpts{
+			Context: ctx,
+			Handler: h2SchemeHandler{next: h},
+		})
+	}
+	return nil
+}
+
+type h2SchemeHandler struct {
+	next http.Handler
+}
+
+// BaseContext forwards net/http's unadvertised BaseContext hook so x/net/http2
+// inherits the per-connection context set by ConnContext (used by MarkAccepted).
+func (h h2SchemeHandler) BaseContext() context.Context {
+	if bc, ok := h.next.(interface{ BaseContext() context.Context }); ok {
+		return bc.BaseContext()
+	}
+	return context.Background()
+}
+
+func (h h2SchemeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.TLS != nil {
+		r = r.WithContext(context.WithValue(r.Context(), h2HTTPSKey{}, true))
+	}
+	h.next.ServeHTTP(w, r)
+}
 
 // MarkAccepted tells the listener that the request of ctx got past
 // authentication, so the connection it came in on is no longer closed for
@@ -412,6 +475,14 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 	if g.shutdown {
 		g.mu.Unlock()
 		return http.ErrServerClosed
+	}
+	if tls && (srv.Protocols == nil || srv.Protocols.HTTP2()) {
+		if err := PreserveHTTP2Scheme(srv); err != nil {
+			g.mu.Unlock()
+			_ = srv.Close()
+			g.Close()
+			return err
+		}
 	}
 	g.srv, g.tls, g.serving = srv, tls, true
 	if previous := srv.ConnContext; previous != nil {

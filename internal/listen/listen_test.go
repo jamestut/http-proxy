@@ -1002,3 +1002,55 @@ func TestReloadAddedListenerInheritsPrefaceTimeoutAndH2C(t *testing.T) {
 		t.Errorf("Serve = %v, want ErrServerClosed", err)
 	}
 }
+
+func TestGroupServePreservesHTTP2Scheme(t *testing.T) {
+	log, _ := testLogger(t)
+	port := listentest.FreePort(t)
+	g, err := Open(Options{Field: "listen", Scheme: "HTTPS"}, listed(t, local(port)), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "h2https=%t tls=%t", IsHTTP2HTTPS(r.Context()), r.TLS != nil)
+	}), authLimits(), log)
+	srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{testCertificate(t)}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- g.Serve(ctx, srv, true) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	waitDialable(t, local(port))
+
+	tr := &http2.Transport{
+		AllowHTTP: true,
+		DialTLSContext: func(ctx context.Context, network, _ string, _ *tls.Config) (net.Conn, error) {
+			return (&tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2"}}}).DialContext(ctx, network, local(port))
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	for _, tc := range []struct {
+		url  string
+		want string
+	}{
+		{"http://example.com/", "h2https=false tls=true"},
+		{"https://example.com/", "h2https=true tls=true"},
+	} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.url, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || string(body) != tc.want {
+			t.Fatalf("%s: body=%q err=%v, want %q", tc.url, body, err, tc.want)
+		}
+	}
+}

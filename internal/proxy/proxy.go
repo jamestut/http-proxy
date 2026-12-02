@@ -254,13 +254,13 @@ func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, bool) {
 }
 
 func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
-	if r.URL == nil {
+	if r.URL == nil || listen.IsHTTP2HTTPS(r.Context()) {
 		info.reject(w, "expected an absolute HTTP URL", http.StatusBadRequest)
 		return
 	}
 	out := r.Clone(r.Context())
 	if out.URL.Scheme == "" && out.URL.Host == "" && strings.HasPrefix(out.URL.Path, "/") {
-		// Go does not expose the HTTP/2 target scheme, so path-form requests use HTTP.
+		// Path-form requests (including HTTP/2 over h2c, where Go does not expose :scheme) use HTTP.
 		out.URL.Scheme = "http"
 		out.URL.Host = r.Host
 	}

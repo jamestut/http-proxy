@@ -15,7 +15,7 @@ Relative paths start from the directory of the configuration file. Clients must 
 
 A self-signed certificate works if each client trusts it. [Create a certificate](reverse-proxy.md#2-create-a-certificate) shows how to make one. `reverse-proxy` uses the same `tls` object under `agent_listener.tls` when serving agents over HTTPS.
 
-Over HTTP/2, whether over plain HTTP (h2c) or HTTPS, a tunnel closes when the destination stops sending. Use HTTP/1.1 for protocols that keep sending to the destination after that.
+Over HTTP/2, whether over plain HTTP (h2c) or HTTPS, a tunnel closes when the destination stops sending. Use HTTP/1.1 for protocols that keep sending to the destination after that. HTTP/2 clients reach `https://` destinations with CONNECT; over HTTPS, a non-CONNECT HTTP/2 request with the `https` scheme is rejected with `400`.
 
 Client credentials in `proxy.auth` are not encrypted on a plain HTTP listener, and the program logs a warning about it. HTTPS removes that risk.
 
