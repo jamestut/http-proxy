@@ -30,7 +30,7 @@ The access log file is created at startup whenever it is set, even while the acc
 | `error` | A failed reload, a listen address that cannot be opened during a reload, a program that stops unexpectedly, a panic while serving a request, and a failure to accept connections. |
 | `warn` | Insecure settings, disabled or stderr access log warnings, default listen addresses that are skipped, reload changes that apply only to later connections, `advanced.tcp` settings refused for accepted connections (logged once per `advanced.tcp` configuration), a lost or failed agent connection, and requests that were still running at shutdown (see [Shutdown](#shutdown)). |
 | `info` | Each listening address, addresses that stop listening, agent connections, reloads, and shutdown. |
-| `debug` | Detail for diagnosing problems, such as opening new shared HTTP/2 connections to upstream proxies. |
+| `debug` | Detail for diagnosing problems, such as opening new shared HTTP/2 connections to upstream proxies, and messages that Go libraries write to the standard logger. |
 
 ## Main log
 
@@ -44,7 +44,7 @@ Main log lines have a timestamp, a level, and a message:
 2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
 ```
 
-The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
+The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. Of the lines that Go's HTTP libraries write, only these go to the main log, at `error`: those that start with `http: panic serving` or `http2: panic serving`, and those that start with `http: Accept error`. The other lines about a connection, such as TLS handshake failures, go to the access log, and any other library message is written at `debug`. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
 
 The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted`, and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
 
@@ -52,12 +52,13 @@ If the program stops with an error while the main log is a file, the error is al
 
 ## Access log
 
-The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
 2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
 2026-11-28T10:15:12.400+07:00 127.0.0.1:53435 - "GET http://x.test/ HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="authentication failed as \"alice\""
+2026-11-28T10:15:12.900+07:00 127.0.0.1:53436 alice "GET http://a..example/ HTTP/1.1" 400 sent=20 received=0 duration=0s route=(undef) error="invalid destination: host name has an empty label"
 2026-11-28T10:15:13.000+07:00 203.0.113.9:51234 - "POST / HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"remote\""
 2026-11-28T10:15:40.000+07:00 127.0.0.1:53440 - - - sent=0 received=0 duration=10s route=(undef) error="closed: no accepted request within 10s"
 ```
@@ -71,9 +72,63 @@ The fields are:
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
 - `route=`, which is `(direct)`, `(agent)` (on the `reverse-proxy` agent listener), `(undef)` (when no route was selected), or the name of the upstream.
-- `error=`, only if the request or connection failed. On `407` and `401` rejections, it names the failure reason (such as `"no credentials"` or `"authentication failed as \"<user>\""`).
+- `error=`, only if the request or connection failed. It names the reason. The reasons of a rejected login are:
+  - `no credentials`, when the request has no header with the `Basic` scheme.
+  - `invalid credentials`, when that header is not valid Basic credentials.
+  - `authentication failed as "<user>"`, when the user name has the [format of a username](configuration.md#credentials) but no credential matches.
+  - `authentication failed: invalid username`, when the user name does not have that format. The log does not contain such a name, which a client can make as long or as odd as it likes. Passwords are never logged.
+
+  The header is `Proxy-Authorization` on the listeners for clients and `Authorization` on the agent listener, and both read it in the same way.
+
+  A destination that the program refuses before it looks anything up is a `400` with `invalid destination: <reason>`. See [Destination rules](routing.md#destination-rules).
 
 A field without a value is `-` (or `(undef)` for `route=`), such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
+
+### Line length
+
+A client decides what its request line, its user name, and its errors say, so each field has a limit, counted in bytes of the text as it is written, after escaping:
+
+| Text | Limit |
+| --- | --- |
+| The request line, with its quotes | 2048 |
+| The value of `error=`, with its quotes | 1024 |
+| The client and the user | 256 |
+| A message in the main log | 4096 |
+
+A value that does not fit loses its middle. The start and the end stay, with a marker between them that counts the bytes of the original text that were left out:
+
+```text
+2026-11-28T10:15:14.100+07:00 127.0.0.1:53440 - "GET http://example.com/aaaa[...100000 bytes omitted...]aaaa HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="no credentials"
+```
+
+The access log writes a quoted value with the escapes of the Go language (`\"`, `\n`, `\xNN`, `\uNNNN`), so that it has only printable ASCII. The main log writes a message on one line, with `\n`, `\r`, and `\t` for line breaks and tabs, and `\xNN` for any other control character and for any byte that is not valid UTF-8.
+
+### Repeated events
+
+A client without credentials can make a program log a line for each request. For the failures of peers that have not authenticated, and for the errors of a connection, the access log writes the first one in full, and counts the others. When the window of 10 seconds ends, a summary line says how many were counted:
+
+```text
+2026-11-28T10:15:10.000+07:00 203.0.113.9 - - 407 route=(undef) error="no credentials" (4211 more events happened)
+```
+
+These failures are aggregated. A request that passed authentication is never aggregated.
+
+- `no credentials`, `invalid credentials`, `authentication failed: invalid username`, and `authentication failed as "<user>"`, for the `407` of a proxy listener and the `401` of the agent listener.
+- `closed: no accepted request within <time>`, for a connection that did not make an accepted request within `auth_timeout`.
+- The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, `timeout waiting for SETTINGS frames`, and `other connection error` for any other.
+- `HTTP/2 POST required`, the `505` of the agent listener.
+
+Events are the same when their client, route, kind of failure, status, and detail are the same. The client is its IPv4 address without the port, or the /64 prefix of an IPv6 address, which a summary shows as `2001:db8:1:2::/64`. The detail is the user name of `authentication failed as "<user>"` and the time of `closed: no accepted request within <time>`. Other kinds have none, so the summary of a TLS handshake error does not give the reason, and only the first line has it. A client that sends `no credentials` and `authentication failed as "alice"` has two events, each with its own first line and summary.
+
+The windows start at multiples of 10 seconds on the clock, such as `10:15:10`, whatever time the first event comes. An event that does not repeat in its window has no summary. A summary has no request, `sent=`, `received=`, or `duration=`, and has `-` for a client that the event did not have, or for a status that it did not have.
+
+A window tells apart at most 10,000 different events. After that, the events are not written in full. They are counted by route, kind, and status for all clients, and the summary of the window says `(other clients)` and counts all of them: `(N events happened)`. The detail is left out of these summaries, so a name does not appear.
+
+A summary is written when its window ends, even when a [reload](reload.md#log-files) has disabled the access log in between, and when the program stops. While the access log is disabled, events are neither written nor counted.
+
+The main log aggregates in the same way, in windows of 10 seconds, the lines that Go libraries repeat: the `http: Accept error` lines, which Go repeats for as long as a program cannot accept connections, and the library messages at the `debug` level. The first is written, and the summary is the message and `(N more events happened)`. Messages that differ only in the time of the next try are the same. After 10,000 different messages in a window, the rest is counted as `(other messages)`.
+
+The agent does the same for the warning that it cannot connect to the reverse proxy, which it would write at every retry, in windows of one minute. The warnings are the same when their text is the same without the delay that they end with and without the local address and port of a network error, so a new reason is written in full. See [Agent connection failures](reverse-proxy.md#agent-connection-failures).
 
 ### Open lines
 

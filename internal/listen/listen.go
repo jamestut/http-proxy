@@ -23,6 +23,7 @@ import (
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/inflight"
 	"http-proxy/internal/logging"
+	"http-proxy/internal/peerhttp"
 )
 
 // ServerProtocols returns the HTTP protocols accepted by listeners: HTTP/1.1,
@@ -36,12 +37,16 @@ func ServerProtocols() *http.Protocols {
 }
 
 // NewServer returns an http.Server for the listeners of a program, with the
-// protocols, timeouts, and error log that every program uses. Every program
+// protocols, timeouts, header limit, and error log that every program uses. The
+// limit applies to the request line and headers of HTTP/1.1, which are
+// answered with 431 when they are larger, and sets the header list that the
+// HTTP/2 servers accept, which derive it from MaxHeaderBytes. Every program
 // builds its servers here, so that they behave alike.
 func NewServer(handler http.Handler, cfg advanced.ListenersConfig, log *logging.Logger) *http.Server {
 	return &http.Server{
 		Handler:           handler,
 		Protocols:         ServerProtocols(),
+		MaxHeaderBytes:    peerhttp.MaxHeaderBytes,
 		ReadHeaderTimeout: cfg.HeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		HTTP2: &http.HTTP2Config{
@@ -130,8 +135,9 @@ func PreserveHTTP2Scheme(srv *http.Server) error {
 			ctx = bc.BaseContext()
 		}
 		h2s.ServeConn(c, &http2.ServeConnOpts{
-			Context: ctx,
-			Handler: h2SchemeHandler{next: h},
+			Context:    ctx,
+			Handler:    h2SchemeHandler{next: h},
+			BaseConfig: hs,
 		})
 	}
 	return nil
@@ -391,7 +397,7 @@ func (g *Group) logAuthTimeout(c *trackedConn, d time.Duration) {
 		Client:   client,
 		Duration: d,
 		Route:    g.opts.Route,
-		Err:      fmt.Errorf("closed: no accepted request within %s", d),
+		Err:      logging.NewEvent(logging.KindAuthTimeout, d.String(), fmt.Sprintf("closed: no accepted request within %s", d)),
 	})
 }
 

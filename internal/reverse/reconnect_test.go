@@ -6,12 +6,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"http-proxy/internal/logging"
+	"http-proxy/internal/logging/logtest"
 )
 
 // tunnelHandler accepts every CONNECT and holds the stream open.
@@ -23,13 +25,37 @@ var tunnelHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request
 
 func testLogger(t *testing.T) (*logging.Logger, *safeBuffer) {
 	t.Helper()
+	l, out, _ := testLoggerClock(t)
+	return l, out
+}
+
+// testLoggerClock is testLogger with a clock that only moves when the test
+// advances it, which ends the windows of the aggregated log lines.
+func testLoggerClock(t *testing.T) (*logging.Logger, *safeBuffer, *logtest.Clock) {
+	t.Helper()
 	out := new(safeBuffer)
-	l, err := logging.Open(logging.Config{Level: slog.LevelDebug, Access: logging.AccessConfig{Enabled: true}}, out)
+	clock := logtest.NewClock(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))
+	l, err := logging.OpenWithClock(logging.Config{Level: slog.LevelDebug, Access: logging.AccessConfig{Enabled: true}}, out, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	return l, out
+	return l, out, clock
+}
+
+// advanceUntilLogged moves the clock of a logger forward, a window at a time
+// and with time for the events to repeat in between, until out has want, so
+// that the summaries of the counted events are written.
+func advanceUntilLogged(t *testing.T, clock *logtest.Clock, out *safeBuffer, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(out.String(), want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("log lacks %q:\n%s", want, out)
+		}
+		time.Sleep(200 * time.Millisecond)
+		clock.Advance(time.Minute)
+	}
 }
 
 func waitForLog(t *testing.T, out *safeBuffer, want string, count int) {
@@ -80,7 +106,7 @@ func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	var serverPassword, agentPassword atomic.Value
 	serverPassword.Store("secret")
 	agentPassword.Store("secret")
-	serverLog, serverOut := testLogger(t)
+	serverLog, serverOut, serverClock := testLoggerClock(t)
 	agentLog, agentOut := testLogger(t)
 	s, ts, roots := registrationServer(t, &serverPassword, serverLog)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -104,7 +130,12 @@ func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	waitForLog(t, serverOut, `[info] disconnecting agent "agent" from `, 1)
 	waitForLog(t, serverOut, ": credentials changed\n", 1)
 	// The agent is not told to exit. It keeps trying with the credentials it has.
-	waitForLog(t, serverOut, `route=(agent) error="authentication failed as \"agent\""`, 2)
+	// The agent fails again and again, which the log counts.
+	waitForLog(t, serverOut, `route=(agent) error="authentication failed as \"agent\""`, 1)
+	advanceUntilLogged(t, serverClock, serverOut, `route=(agent) error="authentication failed as \"agent\"" (`)
+	if !regexp.MustCompile(`401 route=\(agent\) error="authentication failed as \\"agent\\"" \(\d+ more events happened\)`).MatchString(serverOut.String()) {
+		t.Errorf("no summary of the failed logins:\n%s", serverOut)
+	}
 	if strings.Contains(serverOut.String(), "[warn]") {
 		t.Errorf("failed agent auth warned in main log:\n%s", serverOut)
 	}

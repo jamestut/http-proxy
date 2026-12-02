@@ -9,11 +9,11 @@ import (
 	"errors"
 	"io"
 	"log"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +23,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/deadline"
-	"http-proxy/internal/logging"
+	"http-proxy/internal/logging/logtest"
 )
 
 func TestRegistrationStreamsReplacementAndRemoval(t *testing.T) {
@@ -453,11 +453,7 @@ func TestRunLogsConnectionFailures(t *testing.T) {
 	}
 	address := "https://" + ln.Addr().String()
 	ln.Close()
-	var logs safeBuffer
-	logger, err := logging.Open(logging.Config{Level: slog.LevelInfo}, &logs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger, logs, clock := testLoggerClock(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	if err := Run(ctx, func() ClientOptions {
@@ -465,9 +461,23 @@ func TestRunLogsConnectionFailures(t *testing.T) {
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Run error = %v", err)
 	}
-	want := "[warn] connection to " + address + " failed: "
-	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms\n") {
-		t.Fatalf("logs = %q, want repeated %q", got, want)
+	checkRetryWarnings(t, logs, clock, "connection to "+address+" failed: ")
+}
+
+// checkRetryWarnings checks that a client that retried many times within a
+// minute logged its failure once, in full, and then once more, as a count, when
+// the minute ended. The prefix starts the message of the warning.
+func checkRetryWarnings(t *testing.T, logs *safeBuffer, clock *logtest.Clock, prefix string) {
+	t.Helper()
+	first := regexp.MustCompile(`(?m)^\S+ \[warn\] ` + regexp.QuoteMeta(prefix) + `.*; retrying in 20ms$`)
+	if got := logs.String(); len(first.FindAllString(got, -1)) != 1 {
+		t.Fatalf("logs = %q, want one warning that starts with %q", got, prefix)
+	}
+	clock.Advance(time.Minute)
+	summary := regexp.MustCompile(`(?m)^\S+ \[warn\] ` + regexp.QuoteMeta(prefix) + `[^;]* \((\d+) more events happened\)$`)
+	m := summary.FindStringSubmatch(logs.String())
+	if m == nil || m[1] == "0" {
+		t.Fatalf("logs = %q, want a summary of the later warnings", logs.String())
 	}
 }
 
@@ -784,12 +794,7 @@ func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
 		t.Fatalf("runOnce = (%v, %v, %v), want (false, false, non-nil error)", connected, stopped, err)
 	}
 
-	var logs safeBuffer
-	logger, err := logging.Open(logging.Config{Level: slog.LevelInfo}, &logs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer logger.Close()
+	logger, logs, clock := testLoggerClock(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
 	defer cancel()
@@ -805,10 +810,7 @@ func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Run error = %v, want context.DeadlineExceeded", err)
 	}
-	want := "[warn] connection to " + address + " failed: "
-	if got := logs.String(); strings.Count(got, want) < 2 || !strings.Contains(got, "; retrying in 20ms\n") {
-		t.Fatalf("logs = %q, want repeated %q", got, want)
-	}
+	checkRetryWarnings(t, logs, clock, "connection to "+address+" failed: ")
 }
 
 func TestHTTP1RequestToH2CServerRejected(t *testing.T) {

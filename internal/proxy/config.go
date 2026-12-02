@@ -365,6 +365,12 @@ func validateIdentifier(field, value, allowedDesc string, maxLen int, allow func
 	return nil
 }
 
+// ValidUsername reports whether name has the format that ValidateCredential
+// requires of a username.
+func ValidUsername(name string) bool {
+	return validateIdentifier("", name, "", maxUsernameLength, isLowerAlnum) == nil
+}
+
 func validateUpstreamName(field, name string) error {
 	return validateIdentifier(field, name, "lowercase ASCII letters, digits, and hyphens", maxUpstreamNameLength, func(c rune) bool {
 		return isLowerAlnum(c) || c == '-'

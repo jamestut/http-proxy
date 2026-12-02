@@ -11,6 +11,7 @@ import (
 
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/deadline"
+	"http-proxy/internal/peerhttp"
 )
 
 // upstreamPool holds the connection to one upstream proxy for one
@@ -286,9 +287,10 @@ func upstreamTransport(cfg *Config, plain bool) *http2.Transport {
 		ping.PingTimeout = advanced.DefaultPingTimeout
 	}
 	return &http2.Transport{
-		AllowHTTP:       plain,
-		IdleConnTimeout: 30 * time.Second,
-		ReadIdleTimeout: ping.PingIdle,
-		PingTimeout:     ping.PingTimeout,
+		AllowHTTP:         plain,
+		IdleConnTimeout:   30 * time.Second,
+		ReadIdleTimeout:   ping.PingIdle,
+		PingTimeout:       ping.PingTimeout,
+		MaxHeaderListSize: peerhttp.MaxHeaderBytes,
 	}
 }

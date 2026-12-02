@@ -30,7 +30,16 @@ The program looks at the host in the request, which is a CONNECT target or the h
 
 The Linux release binaries use Go's own DNS resolver instead of the system resolver, because [`build.sh`](../build.sh) builds them without cgo. It can behave differently from the system resolver on some networks. This matters on Linux for every name with a `null` route, because the program resolves those names itself. When traffic goes through an agent, the agent routes it with its own rules, so the agent resolves the names that its own rules route locally.
 
-Scoped IPv6 destinations, such as `fe80::1%eth0`, are not supported. The program answers them with `400`.
+## Destination rules
+
+The program checks the destination of a request before it looks anything up or routes it. A request that fails a check gets a `400` response, and the [access log](logging.md#access-log) has `error="invalid destination: <reason>"`. The rules apply to every destination, whatever route it would take.
+
+- A CONNECT request must target `host:port`. A plain HTTP request without a port uses port 80. The port is a number from 1 to 65535. The reasons are `CONNECT requires host:port`, `invalid authority` for any `host:port` that cannot be read, and `invalid port`.
+- An IP address is not checked further, except that a scoped IPv6 address, such as `fe80::1%eth0`, is not supported (`scoped IPv6 destinations are not supported`).
+- A host name must be written in ASCII. For an internationalized name, the client must send its punycode form, such as `xn--bcher-kva.example`. The program does not convert it (`host name must be ASCII; use its punycode form (xn--...)`).
+- A host name is at most 253 bytes, not counting a trailing dot (`host name is longer than 253 bytes`).
+- A host name has no empty label, so `a..example` and `.example` are not valid (`host name has an empty label`). A label is at most 63 bytes (`host name has a label longer than 63 bytes`).
+- A host name has only letters, digits, `-`, `_`, and `.` (`host name contains a character other than letters, digits, "-", "_", or "."`).
 
 ## Upstreams
 

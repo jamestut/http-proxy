@@ -16,6 +16,26 @@
 //
 //	2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 open route=office
 //
+// What a peer controls is capped, so that no line can be made very long:
+// when the escaped text of a field does not fit, its middle is replaced by a
+// marker that says how many bytes of the original were dropped, such as
+//
+//	"GET http://example.com/aaaa[...100000 bytes omitted...]aaaa HTTP/1.1"
+//
+// The request field is limited to 2048 bytes, error= to 1024, the client and
+// user to 256, and the message of a main log line to 4096, all counted after
+// escaping.
+//
+// Failures of unauthenticated peers and connections that can repeat at a high
+// rate, such as requests without credentials, are aggregated, see Event. The
+// first one in each 10 second window is written in full, the others are
+// counted, and a summary line follows when the window ends:
+//
+//	2026-11-28T10:15:10.000+07:00 203.0.113.9 - - 407 route=(undef) error="no credentials" (4211 more events happened)
+//
+// The same goes for the main log lines that the standard library repeats, and,
+// in windows of a minute, for WarnAggregated.
+//
 // The level and whether the access log is enabled can change on reload.
 // Where the logs are written cannot, but reloading reopens the files so that
 // log rotation works.
@@ -35,6 +55,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"http-proxy/internal/configfile"
 )
@@ -49,6 +70,17 @@ type Logger struct {
 	main   *output
 	acc    *output
 	slog   *slog.Logger
+	clock  Clock
+
+	// accessAgg aggregates the access log lines of unauthenticated peers, see
+	// Event, noisyAgg the main log lines of the standard library, acceptAgg
+	// the failures to accept connections, and retryAgg the warnings of
+	// WarnAggregated. Each has its own limit on keys, so that a flood of one
+	// cannot push the others into their overflow buckets.
+	accessAgg *aggregator[accessKey]
+	noisyAgg  *aggregator[mainKey]
+	acceptAgg *aggregator[mainKey]
+	retryAgg  *aggregator[mainKey]
 
 	mu     sync.Mutex // serializes Reload and Close, and guards cfg and closed
 	cfg    Config
@@ -57,14 +89,25 @@ type Logger struct {
 
 // Open opens the logs described by cfg. Output without a file goes to stderr.
 func Open(cfg Config, stderr io.Writer) (*Logger, error) {
+	return OpenWithClock(cfg, stderr, realClock{})
+}
+
+// OpenWithClock is like Open, but takes the time of the windows of aggregation
+// from clock. Tests use it to end a window without waiting for it.
+func OpenWithClock(cfg Config, stderr io.Writer, clock Clock) (*Logger, error) {
 	mainFile, accessFile, err := openFiles(cfg)
 	if err != nil {
 		return nil, err
 	}
-	l := &Logger{cfg: cfg, main: newOutput(stderr, mainFile), acc: newOutput(stderr, accessFile)}
+	l := &Logger{cfg: cfg, main: newOutput(stderr, mainFile), acc: newOutput(stderr, accessFile), clock: clock}
 	l.level.Set(cfg.Level)
 	l.access.Store(cfg.Access.Enabled)
 	l.slog = slog.New(&handler{out: l.main, level: &l.level})
+	foldMain := func(k mainKey) mainKey { return mainKey{level: k.level, text: otherMessages} }
+	l.accessAgg = newAggregator(clock, accessWindow, foldAccessKey, cloneAccessKey, l.writeAccessSummary)
+	l.noisyAgg = newAggregator(clock, accessWindow, foldMain, cloneMainKey, l.writeMainSummary)
+	l.acceptAgg = newAggregator(clock, accessWindow, foldMain, cloneMainKey, l.writeMainSummary)
+	l.retryAgg = newAggregator(clock, retryWindow, foldMain, cloneMainKey, l.writeMainSummary)
 	return l, nil
 }
 
@@ -99,13 +142,20 @@ func (l *Logger) Reload(cfg Config) error {
 	return nil
 }
 
-// Close closes the log files. Later messages are discarded.
+// Close writes the summaries of the repeated events that are still counted,
+// and closes the log files. Later messages are discarded.
 func (l *Logger) Close() error {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.closed {
+		l.accessAgg.close()
+		l.noisyAgg.close()
+		l.acceptAgg.close()
+		l.retryAgg.close()
+	}
 	l.closed = true
 	return errors.Join(l.main.close(), l.acc.close())
 }
@@ -165,7 +215,8 @@ func (l *Logger) ErrorLogFor(route string) *log.Logger {
 // Standard library and library messages are mostly noise from clients, such
 // as TLS handshake failures, so they are logged at the debug level. The
 // exceptions are a panic in a handler and a failure to accept connections,
-// which are logged at the error level.
+// which are logged at the error level. A message that repeats within a few
+// seconds is written once, followed by a summary of how often it happened.
 func (l *Logger) RedirectStdlib() (restore func()) {
 	if l == nil {
 		return func() {}
@@ -179,6 +230,69 @@ func (l *Logger) RedirectStdlib() (restore func()) {
 	}
 }
 
+// WarnAggregated logs a warning that a program repeats for as long as a
+// failure lasts, such as a client that retries a connection. msg says what
+// failed, and suffix what happens next, such as "; retrying in 5s". key
+// tells the failures apart: it is msg, but without what differs between
+// repeats of the same failure, such as the local port of a connection. Within
+// a minute, the first warning with a key is written in full, as msg followed
+// by suffix, and the others are only counted. A summary, which is key followed
+// by " (N more events happened)", is written when the minute ends.
+func (l *Logger) WarnAggregated(key, msg, suffix string) {
+	if l == nil {
+		return
+	}
+	l.logRepeated(l.retryAgg, slog.LevelWarn, key, msg+suffix, maxRetryKey)
+}
+
+// logRepeated logs msg, which is the first line of the events that key stands
+// for in the window of agg, and counts the events that follow in the window.
+// The key is cut to keyCap bytes.
+func (l *Logger) logRepeated(agg *aggregator[mainKey], level slog.Level, key, msg string, keyCap int) {
+	if l == nil || level < l.level.Level() {
+		return
+	}
+	if len(key) > keyCap {
+		key = cutAtRune(key, keyCap)
+	}
+	agg.event(mainKey{level: level, text: key}, func() {
+		l.slog.Log(context.Background(), level, msg)
+	})
+}
+
+// cutAtRune returns the first n bytes of s, or fewer so that the last UTF-8
+// encoded rune is whole.
+func cutAtRune(s string, n int) string {
+	// A rune has at most UTFMax bytes, so that is as far back as the start of
+	// one can be. Bytes that are not part of a rune are cut where they are.
+	for i := 0; i < utf8.UTFMax-1 && n > 0 && !utf8.RuneStart(s[n]); i++ {
+		n--
+	}
+	return s[:n]
+}
+
+// summaryCount is what a summary says about how many events it counts.
+func summaryCount(n int, overflow bool) string {
+	more := " more"
+	if overflow {
+		more = ""
+	}
+	if n == 1 {
+		return " (1" + more + " event happened)"
+	}
+	return " (" + strconv.Itoa(n) + more + " events happened)"
+}
+
+// writeMainSummary writes the summary of the events of a window in the main log.
+func (l *Logger) writeMainSummary(k mainKey, n int, overflow bool) {
+	ctx := context.Background()
+	if !l.slog.Enabled(ctx, k.level) {
+		return
+	}
+	r := slog.NewRecord(l.clock.Now(), k.level, k.text+summaryCount(n, overflow), 0)
+	_ = l.slog.Handler().Handle(ctx, r)
+}
+
 // serverErrorWriter routes http.Server.ErrorLog lines: accept errors and
 // handler panics go to the main log at error, and connection errors go to the
 // access log.
@@ -189,31 +303,56 @@ type serverErrorWriter struct {
 
 func (w serverErrorWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimSuffix(string(p), "\n")
-	if stdlibLevel(msg) == slog.LevelError {
+	switch {
+	case isPanic(msg):
 		w.l.logf(slog.LevelError, "%s", msg)
-		return len(p), nil
+	case isAcceptError(msg):
+		w.l.logAcceptError(msg)
+	case w.l.AccessEnabled():
+		client, errMsg, kind := parseServerError(msg)
+		w.l.Access(AccessRecord{
+			Client: client,
+			Route:  w.route,
+			Err:    NewEvent(kind, "", errMsg),
+		})
 	}
-	client, errMsg := parseServerError(msg)
-	w.l.Access(AccessRecord{
-		Client: client,
-		Route:  w.route,
-		Err:    errors.New(errMsg),
-	})
 	return len(p), nil
 }
 
-func parseServerError(msg string) (client, errMsg string) {
+// logAcceptError logs a failure to accept connections, which net/http repeats
+// as often as every few milliseconds while it lasts. Failures that differ only
+// in the delay before the next attempt are the same event.
+func (l *Logger) logAcceptError(msg string) {
+	key := msg
+	if i := strings.LastIndex(msg, "; retrying in "); i >= 0 {
+		key = msg[:i]
+	}
+	l.logRepeated(l.acceptAgg, slog.LevelError, key, msg, maxStdlibKey)
+}
+
+func parseServerError(msg string) (client, errMsg string, kind Kind) {
 	if rest, ok := strings.CutPrefix(msg, "http: TLS handshake error from "); ok {
 		if addr, reason, ok := strings.Cut(rest, ": "); ok {
-			return addr, "TLS handshake error: " + reason
+			return addr, "TLS handshake error: " + reason, KindTLSHandshake
 		}
 	}
 	if rest, ok := strings.CutPrefix(msg, "http2: server: error reading preface from client "); ok {
 		if addr, reason, ok := strings.Cut(rest, ": "); ok {
-			return addr, "HTTP/2 preface error: " + reason
+			return addr, "HTTP/2 preface error: " + reason, KindHTTP2Preface
 		}
 	}
-	return "", msg
+	if rest, ok := strings.CutPrefix(msg, "http2: server connection error from "); ok {
+		if addr, reason, ok := strings.Cut(rest, ": "); ok {
+			return addr, "http2: server connection error: " + reason, KindHTTP2ConnError
+		}
+	}
+	if addr, ok := strings.CutPrefix(msg, "timeout waiting for SETTINGS frames from "); ok {
+		return addr, "timeout waiting for SETTINGS frames", KindSettingsTimeout
+	}
+	if strings.HasPrefix(msg, "http2: received GOAWAY") {
+		return "", msg, KindGoAway
+	}
+	return "", msg, KindConnError
 }
 
 // stdlibWriter receives the lines of a standard logger.
@@ -221,13 +360,35 @@ type stdlibWriter struct{ l *Logger }
 
 func (w stdlibWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimSuffix(string(p), "\n")
-	w.l.logf(stdlibLevel(msg), "%s", msg)
+	switch {
+	case isPanic(msg):
+		w.l.logf(slog.LevelError, "%s", msg)
+	case isAcceptError(msg):
+		w.l.logAcceptError(msg)
+	default:
+		w.l.logRepeated(w.l.noisyAgg, slog.LevelDebug, msg, msg, maxStdlibKey)
+	}
 	return len(p), nil
 }
 
-// stdlibLevel classifies a message from the standard library by its text.
+// The standard library starts the lines about a panic and about a failure to
+// accept with these.
+const (
+	panicPrefix       = "http: panic serving "
+	http2PanicPrefix  = "http2: panic serving "
+	acceptErrorPrefix = "http: Accept error"
+)
+
+func isPanic(msg string) bool {
+	return strings.HasPrefix(msg, panicPrefix) || strings.HasPrefix(msg, http2PanicPrefix)
+}
+
+func isAcceptError(msg string) bool { return strings.HasPrefix(msg, acceptErrorPrefix) }
+
+// stdlibLevel classifies a message from the standard library by how it starts,
+// so that text from a peer inside a message cannot raise its level.
 func stdlibLevel(msg string) slog.Level {
-	if strings.Contains(msg, " panic serving ") || strings.HasPrefix(msg, "http: Accept error") {
+	if isPanic(msg) || isAcceptError(msg) {
 		return slog.LevelError
 	}
 	return slog.LevelDebug
@@ -249,16 +410,24 @@ type AccessRecord struct {
 	Duration       time.Duration
 	// Route is "(direct)" or the name of the upstream, empty if undefined.
 	Route string
-	// Err is why the request failed, if it did.
+	// Err is why the request failed, if it did. If it is an Event, the line is
+	// aggregated with those of the same event.
 	Err error
 }
 
 // Access writes the access log line of a finished request if the access log
-// is enabled.
+// is enabled. If r.Err is an Event, the line is aggregated, see Event.
 func (l *Logger) Access(r AccessRecord) {
-	if l.AccessEnabled() {
-		l.writeAccess(r)
+	if !l.AccessEnabled() {
+		return
 	}
+	var ev *Event
+	if r.Err != nil && errors.As(r.Err, &ev) && ev.Kind != kindNone {
+		key := accessKey{client: clientPrefix(r.Client), route: r.Route, kind: ev.Kind, status: r.Status, detail: ev.Detail}
+		l.accessAgg.event(key, func() { l.writeAccess(r) })
+		return
+	}
+	l.writeAccess(r)
 }
 
 // AccessAfterOpen writes the access log line of a finished request whose open
@@ -279,8 +448,42 @@ func (l *Logger) writeAccess(r AccessRecord) {
 	b = append(b, routeLabel(r.Route)...)
 	if r.Err != nil {
 		b = append(b, " error="...)
-		b = strconv.AppendQuoteToASCII(b, r.Err.Error())
+		b = appendQuoted(b, r.Err.Error(), maxErrorField)
 	}
+	b = append(b, '\n')
+	_, _ = l.acc.Write(b)
+}
+
+// writeAccessSummary writes the summary of the events of a window in the access
+// log, even if a reload has disabled the access log since they were counted, so
+// that no count is lost. It has no sent, received, or duration, and a dash for what differs
+// between the events.
+func (l *Logger) writeAccessSummary(k accessKey, n int, overflow bool) {
+	b := l.clock.Now().AppendFormat(nil, timeFormat)
+	b = append(b, ' ')
+	switch {
+	case overflow:
+		b = append(b, "(other clients)"...)
+	case k.client.IsValid():
+		if k.client.Addr().Is4() {
+			b = append(b, k.client.Addr().String()...)
+		} else {
+			b = append(b, k.client.String()...)
+		}
+	default:
+		b = append(b, '-')
+	}
+	b = append(b, " - - "...)
+	if k.status == 0 {
+		b = append(b, '-')
+	} else {
+		b = strconv.AppendInt(b, int64(k.status), 10)
+	}
+	b = append(b, " route="...)
+	b = append(b, routeLabel(k.route)...)
+	b = append(b, " error="...)
+	b = appendQuoted(b, k.kind.text(k.detail), maxErrorField)
+	b = append(b, summaryCount(n, overflow)...)
 	b = append(b, '\n')
 	_, _ = l.acc.Write(b)
 }
@@ -313,16 +516,17 @@ func RequestLine(r *http.Request) string {
 	return r.Method + " " + target + " " + r.Proto
 }
 
-// appendFields appends the client, user, request line, and status.
+// appendFields appends the client, user, request line, and status. The text
+// that a peer controls is escaped and capped, see appendCapped.
 func (r AccessRecord) appendFields(b []byte) []byte {
-	b = append(b, dash(r.Client)...)
+	b = appendOrDash(b, r.Client)
 	b = append(b, ' ')
-	b = append(b, dash(r.User)...)
+	b = appendOrDash(b, r.User)
 	b = append(b, ' ')
 	if r.Request == "" {
 		b = append(b, '-')
 	} else {
-		b = strconv.AppendQuoteToASCII(b, r.Request)
+		b = appendQuoted(b, r.Request, maxRequestField)
 	}
 	b = append(b, ' ')
 	if r.Status == 0 {
@@ -331,11 +535,11 @@ func (r AccessRecord) appendFields(b []byte) []byte {
 	return strconv.AppendInt(b, int64(r.Status), 10)
 }
 
-func dash(s string) string {
+func appendOrDash(b []byte, s string) []byte {
 	if s == "" {
-		return "-"
+		return append(b, '-')
 	}
-	return s
+	return appendField(b, s)
 }
 
 func routeLabel(s string) string {
@@ -491,24 +695,4 @@ func appendAttr(b []byte, group string, a slog.Attr) []byte {
 		return strconv.AppendQuoteToASCII(b, text)
 	}
 	return append(b, text...)
-}
-
-// appendText appends a message on a single line. Control characters, which
-// could otherwise forge log lines, are escaped.
-func appendText(b []byte, s string) []byte {
-	for _, r := range s {
-		switch {
-		case r == '\n':
-			b = append(b, `\n`...)
-		case r == '\r':
-			b = append(b, `\r`...)
-		case r == '\t':
-			b = append(b, `\t`...)
-		case r < ' ' || r == 0x7f:
-			b = fmt.Appendf(b, `\x%02x`, r)
-		default:
-			b = append(b, string(r)...)
-		}
-	}
-	return b
 }

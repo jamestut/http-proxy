@@ -1,7 +1,6 @@
 package reverse
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +24,8 @@ import (
 	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
+	"http-proxy/internal/peerhttp"
+	"http-proxy/internal/proxy"
 )
 
 const stopPath = "/_reverse/terminate"
@@ -124,13 +126,16 @@ func rejectAccess(log *logging.Logger, w http.ResponseWriter, r *http.Request, r
 
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor != 2 || r.Method != http.MethodPost {
-		rejectAccess(s.log, w, r, agentRoute, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported, true, nil)
+		rejectAccess(s.log, w, r, agentRoute, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported, true, logging.NewEvent(logging.KindHTTP2Required, "", "HTTP/2 POST required"))
 		return
 	}
-	user, pass, ok := r.BasicAuth()
-	if !ok || s.auth == nil {
+	user, pass, err := proxy.ParseBasic(r.Header.Get("Authorization"))
+	if err == nil && s.auth == nil {
+		err = proxy.ErrNoCredentials
+	}
+	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, errors.New("no credentials"))
+		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, err)
 		return
 	}
 	s.replace.Lock()
@@ -138,7 +143,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok || name == "" {
 		s.replace.Unlock()
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, fmt.Errorf("authentication failed as %q", user))
+		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, proxy.AuthFailed(user))
 		return
 	}
 	listen.MarkAccepted(r.Context())
@@ -430,7 +435,7 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 		if resp.Header.Get(limitHeader) == limitMaxTunnels {
 			return nil, fmt.Errorf("reverse agent %q refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels", name)
 		}
-		return nil, fmt.Errorf("reverse CONNECT: %s", resp.Status)
+		return nil, fmt.Errorf("reverse CONNECT: %s", peerhttp.Status(resp.StatusCode))
 	}
 	return &streamConn{reader: resp.Body, writer: pw, cancel: cancel, release: release}, nil
 }
@@ -526,11 +531,15 @@ func Run(ctx context.Context, options func() ClientOptions) error {
 		if delay <= 0 {
 			delay = time.Second
 		}
+		// The same failure repeats for as long as it lasts, so the log keeps
+		// the first warning and counts the others.
+		what, next := "failed", fmt.Sprintf("; retrying in %s", delay)
 		if connected {
-			opts.Log.Warnf("connection to %s lost: %v; reconnecting in %s", opts.Address, err, delay)
-		} else {
-			opts.Log.Warnf("connection to %s failed: %v; retrying in %s", opts.Address, err, delay)
+			what, next = "lost", fmt.Sprintf("; reconnecting in %s", delay)
 		}
+		opts.Log.WarnAggregated(
+			fmt.Sprintf("connection to %s %s: %s", opts.Address, what, errorKey(err)),
+			fmt.Sprintf("connection to %s %s: %v", opts.Address, what, err), next)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -542,6 +551,18 @@ func Run(ctx context.Context, options func() ClientOptions) error {
 		case <-timer.C:
 		}
 	}
+}
+
+// errorKey returns the text of err without the local address of a network
+// error, such as "read tcp 10.0.0.2:51234->10.0.0.9:8443: ...". The port is
+// new for every connection, so failures that differ only in it are the same.
+func errorKey(err error) string {
+	text := err.Error()
+	var op *net.OpError
+	if errors.As(err, &op) && op.Source != nil {
+		text = strings.Replace(text, op.Source.String()+"->", "", 1)
+	}
+	return text
 }
 
 // runAttempt runs one connection, ending it when opts.Change is triggered.
@@ -645,11 +666,11 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		resp.Body.Close()
-		return false, false, fmt.Errorf("the reverse proxy rejected the credentials for %q (%s)", opts.Username, resp.Status)
+		return false, false, fmt.Errorf("the reverse proxy rejected the credentials for %q (%s)", opts.Username, peerhttp.Status(resp.StatusCode))
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return false, false, fmt.Errorf("registration failed: %s", resp.Status)
+		return false, false, fmt.Errorf("registration failed: %s", peerhttp.Status(resp.StatusCode))
 	}
 	opts.Log.Infof("connected to %s as %q", opts.Address, opts.Username)
 	c := newCarrier(resp.Body, pw)
@@ -699,7 +720,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			MaxConcurrentStreams:         uint32(link.MaxTunnels) + 1,
 			MaxUploadBufferPerStream:     int32(link.StreamWindow()),
 			MaxUploadBufferPerConnection: int32(link.ConnWindow()),
-		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})
+		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog(), MaxHeaderBytes: peerhttp.MaxHeaderBytes}})
 		// ServeConn returns without waiting for the handlers, which end
 		// because the link is closed.
 		if w, ok := opts.Handler.(interface {
@@ -760,7 +781,14 @@ func clientConnWindow(total int) int {
 // windows. The returned transport does not dial: callers use NewClientConn
 // with a connection of their own.
 func linkTransport(conf *http.HTTP2Config) (*http2.Transport, error) {
-	return http2.ConfigureTransports(&http.Transport{HTTP2: conf})
+	tr, err := http2.ConfigureTransports(&http.Transport{HTTP2: conf})
+	if err != nil {
+		return nil, err
+	}
+	// The transport has no MaxResponseHeaderBytes, which would take
+	// precedence over this field.
+	tr.MaxHeaderListSize = peerhttp.MaxHeaderBytes
+	return tr, nil
 }
 
 // TuneAgentServer sets the HTTP/2 receive windows of the server that agents
@@ -818,14 +846,16 @@ func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, use
 		if err = req.Write(c); err != nil {
 			return fail(err)
 		}
-		br := bufio.NewReader(c)
-		resp, e := http.ReadResponse(br, req)
+		resp, br, e := peerhttp.ReadConnectResponse(c, req)
 		if e != nil {
+			if errors.Is(e, peerhttp.ErrHeadersTooLarge) || errors.Is(e, peerhttp.ErrMalformedResponse) {
+				e = fmt.Errorf("proxy CONNECT: %w", e)
+			}
 			return fail(e)
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return fail(fmt.Errorf("proxy CONNECT: %s", resp.Status))
+			return fail(fmt.Errorf("proxy CONNECT: %s", peerhttp.Status(resp.StatusCode)))
 		}
 		if br.Buffered() != 0 {
 			return fail(errors.New("unexpected buffered proxy data"))

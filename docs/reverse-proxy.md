@@ -89,7 +89,11 @@ When the agent cannot connect, it logs a warning and tries again after `agent.re
 connection to https://proxy.example.net:8443 failed: <reason>; retrying in 5s
 ```
 
-If a connection that worked is lost, the warning says `lost` instead of `failed`, and `reconnecting` instead of `retrying`. The reason after `failed:` tells you what to fix:
+If a connection that worked is lost, the warning says `lost` instead of `failed`, and `reconnecting` instead of `retrying`.
+
+The agent writes the first warning of a failure at once. The same warning within a minute is counted instead, and the end of the minute has a summary such as `connection to https://proxy.example.net:8443 failed: <reason> (11 more events happened)`. A different reason is written in full. The local address and port of a network error, which differ for every attempt, are not part of the summary: `read tcp 10.0.0.2:51234->10.0.0.9:8443: i/o timeout` in the first warning is `read tcp 10.0.0.9:8443: i/o timeout` in the summary. See [Repeated events](logging.md#repeated-events).
+
+The reason after `failed:` tells you what to fix. A status in a reason is the code and its standard text, such as `407 Proxy Authentication Required`, whatever text the other side sent.
 
 | Reason | Cause | What to do |
 | --- | --- | --- |
@@ -97,6 +101,8 @@ If a connection that worked is lost, the warning says `lost` instead of `failed`
 | `tls: failed to verify certificate: x509: ...` | The agent does not trust the certificate, the host in `agent.address` is not in it, or it has expired. The text after `x509:` says which, such as `certificate signed by unknown authority`, `certificate is valid for proxy.example.net, not proxy.other.net` for a host name, or `cannot validate certificate for 10.0.0.5 because it doesn't contain any IP SANs` for an IP address that a certificate for names lacks. On macOS it can be a system status code, such as `OSStatus -26276`. | For a self-signed certificate or a private CA, set `agent.ca` to its file. Use a host in `agent.address` that is in the certificate. Make a new certificate if it has expired. |
 | `the reverse proxy rejected the credentials for "<user>" (401 Unauthorized)` | `agent.auth` does not match the `auth` of any upstream. The reverse proxy records the failed `401` attempt in its [access log](logging.md#access-log) with `route=(agent)`. | Make `agent.auth` identical to the `auth` of the upstream, including after you change the credentials on the reverse proxy. |
 | `proxy CONNECT: 407 Proxy Authentication Required` | The proxy in `agent.connect_proxy` refused the agent. Another status means that the proxy refused for another reason. | Check `host` and `auth` of `agent.connect_proxy`. |
+| `proxy CONNECT: response headers larger than 64 KiB` | The proxy in `agent.connect_proxy` answered the CONNECT request with a status line and headers that are larger than 64 KiB. The agent accepts no more. | Check that `agent.connect_proxy` is an HTTP proxy. |
+| `proxy CONNECT: malformed HTTP response` | The proxy in `agent.connect_proxy` answered the CONNECT request with something that is not HTTP. | Check that `agent.connect_proxy` is an HTTP proxy. |
 | `server did not negotiate HTTP/2` or `registration failed: <status>` | Something answers at the address, but it is not the agent listener of a reverse proxy. | Check that `agent.address` is an address from `agent_listener.listen`. |
 
 A connection that was lost after it worked, with a reason such as `connection closed`, can also be a reload on the reverse proxy that removed the listen address, or changed the credentials. The agent reconnects by itself.

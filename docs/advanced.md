@@ -28,6 +28,14 @@ A client that connects but never authenticates must not be able to hold a connec
 
 A client without valid credentials can therefore hold a connection for at most `auth_timeout`.
 
+## Header size
+
+The programs read at most 64 KiB of headers from a peer, and the limit has no setting. It protects the memory of the program from a peer that sends headers without end.
+
+- A request from a client or an agent may have at most 64 KiB of request line and headers. An HTTP/1.1 request that has more is answered with `431 Request Header Fields Too Large`. A program that listens for HTTP/2 announces the limit as the largest header list, so a client that follows it does not send more.
+- The reply of an upstream proxy to a CONNECT request, and the reply of the proxy in `agent.connect_proxy`, may have at most 64 KiB of status line and headers. A larger reply fails the request with `upstream CONNECT failed: response headers larger than 64 KiB`, or the agent connection with `proxy CONNECT: response headers larger than 64 KiB`. A reply that is not valid HTTP fails in the same way, with `upstream CONNECT failed: malformed HTTP response` or `proxy CONNECT: malformed HTTP response`. These never have what the peer sent. See [Agent connection failures](reverse-proxy.md#agent-connection-failures). The HTTP/2 connections to upstream proxies and the agent link have the same limit on what they receive.
+- The logs never repeat the reason text that a peer put in a status line. A status is the code with its standard text, such as `502 Bad Gateway` in `upstream CONNECT failed: 502 Bad Gateway`.
+
 ## Idle connections
 
 `idle_timeout` closes a connection that has no request in progress and waits for the next one. It only counts time with no request in progress. A CONNECT tunnel, such as `ssh`, `nc`, or `telnet` through the proxy, is not idle, and neither is a response that streams for a long time, such as server-sent events or a long poll. `idle_timeout` never closes them, however quiet they are.

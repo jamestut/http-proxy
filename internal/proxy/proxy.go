@@ -24,6 +24,7 @@ import (
 	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
+	"http-proxy/internal/peerhttp"
 )
 
 // proxyHandler holds upstream HTTP/2 connections for the currently active snapshot.
@@ -282,27 +283,62 @@ func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, error) {
 	if auth == nil {
 		return "", nil
 	}
-	header := r.Header.Get("Proxy-Authorization")
-	scheme, encoded, found := strings.Cut(header, " ")
-	if !found || !strings.EqualFold(scheme, "Basic") {
-		return "", errors.New("no credentials")
-	}
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	username, password, err := ParseBasic(r.Header.Get("Proxy-Authorization"))
 	if err != nil {
-		return "", errors.New("invalid credentials")
-	}
-	username, password, ok := strings.Cut(string(decoded), ":")
-	if !ok {
-		return "", errors.New("invalid credentials")
+		return "", err
 	}
 	valid := 0
 	for _, cred := range auth.Credentials {
 		valid |= subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username)) & subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password))
 	}
 	if valid != 1 {
-		return "", fmt.Errorf("authentication failed as %q", username)
+		return "", AuthFailed(username)
 	}
 	return username, nil
+}
+
+// ParseBasic parses the value of a Proxy-Authorization or Authorization header
+// that carries Basic credentials. The error is ErrNoCredentials if the header
+// is missing or uses another scheme, and ErrInvalidCredentials if it is
+// malformed. The programs use it for every listener, so that they report the
+// same failure alike.
+func ParseBasic(header string) (username, password string, err error) {
+	scheme, encoded, found := strings.Cut(header, " ")
+	if !found || !strings.EqualFold(scheme, "Basic") {
+		return "", "", ErrNoCredentials
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return "", "", ErrInvalidCredentials
+	}
+	username, password, ok := strings.Cut(string(decoded), ":")
+	if !ok {
+		return "", "", ErrInvalidCredentials
+	}
+	return username, password, nil
+}
+
+// The errors of a failed authentication. They are logging events, so that the
+// access log aggregates the failures that peers can repeat.
+var (
+	// ErrNoCredentials is the error of a request that has no credentials.
+	ErrNoCredentials = logging.NewEvent(logging.KindNoCredentials, "", "no credentials")
+	// ErrInvalidCredentials is the error of a request whose credentials are
+	// malformed.
+	ErrInvalidCredentials = logging.NewEvent(logging.KindInvalidCredentials, "", "invalid credentials")
+)
+
+// AuthFailed returns the error of a login by username that does not match a
+// credential. The access log never has a name that is not a possible username,
+// which a peer could use to fill the log.
+func AuthFailed(username string) error {
+	if !ValidUsername(username) {
+		return logging.NewEvent(logging.KindInvalidUsername, "", "authentication failed: invalid username")
+	}
+	// The name is a piece of the decoded credentials, which hold the password
+	// too, so keep a copy of the name only.
+	username = strings.Clone(username)
+	return logging.NewEvent(logging.KindAuthFailed, username, fmt.Sprintf("authentication failed as %q", username))
 }
 
 func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
@@ -322,6 +358,7 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	}
 	target, err := clientDestination(out.URL.Host, "80")
 	if err != nil {
+		info.note(err)
 		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
@@ -388,8 +425,16 @@ func stripHopHeaders(h http.Header) {
 }
 
 func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
+	// The request target of a CONNECT is host:port. A path, as in
+	// "CONNECT /x HTTP/1.1", leaves the URL without a host.
+	if r.URL == nil || r.URL.Host == "" {
+		info.note(errors.New("invalid destination: CONNECT requires host:port"))
+		info.reject(w, "invalid destination", http.StatusBadRequest)
+		return
+	}
 	target, err := clientDestination(r.Host, "")
 	if err != nil {
+		info.note(err)
 		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
@@ -483,23 +528,68 @@ func relay(ctx context.Context, upstream net.Conn, downstream io.Closer, fromCli
 	return received, sent
 }
 
+// clientDestination parses the destination that a client asked for, before
+// anything is looked up for it. The error says what is wrong with it and
+// starts with "invalid destination".
 func clientDestination(authority, defaultPort string) (string, error) {
 	target, err := destination(authority, defaultPort)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("invalid destination: %w", err)
 	}
 	host, _, _ := net.SplitHostPort(target)
 	if strings.Contains(host, ":") && strings.Contains(host, "%") {
-		return "", errors.New("scoped IPv6 destinations are not supported")
+		return "", errors.New("invalid destination: scoped IPv6 destinations are not supported")
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		if err := validHostName(host); err != nil {
+			return "", fmt.Errorf("invalid destination: %w", err)
+		}
 	}
 	return target, nil
+}
+
+// Limits of a host name, from RFC 1035.
+const (
+	maxHostNameLength  = 253
+	maxHostLabelLength = 63
+)
+
+// validHostName checks the host name that a client asked for, which is not an IP
+// address. It allows what names in DNS can contain, with "_" for the names that
+// services use. It does not convert a Unicode name: the client must send its
+// punycode form.
+func validHostName(host string) error {
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return errors.New("host name must be ASCII; use its punycode form (xn--...)")
+		}
+	}
+	// A name may end in a dot, which is not counted.
+	name := strings.TrimSuffix(host, ".")
+	if len(name) > maxHostNameLength {
+		return fmt.Errorf("host name is longer than %d bytes", maxHostNameLength)
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" {
+			return errors.New("host name has an empty label")
+		}
+		if len(label) > maxHostLabelLength {
+			return fmt.Errorf("host name has a label longer than %d bytes", maxHostLabelLength)
+		}
+	}
+	for i := 0; i < len(name); i++ {
+		if c := name[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return errors.New(`host name contains a character other than letters, digits, "-", "_", or "."`)
+		}
+	}
+	return nil
 }
 
 func destination(authority, defaultPort string) (string, error) {
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil && defaultPort != "" {
 		if strings.Contains(authority, ":") && !(strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]")) {
-			return "", err
+			return "", errors.New("invalid authority")
 		}
 		host, port = strings.Trim(authority, "[]"), defaultPort
 		err = nil
@@ -579,15 +669,17 @@ func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target stri
 		conn.Close()
 		return nil, err
 	}
-	reader := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(reader, req)
+	resp, reader, err := peerhttp.ReadConnectResponse(conn, req)
 	if err != nil {
 		conn.Close()
+		if errors.Is(err, peerhttp.ErrHeadersTooLarge) || errors.Is(err, peerhttp.ErrMalformedResponse) {
+			return nil, fmt.Errorf("upstream CONNECT failed: %w", err)
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		conn.Close()
-		return nil, fmt.Errorf("upstream CONNECT failed: %d", resp.StatusCode)
+		return nil, fmt.Errorf("upstream CONNECT failed: %s", peerhttp.Status(resp.StatusCode))
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return &bufferedConn{Conn: conn, reader: reader}, nil
@@ -651,7 +743,7 @@ func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, targ
 		cancel()
 		resp.Body.Close()
 		writer.Close()
-		return nil, fmt.Errorf("upstream CONNECT failed: %d", resp.StatusCode)
+		return nil, fmt.Errorf("upstream CONNECT failed: %s", peerhttp.Status(resp.StatusCode))
 	}
 	return &h2Tunnel{reader: resp.Body, writer: writer, cancel: cancel}, nil
 }
