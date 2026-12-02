@@ -97,7 +97,7 @@ func TestShutdownWritesTheLineOfAnOpenTunnel(t *testing.T) {
 		}
 	}
 	defer tunnel.Close()
-	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(out.String(), ` 200 open route=direct`); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(out.String(), ` 200 open route=(direct)`); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no open line:\n%s", out)
 		}

@@ -460,14 +460,24 @@ func TestAccessLineFormat(t *testing.T) {
 	})
 	l.Access(AccessRecord{
 		Client: "127.0.0.1:53430", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 502,
-		Sent: 24, Duration: 30*time.Second + time.Millisecond, Route: "direct", Err: errors.New("dial tcp 10.0.0.5:80: i/o timeout"),
+		Sent: 24, Duration: 30*time.Second + time.Millisecond, Route: "(direct)", Err: errors.New("dial tcp 10.0.0.5:80: i/o timeout"),
 	})
 	l.Access(AccessRecord{Request: `GET http://x.test/"quoted"` + "\n", Duration: 400 * time.Microsecond})
+	l.Access(AccessRecord{
+		Client: "127.0.0.1:53431", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 200,
+		Route: "direct",
+	})
+	l.Access(AccessRecord{
+		Client: "127.0.0.1:53432", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 200,
+		Route: "-",
+	})
 	lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
 	want := []string{
 		`^` + timestamp + ` 127\.0\.0\.1:53422 alice "CONNECT example\.com:443 HTTP/1\.1" 200 sent=5123 received=812 duration=1\.234s route=office$`,
-		`^` + timestamp + ` 127\.0\.0\.1:53430 alice "GET http://x\.test/ HTTP/1\.1" 502 sent=24 received=0 duration=30\.001s route=direct error="dial tcp 10\.0\.0\.5:80: i/o timeout"$`,
-		`^` + timestamp + ` - - "GET http://x\.test/\\"quoted\\"\\n" - sent=0 received=0 duration=0s route=-$`,
+		`^` + timestamp + ` 127\.0\.0\.1:53430 alice "GET http://x\.test/ HTTP/1\.1" 502 sent=24 received=0 duration=30\.001s route=\(direct\) error="dial tcp 10\.0\.0\.5:80: i/o timeout"$`,
+		`^` + timestamp + ` - - "GET http://x\.test/\\"quoted\\"\\n" - sent=0 received=0 duration=0s route=\(undef\)$`,
+		`^` + timestamp + ` 127\.0\.0\.1:53431 alice "GET http://x\.test/ HTTP/1\.1" 200 sent=0 received=0 duration=0s route=direct$`,
+		`^` + timestamp + ` 127\.0\.0\.1:53432 alice "GET http://x\.test/ HTTP/1\.1" 200 sent=0 received=0 duration=0s route=-$`,
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("lines = %q", lines)
@@ -491,9 +501,9 @@ func TestRequestFailedLine(t *testing.T) {
 	l, stderr := open(t, Config{Level: slog.LevelWarn})
 	l.RequestFailed(AccessRecord{
 		Client: "127.0.0.1:53430", User: "alice", Request: "GET http://x.test/ HTTP/1.1", Status: 502,
-		Sent: 24, Route: "direct", Err: errors.New("dial tcp 10.0.0.5:80: i/o timeout"),
+		Sent: 24, Route: "(direct)", Err: errors.New("dial tcp 10.0.0.5:80: i/o timeout"),
 	})
-	want := `^` + timestamp + ` \[warn\] request failed: 127\.0\.0\.1:53430 alice "GET http://x\.test/ HTTP/1\.1" 502 route=direct error="dial tcp 10\.0\.0\.5:80: i/o timeout"\n$`
+	want := `^` + timestamp + ` \[warn\] request failed: 127\.0\.0\.1:53430 alice "GET http://x\.test/ HTTP/1\.1" 502 route=\(direct\) error="dial tcp 10\.0\.0\.5:80: i/o timeout"\n$`
 	if !regexp.MustCompile(want).MatchString(stderr.String()) {
 		t.Errorf("wrote %q", stderr.String())
 	}
@@ -543,7 +553,7 @@ func TestAccessOpenLine(t *testing.T) {
 		t.Errorf("open line = %q", stderr)
 	}
 	l.AccessOpen(AccessRecord{Request: "GET / HTTP/1.1"})
-	if lines := strings.Split(strings.TrimSpace(stderr.String()), "\n"); !strings.HasSuffix(lines[1], ` - - "GET / HTTP/1.1" - open route=-`) {
+	if lines := strings.Split(strings.TrimSpace(stderr.String()), "\n"); !strings.HasSuffix(lines[1], ` - - "GET / HTTP/1.1" - open route=(undef)`) {
 		t.Errorf("open line without details = %q", lines[1])
 	}
 }

@@ -40,7 +40,7 @@ func TestShutdownWritesTheLineOfAnOpenClientTunnel(t *testing.T) {
 		data, _ := os.ReadFile(accessLog)
 		return string(data)
 	}
-	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(read(), " 200 open route=direct"); {
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(read(), " 200 open route=(direct)"); {
 		if time.Now().After(deadline) {
 			t.Fatalf("no open line:\n%s", read())
 		}

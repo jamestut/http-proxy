@@ -100,7 +100,7 @@ func TestAccessLogPlainHTTP(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	want := stamp + `127\.0\.0\.1:\d+ alice "POST ` + regexp.QuoteMeta(origin.URL) + `/path\?x=1 HTTP/1\.1" 200 sent=8 received=3 duration=\S+ route=direct$`
+	want := stamp + `127\.0\.0\.1:\d+ alice "POST ` + regexp.QuoteMeta(origin.URL) + `/path\?x=1 HTTP/1\.1" 200 sent=8 received=3 duration=\S+ route=\(direct\)$`
 	out.waitFor(t, want)
 	if strings.Contains(out.String(), "hunter2") || strings.Contains(out.String(), base64.StdEncoding.EncodeToString([]byte("alice:hunter2"))) {
 		t.Errorf("credentials in the log:\n%s", out)
@@ -143,7 +143,7 @@ func TestFailedRequestWarnsWithoutAccessLog(t *testing.T) {
 	if resp.StatusCode != 502 {
 		t.Fatalf("status %d", resp.StatusCode)
 	}
-	line := out.waitFor(t, stamp+`\[warn\] request failed: 127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/missing HTTP/1\.1" 502 route=direct error="dial tcp 127\.0\.0\.1:1: `)
+	line := out.waitFor(t, stamp+`\[warn\] request failed: 127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/missing HTTP/1\.1" 502 route=\(direct\) error="dial tcp 127\.0\.0\.1:1: `)
 	if strings.Contains(line, "sent=") {
 		t.Errorf("warning has access log fields: %s", line)
 	}
@@ -165,8 +165,8 @@ func TestFailedRequestIsInBothLogs(t *testing.T) {
 	if resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 502 {
 		t.Fatalf("response: %v, %v", resp, err)
 	}
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 sent=24 received=0 duration=\S+ route=direct error="dial tcp 127\.0\.0\.1:1: `)
-	out.waitFor(t, stamp+`\[warn\] request failed: .* "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 route=direct error="dial tcp`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 sent=24 received=0 duration=\S+ route=\(direct\) error="dial tcp 127\.0\.0\.1:1: `)
+	out.waitFor(t, stamp+`\[warn\] request failed: .* "CONNECT 127\.0\.0\.1:1 HTTP/1\.1" 502 route=\(direct\) error="dial tcp`)
 }
 
 func TestAuthenticationFailureIsLoggedAsRejected(t *testing.T) {
@@ -181,7 +181,7 @@ func TestAuthenticationFailureIsLoggedAsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/ HTTP/1\.1" 407 sent=30 received=0 duration=\S+ route=-$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "GET http://127\.0\.0\.1:1/ HTTP/1\.1" 407 sent=30 received=0 duration=\S+ route=\(undef\)$`)
 	if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "wrong") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
@@ -206,12 +206,12 @@ func TestAccessLogConnectHTTP1ByteCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only the open line is logged while the tunnel is open.
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 open route=direct$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 open route=\(direct\)$`)
 	if strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("more than the open line before the tunnel closed:\n%s", out)
 	}
 	conn.Close()
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 sent=9 received=9 duration=\S+ route=direct$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 sent=9 received=9 duration=\S+ route=\(direct\)$`)
 }
 
 func TestAccessLogConnectHTTP2ByteCounts(t *testing.T) {
@@ -243,13 +243,13 @@ func TestAccessLogConnectHTTP2ByteCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only the open line is logged while the tunnel is open.
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/2\.0" 200 open route=direct$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/2\.0" 200 open route=\(direct\)$`)
 	if strings.Count(out.String(), "\n") != 1 {
 		t.Fatalf("more than the open line before the tunnel closed:\n%s", out)
 	}
 	writer.Close()
 	resp.Body.Close()
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/2\.0" 200 sent=9 received=9 duration=\S+ route=direct$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/2\.0" 200 sent=9 received=9 duration=\S+ route=\(direct\)$`)
 }
 
 func TestAccessLogNamesTheUpstream(t *testing.T) {

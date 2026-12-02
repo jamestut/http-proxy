@@ -40,7 +40,7 @@ Main log lines have a timestamp, a level, and a message:
 2026-11-28T10:15:02.123+07:00 [info] listening on 127.0.0.1:8080 (HTTP)
 2026-11-28T10:15:02.123+07:00 [info] listening on [::1]:8080 (HTTP)
 2026-11-28T10:15:02.124+07:00 [warn] proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted
-2026-11-28T10:15:11.020+07:00 [warn] request failed: 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 route=direct error="dial tcp 10.0.0.5:80: i/o timeout"
+2026-11-28T10:15:11.020+07:00 [warn] request failed: 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
 2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
 ```
 
@@ -66,7 +66,7 @@ The access log has a line for each request that ends, without a level. A long re
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
-2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=direct error="dial tcp 10.0.0.5:80: i/o timeout"
+2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
 ```
 
 The fields are:
@@ -77,10 +77,10 @@ The fields are:
 - The response status.
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
-- `route=`, which is `direct` or the name of the upstream.
+- `route=`, which is `(direct)`, `(undef)` (when no route was selected), or the name of the upstream.
 - `error=`, only if the request failed.
 
-A field without a value is `-`, such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
+A field without a value is `-` (or `(undef)` for `route=`), such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
 
 ### Open lines
 

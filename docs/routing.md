@@ -43,7 +43,7 @@ In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic ca
 
 The upstream must support CONNECT, because the program uses it for every request, including plain HTTP requests. If the upstream fails, the request fails with `502`. It never falls back to a direct connection.
 
-A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`.
+A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`. Upstream names are 1 to 127 characters and may contain only lowercase ASCII letters, digits, and hyphens.
 
 In `reverse-proxy`, an upstream is an agent. It has only `auth`, which identifies the agent. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent.
 

@@ -122,12 +122,12 @@ func TestPlainHTTPOpenLineAfterFiveSeconds(t *testing.T) {
 		t.Fatalf("logged before the timer fired:\n%s", out)
 	}
 	timer.fire()
-	out.waitFor(t, slowLine(origin, `open route=direct$`))
+	out.waitFor(t, slowLine(origin, `open route=\(direct\)$`))
 	// A timer that fires again has nothing more to say.
 	timer.fire()
 	close(release)
 	io.Copy(io.Discard, resp.Body)
-	out.waitFor(t, slowLine(origin, `sent=8 received=0 duration=\S+ route=direct$`))
+	out.waitFor(t, slowLine(origin, `sent=8 received=0 duration=\S+ route=\(direct\)$`))
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if len(lines) != 2 || !strings.Contains(lines[0], " open route=") || !strings.Contains(lines[1], " sent=8 ") {
 		t.Errorf("want the open line and then the close line:\n%s", out)
@@ -146,7 +146,7 @@ func TestPlainHTTPShortRequestHasNoOpenLine(t *testing.T) {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	timer := timers.next(t)
-	out.waitFor(t, slowLine(origin, `sent=4 received=0 duration=\S+ route=direct$`))
+	out.waitFor(t, slowLine(origin, `sent=4 received=0 duration=\S+ route=\(direct\)$`))
 	if !timer.stopped.Load() {
 		t.Error("the timer of the open line was not stopped when the request ended")
 	}
@@ -232,14 +232,14 @@ func TestCloseLineFollowsOpenLineAfterAccessLogIsDisabled(t *testing.T) {
 	origin, release := slowOrigin(t)
 	resp := readSlow(t, client, origin)
 	timers.next(t).fire()
-	out.waitFor(t, slowLine(origin, `open route=direct$`))
+	out.waitFor(t, slowLine(origin, `open route=\(direct\)$`))
 
 	if err := log.Reload(logging.Config{Level: slog.LevelInfo}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
 	io.Copy(io.Discard, resp.Body)
-	out.waitFor(t, slowLine(origin, `sent=8 received=0 duration=\S+ route=direct$`))
+	out.waitFor(t, slowLine(origin, `sent=8 received=0 duration=\S+ route=\(direct\)$`))
 }
 
 func TestNoLinesWhenAccessLogIsDisabledBeforeTheOpenLine(t *testing.T) {
@@ -274,7 +274,7 @@ func TestConnectOpenLineNamesTheUser(t *testing.T) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic YWxpY2U6eA==\r\n\r\n", target, target)
-	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ alice "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 open route=direct$`)
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ alice "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 open route=\(direct\)$`)
 }
 
 // openTunnel opens a CONNECT tunnel to an echo server through h, and returns
@@ -316,7 +316,7 @@ func TestWaitIdleWaitsForTheLineOfARunningRequest(t *testing.T) {
 	current.Store(&Config{})
 	p := NewProxyHandler(&current, log).(*proxyHandler)
 	conn := openTunnel(t, p)
-	out.waitFor(t, ` 200 open route=direct$`)
+	out.waitFor(t, ` 200 open route=\(direct\)$`)
 
 	idle := make(chan struct{})
 	go func() {
@@ -335,7 +335,7 @@ func TestWaitIdleWaitsForTheLineOfARunningRequest(t *testing.T) {
 		t.Fatal("WaitIdle did not return after the tunnel closed")
 	}
 	// The line is written before WaitIdle returns.
-	if !regexp.MustCompile(` 200 sent=0 received=0 duration=\S+ route=direct\n`).MatchString(out.String()) {
+	if !regexp.MustCompile(` 200 sent=0 received=0 duration=\S+ route=\(direct\)\n`).MatchString(out.String()) {
 		t.Errorf("no close line when WaitIdle returned:\n%s", out)
 	}
 	if strings.Contains(out.String(), "[warn]") {

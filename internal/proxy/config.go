@@ -147,8 +147,8 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 	credentials := make(map[Credential]string)
 	for name, up := range raw.Upstreams {
 		field := configfile.Key("proxy.upstreams", name)
-		if strings.TrimSpace(name) != name || name == "" {
-			return nil, fmt.Errorf("%s: upstream names must not be empty or have surrounding spaces", field)
+		if err := validateUpstreamName(field, name); err != nil {
+			return nil, err
 		}
 		if up == nil {
 			return nil, fmt.Errorf("%s: must be an object", field)
@@ -341,16 +341,41 @@ func ParseBasicAuth(field string, auth *BasicAuth) (Credential, error) {
 	return cred, nil
 }
 
+const (
+	maxUsernameLength     = 63
+	maxUpstreamNameLength = 127
+)
+
+func isLowerAlnum(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func validateIdentifier(field, value, allowedDesc string, maxLen int, allow func(rune) bool) error {
+	if value == "" {
+		return fmt.Errorf("%s: must not be empty", field)
+	}
+	for _, c := range value {
+		if !allow(c) {
+			return fmt.Errorf("%s: must contain only %s", field, allowedDesc)
+		}
+	}
+	if len(value) > maxLen {
+		return fmt.Errorf("%s: must be at most %d characters", field, maxLen)
+	}
+	return nil
+}
+
+func validateUpstreamName(field, name string) error {
+	return validateIdentifier(field, name, "lowercase ASCII letters, digits, and hyphens", maxUpstreamNameLength, func(c rune) bool {
+		return isLowerAlnum(c) || c == '-'
+	})
+}
+
 // ValidateCredential applies the credential rules shared by proxy clients,
 // upstreams, and agents. Errors name the username or password under field.
 func ValidateCredential(field string, cred Credential) error {
-	if cred.Username == "" {
-		return fmt.Errorf("%s.username: must not be empty", field)
-	}
-	for _, c := range cred.Username {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
-			return fmt.Errorf("%s.username: must contain only lowercase ASCII letters and digits", field)
-		}
+	if err := validateIdentifier(field+".username", cred.Username, "lowercase ASCII letters and digits", maxUsernameLength, isLowerAlnum); err != nil {
+		return err
 	}
 	if cred.Password == "" {
 		return fmt.Errorf("%s.password: must not be empty", field)

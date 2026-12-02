@@ -245,7 +245,7 @@ type AccessRecord struct {
 	// Sent and Received count the bytes sent to and received from the client.
 	Sent, Received int64
 	Duration       time.Duration
-	// Route is "direct" or the name of the upstream, empty if unknown.
+	// Route is "(direct)" or the name of the upstream, empty if undefined.
 	Route string
 	// Err is why the request failed, if it did.
 	Err error
@@ -274,7 +274,7 @@ func (l *Logger) writeAccess(r AccessRecord) {
 	b = r.appendFields(b)
 	b = append(b, fmt.Sprintf(" sent=%d received=%d duration=%s", r.Sent, r.Received, r.Duration.Round(time.Millisecond))...)
 	b = append(b, " route="...)
-	b = append(b, dash(r.Route)...)
+	b = append(b, routeLabel(r.Route)...)
 	if r.Err != nil {
 		b = append(b, " error="...)
 		b = strconv.AppendQuoteToASCII(b, r.Err.Error())
@@ -295,7 +295,7 @@ func (l *Logger) AccessOpen(r AccessRecord) bool {
 	b = append(b, ' ')
 	b = r.appendFields(b)
 	b = append(b, " open route="...)
-	b = append(b, dash(r.Route)...)
+	b = append(b, routeLabel(r.Route)...)
 	b = append(b, '\n')
 	_, _ = l.acc.Write(b)
 	return true
@@ -307,7 +307,7 @@ func (l *Logger) RequestFailed(r AccessRecord) {
 	if l == nil || slog.LevelWarn < l.level.Level() {
 		return
 	}
-	text := "request failed: " + string(r.appendFields(nil)) + " route=" + dash(r.Route)
+	text := "request failed: " + string(r.appendFields(nil)) + " route=" + routeLabel(r.Route)
 	if r.Err != nil {
 		text += " error=" + strconv.QuoteToASCII(r.Err.Error())
 	}
@@ -331,6 +331,13 @@ func (r AccessRecord) appendFields(b []byte) []byte {
 func dash(s string) string {
 	if s == "" {
 		return "-"
+	}
+	return s
+}
+
+func routeLabel(s string) string {
+	if s == "" {
+		return "(undef)"
 	}
 	return s
 }

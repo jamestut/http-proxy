@@ -92,7 +92,7 @@
       // Allowed users (list must not be empty).
       // Required | Reload: applies to new requests
       "credentials": [
-        // username uses lowercase ASCII letters and digits only; password is non-empty with no control characters.
+        // username is 1-63 lowercase ASCII letters and digits; password is non-empty with no control characters.
         // Required | Reload: applies to new requests
         {"username": "alice", "password": "example-client-password"}
       ]
@@ -102,7 +102,7 @@
     // See docs/routing.md#upstreams, docs/reverse-proxy.md, and docs/reload.md#upstreams-and-their-agents.
     // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (removed/renamed agents exit; auth change disconnects agent)
     "upstreams": {
-      // User-chosen upstream name.
+      // User-chosen upstream name (1-127 lowercase ASCII letters, digits, and hyphens).
       "remote": {
         // Unique agent credentials matching agent.auth on the agent (no host key; the agent connects in).
         // Required | Reload: applies to new requests (auth change disconnects agent)
@@ -111,7 +111,7 @@
           // Required | Reload: applies to new requests (auth change disconnects agent)
           "type": "basic",
 
-          // Lowercase ASCII letters and digits only.
+          // 1-63 lowercase ASCII letters and digits only.
           // Required | Reload: applies to new requests (auth change disconnects agent)
           "username": "remote",
 

@@ -82,9 +82,16 @@ func TestConfigValidation(t *testing.T) {
 		{"missing auth type", `{"auth":{"credentials":[{"username":"a","password":"b"}]}}`},
 		{"empty credential list", `{"auth":{"type":"basic","credentials":[]}}`},
 		{"bad username", `{"auth":{"type":"basic","credentials":[{"username":"A","password":"b"}]}}`},
+		{"username too long", fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":%q,"password":"b"}]}}`, strings.Repeat("a", 64))},
+		{"hyphen in username", `{"auth":{"type":"basic","credentials":[{"username":"a-b","password":"b"}]}}`},
 		{"colon in username", `{"auth":{"type":"basic","credentials":[{"username":"a:b","password":"b"}]}}`},
 		{"empty password", `{"auth":{"type":"basic","credentials":[{"username":"a","password":""}]}}`},
 		{"control password", `{"auth":{"type":"basic","credentials":[{"username":"a","password":"bad\npassword"}]}}`},
+		{"empty upstream name", `{"upstreams":{"":{"host":"http://proxy"}}}`},
+		{"uppercase upstream name", `{"upstreams":{"Office":{"host":"http://proxy"}}}`},
+		{"space in upstream name", `{"upstreams":{"my office":{"host":"http://proxy"}}}`},
+		{"underscore in upstream name", `{"upstreams":{"my_office":{"host":"http://proxy"}}}`},
+		{"upstream name too long", fmt.Sprintf(`{"upstreams":{%q:{"host":"http://proxy"}}}`, strings.Repeat("a", 128))},
 		{"bad upstream auth", `{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"apikey","username":"a","password":"b"}}}}`},
 		{"missing upstream", `{"defaults":{"ip":"missing"}}`},
 		{"missing rule upstream", `{"domain":{"example.com":"missing"}}`},
@@ -116,6 +123,22 @@ func TestConfigValidation(t *testing.T) {
 	cfg, err = loadTestConfig(t, `{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud83d\ude00"}]}}`)
 	if err != nil || cfg.Auth.Credentials[0].Password != "😀" {
 		t.Fatalf("valid surrogate pair: cfg=%v, err=%v", cfg, err)
+	}
+	maxUser := strings.Repeat("a", 63)
+	maxUpstream := strings.Repeat("a-", 63) + "b"
+	cfg, err = loadTestConfig(t, fmt.Sprintf(`{
+		"auth":{"type":"basic","credentials":[{"username":%q,"password":"p"}]},
+		"upstreams":{
+			"-":{"host":"http://proxy"},
+			"direct":{"host":"http://proxy"},
+			%q:{"host":"http://proxy"}
+		}
+	}`, maxUser, maxUpstream))
+	if err != nil {
+		t.Fatalf("valid max-length username and hyphenated upstreams: %v", err)
+	}
+	if cfg.Auth.Credentials[0].Username != maxUser || cfg.Upstreams["-"] == nil || cfg.Upstreams["direct"] == nil || cfg.Upstreams[maxUpstream] == nil {
+		t.Fatalf("missing expected max-length/hyphenated entries: %+v", cfg)
 	}
 }
 
@@ -180,9 +203,12 @@ func TestConfigErrorMessages(t *testing.T) {
 		{``, "proxy: is required"},
 		{`{"auth":{"type":"digest","credentials":[]}}`, `proxy.auth.type: must be "basic"`},
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":"B","password":"b"}]}}`, "proxy.auth.credentials[1].username: must contain only lowercase ASCII letters and digits"},
+		{fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":%q,"password":"b"}]}}`, strings.Repeat("a", 64)), "proxy.auth.credentials[0].username: must be at most 63 characters"},
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud800"}]}}`, "proxy: contains an unpaired Unicode surrogate escape"},
 		{`{"upstreams":{"office":{"host":"socks5://proxy"}}}`, "proxy.upstreams.office.host: must be an HTTP or HTTPS proxy URL"},
-		{`{"upstreams":{"my office":{"host":"ftp://proxy"}}}`, `proxy.upstreams["my office"].host: must be`},
+		{`{"upstreams":{"":{"host":"http://proxy"}}}`, `proxy.upstreams[""]: must not be empty`},
+		{`{"upstreams":{"my office":{"host":"http://proxy"}}}`, `proxy.upstreams["my office"]: must contain only lowercase ASCII letters, digits, and hyphens`},
+		{fmt.Sprintf(`{"upstreams":{%q:{"host":"http://proxy"}}}`, strings.Repeat("a", 128)), fmt.Sprintf("proxy.upstreams.%s: must be at most 127 characters", strings.Repeat("a", 128))},
 		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","username":"a","password":""}}}}`, "proxy.upstreams.a.auth.password: must not be empty"},
 		{`{"upstreams":{"a":{"host":"http://proxy:0"}}}`, `proxy.upstreams.a.host: port must be a number from 1 to 65535, not "0"`},
 		{`{"defaults":{"unqualified_domain":"missing"}}`, `proxy.defaults.unqualified_domain: unknown upstream "missing"`},

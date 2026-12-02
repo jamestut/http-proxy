@@ -21,7 +21,7 @@
       // Required | Reload: reconnects at once
       "type": "basic",
 
-      // Lowercase ASCII letters and digits only.
+      // 1-63 lowercase ASCII letters and digits only.
       // Required | Reload: reconnects at once
       "username": "remote",
 
@@ -94,7 +94,7 @@
     // See docs/routing.md#upstreams.
     // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (open tunnels keep running)
     "upstreams": {
-      // User-chosen upstream name.
+      // User-chosen upstream name (1-127 lowercase ASCII letters, digits, and hyphens).
       "office": {
         // Upstream URL: http:// or https:// with host and optional port; no credentials, path, or query.
         // Required | Reload: applies to new requests
@@ -112,7 +112,7 @@
           // Required | Reload: applies to new requests
           "type": "basic",
 
-          // Lowercase ASCII letters and digits only.
+          // 1-63 lowercase ASCII letters and digits only.
           // Required | Reload: applies to new requests
           "username": "proxyuser",
 

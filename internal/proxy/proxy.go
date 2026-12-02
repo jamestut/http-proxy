@@ -237,7 +237,7 @@ func (w *countingResponseWriter) Write(b []byte) (int, error) {
 
 func (w *countingResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// setRoute records where the request was sent: "direct" or an upstream name.
+// setRoute records where the request was sent: "(direct)" or an upstream name.
 func (i *requestInfo) setRoute(route *string) {
 	if i == nil {
 		return
@@ -245,7 +245,7 @@ func (i *requestInfo) setRoute(route *string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if route == nil {
-		i.route = "direct"
+		i.route = "(direct)"
 	} else {
 		i.route = *route
 	}

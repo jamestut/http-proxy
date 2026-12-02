@@ -42,7 +42,7 @@ func TestShutdownWritesTheLineOfAnOpenTunnel(t *testing.T) {
 	if resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"}); err != nil || resp.StatusCode != 200 {
 		t.Fatalf("CONNECT response: %v %v", resp, err)
 	}
-	waitLog(t, accessLog, ` 200 open route=direct`)
+	waitLog(t, accessLog, ` 200 open route=(direct)`)
 
 	cancel()
 	select {
