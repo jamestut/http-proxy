@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/deadline"
 	"http-proxy/internal/logging"
 )
 
@@ -277,6 +278,36 @@ func TestDialUsesConnectTimeout(t *testing.T) {
 	// The agent never answers, and the caller does not give up.
 	start := time.Now()
 	conn, err := s.Dial(context.Background(), "agent", "example.com:80")
+	if err == nil {
+		conn.Close()
+		t.Fatal("a tunnel opened that the agent never answered")
+	}
+	if d := time.Since(start); d < 100*time.Millisecond || d > 5*time.Second {
+		t.Fatalf("Dial gave up after %v, want about 150ms", d)
+	}
+}
+
+func TestDialStopsAtTheDeadlineTheRequestHasLeft(t *testing.T) {
+	s := NewServer(nil, time.Second, nil)
+	s.SetConnectTimeout(time.Minute)
+	client, server := net.Pipe()
+	c := newCarrier(client, client)
+	done := make(chan struct{})
+	go func() {
+		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
+		close(done)
+	}()
+	cc, err := (&http2.Transport{AllowHTTP: true}).NewClientConn(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cc.Close(); c.Close(); <-done }()
+	s.sessions["agent"] = &session{cc: cc, conn: c, done: done}
+	// The agent never answers. An earlier dial of the same request used up
+	// most of the time, so the limit of Dial itself is not the one that ends it.
+	start := time.Now()
+	ctx := deadline.With(context.Background(), time.Now().Add(150*time.Millisecond))
+	conn, err := s.Dial(ctx, "agent", "example.com:80")
 	if err == nil {
 		conn.Close()
 		t.Fatal("a tunnel opened that the agent never answered")

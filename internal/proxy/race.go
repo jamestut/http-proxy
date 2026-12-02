@@ -3,9 +3,12 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"time"
+
+	"http-proxy/internal/deadline"
 )
 
 // raceStagger is how long a connection attempt runs alone before the attempt
@@ -25,6 +28,12 @@ func (p *proxyHandler) dialHost(ctx context.Context, cfg *Config, host, port str
 	// does not depend on it.
 	limited, cancel := context.WithTimeout(ctx, cfg.connectTimeout())
 	defer cancel()
+	// An upstream proxy that is tried after the direct addresses gets what is
+	// left of the limit. It cannot use limited itself, because a tunnel lives
+	// as long as ctx, and canceling limited when this function returns would
+	// end it.
+	end, _ := limited.Deadline()
+	routed := deadline.With(ctx, end)
 	addrs, err := p.lookupHost(limited, host)
 	if err != nil {
 		return nil, err
@@ -34,7 +43,13 @@ func (p *proxyHandler) dialHost(ctx context.Context, cfg *Config, host, port str
 	for i := 0; i < len(addrs); {
 		if route := cfg.RouteIP(addrs[i]); route != nil {
 			// A selected proxy failure must never become an implicit direct fallback.
-			return p.dialRoute(ctx, cfg, route, net.JoinHostPort(addrs[i].String(), port), info)
+			conn, err := p.dialRoute(routed, cfg, route, net.JoinHostPort(addrs[i].String(), port), info)
+			if err != nil && first != nil {
+				// The first attempt leads, and the proxy's error says why
+				// the last resort failed.
+				err = fmt.Errorf("%w (then through upstream %q: %w)", first, *route, err)
+			}
+			return conn, err
 		}
 		end := i
 		var targets []string

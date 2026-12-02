@@ -59,11 +59,8 @@ func (c *Config) connectTimeout() time.Duration {
 	if c.ConnectTimeout > 0 {
 		return c.ConnectTimeout
 	}
-	return defaultConnectTimeout
+	return advanced.DefaultConnectTimeout
 }
-
-// defaultConnectTimeout matches the default of advanced.targets.connect_timeout.
-const defaultConnectTimeout = 30 * time.Second
 
 type Credential struct {
 	Username string `json:"username"`

@@ -19,6 +19,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/advanced"
+	"http-proxy/internal/deadline"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
@@ -29,10 +30,6 @@ import (
 const failedLoginInterval = 10 * time.Second
 
 const stopPath = "/_reverse/terminate"
-
-// defaultConnectTimeout is the time Dial has to open a tunnel until
-// SetConnectTimeout says otherwise.
-const defaultConnectTimeout = 30 * time.Second
 
 // Server manages authenticated reverse connections.
 type Server struct {
@@ -329,11 +326,13 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 		})
 	}
 	if limit <= 0 {
-		limit = defaultConnectTimeout
+		limit = advanced.DefaultConnectTimeout
 	}
 	s.log.Debugf("opening a tunnel to %s through agent %q", target, name)
 	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(limit, cancel)
+	// The connection ends by its own limit, or by the time that the request
+	// has left if a dial before this one used some of it.
+	timer := time.AfterFunc(time.Until(deadline.Of(ctx, limit)), cancel)
 	pr, pw := io.Pipe()
 	// The transport closes the request body when the stream has ended, which
 	// frees the slot even if the caller never closes the connection.

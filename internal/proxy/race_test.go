@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"http-proxy/internal/deadline"
 )
 
 // fakeClock replaces the timers that stagger the connection attempts, so
@@ -91,6 +94,12 @@ func (n *fakeNet) dial(ctx context.Context, _, address string) (net.Conn, error)
 	n.mu.Unlock()
 	switch behavior {
 	case "refused":
+		return nil, fmt.Errorf("dial %s: refused", address)
+	case "slow refused":
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+		}
 		return nil, fmt.Errorf("dial %s: refused", address)
 	case "open":
 		if gate != nil {
@@ -402,4 +411,70 @@ func TestRaceNeverRacesOrFollowsAProxyRoutedAddress(t *testing.T) {
 			t.Fatalf("direct dials = %v, want only the one before the proxy-routed address", got)
 		}
 	})
+}
+
+func TestRaceConnectTimeoutIsTheTotalForAProxyRoutedAddress(t *testing.T) {
+	const limit = 400 * time.Millisecond
+	// The direct address fails after 250 ms, and the upstream proxy never
+	// answers. The whole request has to end at the limit, not 250 ms plus a
+	// second limit.
+	check := func(t *testing.T, f *raceFixture) {
+		t.Helper()
+		start := time.Now()
+		r := receive(t, f.connect())
+		if r.err == nil {
+			r.conn.Close()
+			t.Fatal("a silent upstream was reached")
+		}
+		if d := time.Since(start); d < 300*time.Millisecond || d > 550*time.Millisecond {
+			t.Fatalf("gave up after %v, want about %v in total", d, limit)
+		}
+		if !strings.Contains(r.err.Error(), "dial 192.0.2.1:80: refused") {
+			t.Errorf("err = %v, want the error of the first attempt to lead", r.err)
+		}
+		if !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want the deadline error of the upstream too", r.err)
+		}
+	}
+	t.Run("tunnel through an agent", func(t *testing.T) {
+		cfg := reverseRouteConfig(t)
+		cfg.ConnectTimeout = limit
+		f := newRaceFixtureConfig(t, cfg, []string{"192.0.2.1", "10.0.0.1"}, map[string]string{"192.0.2.1:80": "slow refused"})
+		f.p.dial = func(ctx context.Context, name, target string) (net.Conn, error) {
+			// What reverse.Server.Dial does with the time it is given.
+			timer := time.NewTimer(time.Until(deadline.Of(ctx, time.Hour)))
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return nil, context.DeadlineExceeded
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		check(t, f)
+	})
+	t.Run("upstream proxy", func(t *testing.T) {
+		name := "a"
+		u, _ := url.Parse("http://192.0.2.50:3128")
+		cfg := &Config{
+			Upstreams:      map[string]*Upstream{name: {URL: u}},
+			ConnectTimeout: limit,
+			policy:         policy{ips: []ipRule{{prefix: netip.MustParsePrefix("10.0.0.0/8"), route: &name}}},
+		}
+		f := newRaceFixtureConfig(t, cfg, []string{"192.0.2.1", "10.0.0.1"}, map[string]string{"192.0.2.1:80": "slow refused", "192.0.2.50:3128": "silent"})
+		check(t, f)
+		if got := f.net.dials(); !slices.Equal(got, []string{"192.0.2.1:80", "192.0.2.50:3128"}) {
+			t.Fatalf("dials = %v", got)
+		}
+	})
+}
+
+func TestRaceProxyFailureAfterDirectFailureReportsBoth(t *testing.T) {
+	f := newRaceFixtureConfig(t, reverseRouteConfig(t), []string{"192.0.2.1", "10.0.0.1"}, map[string]string{"192.0.2.1:80": "refused"})
+	failure := errors.New("the upstream is down")
+	f.p.dial = func(context.Context, string, string) (net.Conn, error) { return nil, failure }
+	r := receive(t, f.connect())
+	if r.err == nil || !errors.Is(r.err, failure) || !strings.HasPrefix(r.err.Error(), "dial 192.0.2.1:80: refused (then through upstream \"a\": the upstream is down)") {
+		t.Fatalf("err = %v, want the first attempt's error followed by the proxy's", r.err)
+	}
 }

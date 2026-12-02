@@ -10,6 +10,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/advanced"
+	"http-proxy/internal/deadline"
 )
 
 // upstreamPool holds the connection to one upstream proxy for one
@@ -77,10 +78,12 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		return nil, err
 	}
 	limit := cfg.connectTimeout()
-	deadline := time.Now().Add(limit)
+	// A dial before this one for the same request may have used some of the
+	// time.
+	end := deadline.Of(ctx, limit)
 	// waitCtx ends when the client leaves or the time is up. The tunnel
 	// itself lives as long as ctx, which has no deadline.
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	waitCtx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
 	pool := p.pool(cfg, name)
 	for {
@@ -91,11 +94,11 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		if cc := pool.conn; cc != nil && cc.CanTakeNewRequest() {
 			pool.mu.Unlock()
 			p.log.Debugf("reusing the HTTP/2 connection to upstream %q", name)
-			return connectH2(ctx, cc, up.Auth, target, deadline)
+			return connectH2(ctx, cc, up.Auth, target, end)
 		}
 		if pool.h1 {
 			pool.mu.Unlock()
-			return p.dialAlone(ctx, waitCtx, cfg, pool, name, up, address, target, deadline)
+			return p.dialAlone(ctx, waitCtx, cfg, pool, name, up, address, target, end)
 		}
 		a := pool.attempt
 		if a == nil {
@@ -124,9 +127,9 @@ func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name strin
 		case a.err != nil:
 			return nil, a.err
 		case conn != nil:
-			return connectH1(ctx, conn, up.Auth, target, deadline)
+			return connectH1(ctx, conn, up.Auth, target, end)
 		case a.cc != nil && a.cc.CanTakeNewRequest():
-			return connectH2(ctx, a.cc, up.Auth, target, deadline)
+			return connectH2(ctx, a.cc, up.Auth, target, end)
 		}
 		// The HTTP/1.1 connection went to another request, which now means
 		// connecting in parallel, or the new HTTP/2 connection is already
@@ -195,7 +198,7 @@ func (pool *upstreamPool) remember(conn net.Conn, cc *http2.ClientConn) {
 // dialAlone connects to an upstream that negotiated HTTP/1.1 last time,
 // without waiting for any other request. If it negotiates HTTP/2 this time,
 // the new connection becomes the shared one again.
-func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, cfg *Config, pool *upstreamPool, name string, up *Upstream, address, target string, deadline time.Time) (net.Conn, error) {
+func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, cfg *Config, pool *upstreamPool, name string, up *Upstream, address, target string, end time.Time) (net.Conn, error) {
 	conn, cc, err := p.connectUpstream(waitCtx, cfg, name, up, address)
 	if err != nil {
 		return nil, err
@@ -204,9 +207,9 @@ func (p *proxyHandler) dialAlone(ctx, waitCtx context.Context, cfg *Config, pool
 	pool.remember(conn, cc)
 	pool.mu.Unlock()
 	if cc != nil {
-		return connectH2(ctx, cc, up.Auth, target, deadline)
+		return connectH2(ctx, cc, up.Auth, target, end)
 	}
-	return connectH1(ctx, conn, up.Auth, target, deadline)
+	return connectH1(ctx, conn, up.Auth, target, end)
 }
 
 // connectUpstream opens a connection to the upstream proxy at address, which
