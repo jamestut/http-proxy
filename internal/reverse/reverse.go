@@ -21,6 +21,7 @@ import (
 
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/deadline"
+	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
@@ -439,7 +440,11 @@ type ClientOptions struct {
 	AgentLink advanced.AgentLinkConfig
 	// TCP is applied to the connection to the reverse proxy, or to the proxy
 	// it goes through. The zero value stands for the defaults.
-	TCP     advanced.TCPConfig
+	TCP advanced.TCPConfig
+	// Handler serves the requests that arrive on the link. If it also has a
+	// WaitIdle(event string, deadline time.Time) method, as proxy.Handler
+	// does, the client calls it when the link ends, so that the requests that
+	// were running on it have returned. They have five seconds.
 	Handler http.Handler
 	// Log receives the client's messages. It may be nil.
 	Log *logging.Logger
@@ -645,6 +650,9 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	c := newCarrier(resp.Body, pw)
 	defer c.Close()
 	exitRequested := make(chan struct{}, 1)
+	// exiting is set when the reverse proxy asks the agent to exit, before the
+	// link ends.
+	var exiting atomic.Bool
 	var open atomic.Int64
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == stopPath {
@@ -652,6 +660,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
+			exiting.Store(true)
 			select {
 			case exitRequested <- struct{}{}:
 			default:
@@ -686,6 +695,13 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			MaxUploadBufferPerStream:     int32(link.StreamWindow()),
 			MaxUploadBufferPerConnection: int32(link.ConnWindow()),
 		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog()}})
+		// ServeConn returns without waiting for the handlers, which end
+		// because the link is closed.
+		if w, ok := opts.Handler.(interface {
+			WaitIdle(event string, deadline time.Time)
+		}); ok {
+			w.WaitIdle(linkEndEvent(ctx, opts, exiting.Load()), time.Now().Add(inflight.ShutdownLimit))
+		}
 		close(done)
 	}()
 	select {
@@ -705,6 +721,17 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		<-done
 		return true, false, ctx.Err()
 	}
+}
+
+// linkEndEvent says why the link ended, for the warning about requests that
+// outlast it. The agent stops when the reverse proxy asked it to exit, or when
+// the context is canceled without a change of the options, which ends the link
+// for a reconnect. Any other link ends before a reconnect.
+func linkEndEvent(ctx context.Context, opts ClientOptions, exiting bool) string {
+	if _, changed := opts.Change.triggered(); exiting || (!changed && ctx.Err() != nil) {
+		return "at shutdown"
+	}
+	return "when the connection to " + opts.Address + " ended"
 }
 
 // maxWindow is the largest HTTP/2 flow control window, 2^31-1 bytes.

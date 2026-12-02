@@ -36,6 +36,7 @@ type service struct {
 	proxyConfig    atomic.Pointer[proxy.Config]
 	reverse        *reverse.Server
 	clientHTTP     *http.Server
+	clientHandler  proxy.Handler
 	agentHTTP      *http.Server
 	clientListener *listen.Group
 	agentListener  *listen.Group
@@ -94,7 +95,8 @@ func newService(path string) (_ *service, err error) {
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
-	s.clientHTTP = listen.NewServer(proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), cfg.advanced.Listeners, s.log)
+	s.clientHandler = proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log)
+	s.clientHTTP = listen.NewServer(s.clientHandler, cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
@@ -207,6 +209,10 @@ func (s *service) Serve(ctx context.Context) error {
 	for ; stopped < 2; stopped++ {
 		<-errs
 	}
+	// The client connections are closed, so the requests that ran on them end
+	// and write their access log lines before the log is closed. They have
+	// what is left of the time that the connections had.
+	s.clientHandler.WaitIdle("at shutdown", listen.ShutdownDeadline(s.clientListener, s.agentListener))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

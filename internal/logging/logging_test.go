@@ -242,6 +242,10 @@ func TestNilLoggerDiscards(t *testing.T) {
 	l.Infof("x")
 	l.Debugf("x")
 	l.Access(AccessRecord{})
+	l.AccessAfterOpen(AccessRecord{})
+	if l.AccessOpen(AccessRecord{}) {
+		t.Error("a nil logger wrote an open line")
+	}
 	l.RequestFailed(AccessRecord{})
 	l.ErrorLog().Print("x")
 	l.RedirectStdlib()()
@@ -521,5 +525,43 @@ func TestDocumentedExample(t *testing.T) {
 	}
 	if _, err := Parse(raw.Log, "/etc/http-proxy.json"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAccessOpenLine(t *testing.T) {
+	l, stderr := open(t, Config{Level: slog.LevelInfo, Access: AccessConfig{Enabled: true}})
+	record := AccessRecord{
+		Client: "127.0.0.1:53422", User: "alice", Request: "CONNECT example.com:443 HTTP/1.1", Status: 200, Route: "office",
+		// None of these are known while the request runs.
+		Sent: 5, Received: 6, Duration: time.Second, Err: errors.New("ignored"),
+	}
+	if !l.AccessOpen(record) {
+		t.Fatal("AccessOpen = false with the access log enabled")
+	}
+	want := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}(Z|[+-]\d{2}:\d{2}) 127\.0\.0\.1:53422 alice "CONNECT example\.com:443 HTTP/1\.1" 200 open route=office\n$`)
+	if !want.MatchString(stderr.String()) {
+		t.Errorf("open line = %q", stderr)
+	}
+	l.AccessOpen(AccessRecord{Request: "GET / HTTP/1.1"})
+	if lines := strings.Split(strings.TrimSpace(stderr.String()), "\n"); !strings.HasSuffix(lines[1], ` - - "GET / HTTP/1.1" - open route=-`) {
+		t.Errorf("open line without details = %q", lines[1])
+	}
+}
+
+func TestAccessAfterOpenWritesWhenTheAccessLogWasDisabled(t *testing.T) {
+	l, stderr := open(t, Config{Level: slog.LevelInfo, Access: AccessConfig{Enabled: true}})
+	if err := l.Reload(Config{Level: slog.LevelInfo}); err != nil {
+		t.Fatal(err)
+	}
+	if l.AccessOpen(AccessRecord{Request: "GET /open HTTP/1.1"}) {
+		t.Error("AccessOpen wrote with the access log disabled")
+	}
+	l.Access(AccessRecord{Request: "GET /plain HTTP/1.1"})
+	if stderr.String() != "" {
+		t.Fatalf("a disabled access log wrote %q", stderr)
+	}
+	l.AccessAfterOpen(AccessRecord{Request: "GET /closing HTTP/1.1", Status: 200, Sent: 3})
+	if got := stderr.String(); !strings.Contains(got, `"GET /closing HTTP/1.1" 200 sent=3 received=0`) {
+		t.Errorf("closing line = %q", got)
 	}
 }

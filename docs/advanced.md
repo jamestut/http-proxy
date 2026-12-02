@@ -48,7 +48,7 @@ If a peer disappears without closing its connection, for example because its mac
 - **The retransmission limit of the system**. A peer that vanishes while the program is sending data to it never acknowledges that data. The system gives up after its own retransmission limit, which is about 15 minutes by default on Linux.
 - **HTTP/2 pings**, for the connections that use HTTP/2. See [Idle connections](#idle-connections).
 
-The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection.
+The `tcp` group applies to every TCP connection that a program accepts, and to every one that it opens: to destinations, to upstream proxies, and, for the agent, to the reverse proxy, also through `agent.connect_proxy`. If the system refuses the settings for an accepted connection, the program logs a `warn`, at most once every 10 seconds, and keeps the connection. How the program logs the warnings that it holds back is described in [Failed agent logins](logging.md#failed-agent-logins).
 
 ### Retransmit timeout
 

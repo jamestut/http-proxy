@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/deadline"
+	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
@@ -37,26 +38,60 @@ type proxyHandler struct {
 	// unless a test replaces them.
 	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 	wait   func(d time.Duration) (fire <-chan time.Time, stop func())
-	log    *logging.Logger
+	// afterFunc starts the timer that writes the open line of a plain HTTP
+	// request. It is time.AfterFunc unless a test replaces it.
+	afterFunc func(d time.Duration, f func()) (stop func())
+	log       *logging.Logger
+	// active counts the requests that ServeHTTP has not finished.
+	active inflight.Counter
 	mu     sync.Mutex
 	config *Config
 	pools  map[string]*upstreamPool
 }
 
+// openDelay is how long the response of a plain HTTP request may run before
+// the access log gets the open line of the request.
+const openDelay = 5 * time.Second
+
+// Handler is the HTTP handler of a proxy. The program that serves it calls
+// WaitIdle once its connections are closed, so that the requests that were
+// running write their access log lines before the log is closed.
+type Handler interface {
+	http.Handler
+	// WaitIdle waits until every request that ServeHTTP started has
+	// returned, or until deadline. If requests are still running then, it
+	// logs one warning and returns anyway. A deadline that has passed, such
+	// as one that waiting for the connections used up, still gets the
+	// warning. The event says when the requests had to end, such as "at
+	// shutdown", and completes the sentence "N requests were still running
+	// <event>".
+	//
+	// A request counts from the moment it enters ServeHTTP. The HTTP/2
+	// server does not wait for its stream handlers when a connection closes,
+	// so a stream whose handler goroutine has started but has not yet entered
+	// ServeHTTP is not counted, and its access log line can be lost without
+	// a warning. Its context is already canceled then, so the request fails
+	// at once and the client gets no response either.
+	WaitIdle(event string, deadline time.Time)
+}
+
 // NewProxyHandler returns a handler that routes requests by the current
 // configuration. It writes the access log and request failures to log, which
 // may be nil.
-func NewProxyHandler(current *atomic.Pointer[Config], log *logging.Logger) http.Handler {
+func NewProxyHandler(current *atomic.Pointer[Config], log *logging.Logger) Handler {
 	return &proxyHandler{current: current, log: log}
 }
 
 // NewReverseProxyHandler is like NewProxyHandler, but sends requests routed
 // to an upstream through dial instead of connecting to the upstream.
-func NewReverseProxyHandler(current *atomic.Pointer[Config], dial func(context.Context, string, string) (net.Conn, error), log *logging.Logger) http.Handler {
+func NewReverseProxyHandler(current *atomic.Pointer[Config], dial func(context.Context, string, string) (net.Conn, error), log *logging.Logger) Handler {
 	return &proxyHandler{current: current, dial: dial, log: log}
 }
 
 func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.active.Begin()
+	// The request counts as running until its lines are written.
+	defer p.active.End()
 	info := newRequestInfo(r)
 	defer p.finish(info)
 	cfg := p.current.Load()
@@ -84,12 +119,65 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // finish writes the access log line of a request, and a warning if it failed.
+// The line follows the open line if there was one, even if the access log has
+// been disabled since. Holding the lock while the lines are written keeps the
+// open line of a request from being written after its closing line.
 func (p *proxyHandler) finish(info *requestInfo) {
-	record := info.record()
-	if info.failed() {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	info.finished = true
+	if info.stopOpen != nil {
+		info.stopOpen()
+	}
+	record := info.recordLocked()
+	if info.failure {
 		p.log.RequestFailed(record)
 	}
-	p.log.Access(record)
+	if info.opened {
+		p.log.AccessAfterOpen(record)
+	} else {
+		p.log.Access(record)
+	}
+}
+
+// announce writes the open line of a request that is still running, if the
+// access log is enabled and the request has not finished. At most one open
+// line is written for a request.
+func (p *proxyHandler) announce(info *requestInfo) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.finished || info.opened {
+		return
+	}
+	info.opened = p.log.AccessOpen(info.openRecordLocked())
+}
+
+// announceLater writes the open line of a request if it is still running after
+// openDelay.
+func (p *proxyHandler) announceLater(info *requestInfo) {
+	after := p.afterFunc
+	if after == nil {
+		after = func(d time.Duration, f func()) (stop func()) {
+			t := time.AfterFunc(d, f)
+			return func() { t.Stop() }
+		}
+	}
+	stop := after(openDelay, func() { p.announce(info) })
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	info.stopOpen = stop
+}
+
+// WaitIdle implements Handler.
+func (p *proxyHandler) WaitIdle(event string, deadline time.Time) {
+	n := p.active.Wait(deadline)
+	switch n {
+	case 0:
+	case 1:
+		p.log.Warnf("1 request was still running %s; its access log line is lost", event)
+	default:
+		p.log.Warnf("%d requests were still running %s; their access log lines are lost", n, event)
+	}
 }
 
 // requestInfo collects what the access log says about one request.
@@ -107,6 +195,10 @@ type requestInfo struct {
 	route   string
 	err     error
 	failure bool
+	// opened is set when the open line was written, and finished when the
+	// request is over. stopOpen cancels the timer of the open line.
+	opened, finished bool
+	stopOpen         func()
 }
 
 func newRequestInfo(r *http.Request) *requestInfo {
@@ -181,15 +273,15 @@ func (i *requestInfo) note(err error) {
 	}
 }
 
-func (i *requestInfo) failed() bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.failure
+// openRecordLocked returns the part of the access record that is known while
+// the request runs, which another goroutine may be updating. The caller holds
+// i.mu.
+func (i *requestInfo) openRecordLocked() logging.AccessRecord {
+	return logging.AccessRecord{Client: i.client, User: i.user, Request: i.line, Status: i.status, Route: i.route}
 }
 
-func (i *requestInfo) record() logging.AccessRecord {
-	i.mu.Lock()
-	defer i.mu.Unlock()
+// recordLocked returns the access record. The caller holds i.mu.
+func (i *requestInfo) recordLocked() logging.AccessRecord {
 	return logging.AccessRecord{
 		Client: i.client, User: i.user, Request: i.line, Status: i.status,
 		Sent: i.sent, Received: i.received + i.body.Load(),
@@ -303,8 +395,17 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 			w.Header().Add(key, value)
 		}
 	}
-	w.WriteHeader(resp.StatusCode)
 	info.status = resp.StatusCode
+	w.WriteHeader(resp.StatusCode)
+	// The status is sent, as the open line says, and a response that has no
+	// body yet is not held back. This is deliberate even though, without a
+	// Content-Length from the destination, an empty body is then sent chunked
+	// (or until the connection closes, to HTTP/1.0 clients) instead of with
+	// "Content-Length: 0". The body is flushed on every write anyway.
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	p.announceLater(info)
 	body := &trackingReader{Reader: resp.Body}
 	sent, err := io.Copy(&flushingWriter{w: w}, body)
 	info.sent = sent
@@ -361,6 +462,7 @@ func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg 
 			return
 		}
 		info.status = http.StatusOK
+		p.announce(info)
 		info.received, info.sent = relay(r.Context(), upstream, client, buffered.Reader, client)
 		return
 	}
@@ -373,6 +475,7 @@ func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg 
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
+	p.announce(info)
 	// The HTTP handler API cannot end only the response side of an HTTP/2
 	// stream while continuing to read its request body.
 	info.received, info.sent = relay(r.Context(), upstream, r.Body, r.Body, &flushingWriter{w: w})

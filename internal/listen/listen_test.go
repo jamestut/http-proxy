@@ -1054,3 +1054,150 @@ func TestGroupServePreservesHTTP2Scheme(t *testing.T) {
 		}
 	}
 }
+
+func TestServeClosesHijackedConnectionsAtShutdown(t *testing.T) {
+	for _, useTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%v", useTLS), func(t *testing.T) {
+			log, _ := testLogger(t)
+			ports := listentest.FreePorts(t, 1)
+			g, err := Open(Options{Field: "listen", Scheme: "HTTP"}, listed(t, local(ports[0])), log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop, hijacked := serve(t, g, useTLS)
+			waitServed(t, local(ports[0]))
+			keepAlive := connect(t, local(ports[0]), useTLS)
+			if _, err := keepAlive.get("/"); err != nil {
+				t.Fatal(err)
+			}
+			tunnel := connect(t, local(ports[0]), useTLS)
+			if _, err := tunnel.get("/hijack"); err != nil {
+				t.Fatal(err)
+			}
+			<-hijacked
+
+			if err := stop(); !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve = %v, want ErrServerClosed", err)
+			}
+			if !keepAlive.closed() || !tunnel.closed() {
+				t.Errorf("connections stayed open at shutdown: keep-alive closed %v, hijacked closed %v", keepAlive.closed(), tunnel.closed())
+			}
+			select {
+			case <-hijacked:
+			case <-time.After(3 * time.Second):
+				t.Error("the handler of the hijacked connection did not end")
+			}
+		})
+	}
+}
+
+// serveBlocking runs g.Serve with a handler that ignores the connection: for
+// "/block" it signals entered, and returns when release is closed. Other paths
+// get an answer at once.
+func serveBlocking(t *testing.T, g *Group) (cancel context.CancelFunc, entered, release chan struct{}, done chan error) {
+	t.Helper()
+	entered, release = make(chan struct{}, 1), make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/block" {
+			io.WriteString(w, "ok")
+			return
+		}
+		entered <- struct{}{}
+		<-release
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done = make(chan error, 1)
+	go func() { done <- g.Serve(ctx, srv, false) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	return cancel, entered, release, done
+}
+
+func TestServeWaitsForTheHandlersOfClosedConnections(t *testing.T) {
+	log, _ := testLogger(t)
+	ports := listentest.FreePorts(t, 1)
+	g, err := Open(Options{Field: "listen", Scheme: "HTTP"}, listed(t, local(ports[0])), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel, entered, release, done := serveBlocking(t, g)
+	waitServed(t, local(ports[0]))
+	conn, err := net.Dial("tcp", local(ports[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "GET /block HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-entered
+
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned while a handler was running: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve = %v, want ErrServerClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the handler returned")
+	}
+}
+
+func TestServeGivesUpWaitingForHandlersAtTheLimit(t *testing.T) {
+	log, _ := testLogger(t)
+	ports := listentest.FreePorts(t, 1)
+	g, err := Open(Options{Field: "listen", Scheme: "HTTP"}, listed(t, local(ports[0])), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.shutdownLimit = 20 * time.Millisecond
+	if !g.ShutdownDeadline().IsZero() {
+		t.Error("the shutdown has a deadline before it started")
+	}
+	cancel, entered, _, done := serveBlocking(t, g)
+	waitServed(t, local(ports[0]))
+	conn, err := net.Dial("tcp", local(ports[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	io.WriteString(conn, "GET /block HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-entered
+
+	before := time.Now()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve = %v, want ErrServerClosed", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return at the limit")
+	}
+	// The wait for the handlers had the rest of that time, which is nothing.
+	deadline := g.ShutdownDeadline()
+	if deadline.Before(before.Add(20*time.Millisecond)) || time.Now().Before(deadline) {
+		t.Errorf("deadline %v, want it between the start %v plus the limit and the return of Serve", deadline, before)
+	}
+}
+
+func TestShutdownDeadlineOfSeveralGroupsIsTheEarliest(t *testing.T) {
+	now := time.Now()
+	early, late, none := &Group{deadline: now}, &Group{deadline: now.Add(time.Second)}, &Group{}
+	if got := ShutdownDeadline(late, none, early); !got.Equal(now) {
+		t.Errorf("deadline = %v, want %v", got, now)
+	}
+	if got := ShutdownDeadline(none); !got.IsZero() {
+		t.Errorf("deadline = %v, want zero", got)
+	}
+}

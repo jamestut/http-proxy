@@ -205,9 +205,10 @@ func TestAccessLogConnectHTTP1ByteCounts(t *testing.T) {
 	if _, err := io.ReadFull(br, got); err != nil {
 		t.Fatal(err)
 	}
-	// Nothing is logged while the tunnel is open.
-	if strings.Contains(out.String(), "CONNECT") {
-		t.Fatalf("logged before the tunnel closed:\n%s", out)
+	// Only the open line is logged while the tunnel is open.
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 open route=direct$`)
+	if strings.Count(out.String(), "\n") != 1 {
+		t.Fatalf("more than the open line before the tunnel closed:\n%s", out)
 	}
 	conn.Close()
 	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/1\.1" 200 sent=9 received=9 duration=\S+ route=direct$`)
@@ -240,6 +241,11 @@ func TestAccessLogConnectHTTP2ByteCounts(t *testing.T) {
 	got := make([]byte, len("h2 tunnel"))
 	if _, err := io.ReadFull(resp.Body, got); err != nil {
 		t.Fatal(err)
+	}
+	// Only the open line is logged while the tunnel is open.
+	out.waitFor(t, stamp+`127\.0\.0\.1:\d+ - "CONNECT `+regexp.QuoteMeta(target)+` HTTP/2\.0" 200 open route=direct$`)
+	if strings.Count(out.String(), "\n") != 1 {
+		t.Fatalf("more than the open line before the tunnel closed:\n%s", out)
 	}
 	writer.Close()
 	resp.Body.Close()

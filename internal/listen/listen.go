@@ -21,6 +21,7 @@ import (
 
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/inflight"
 	"http-proxy/internal/logging"
 )
 
@@ -189,6 +190,12 @@ type Group struct {
 	authTimeout atomic.Int64
 	tcp         atomic.Pointer[advanced.TCPConfig]
 	tcpErrors   *logging.RateLimiter
+	// conns counts the connections of the server that are not closed or
+	// hijacked. shutdownLimit is how long they have at shutdown, from the
+	// moment it starts. It is inflight.ShutdownLimit unless a test replaces
+	// it.
+	conns         inflight.Counter
+	shutdownLimit time.Duration
 
 	mu             sync.Mutex
 	listeners      map[netip.AddrPort]*listener
@@ -197,10 +204,12 @@ type Group struct {
 	tls            bool
 	prefaceTimeout time.Duration
 	serving        bool
-	stopped        bool
-	result         error
-	stop           chan struct{}
-	wg             sync.WaitGroup
+	// deadline is when the shutdown limit ends, once Serve is shutting down.
+	deadline time.Time
+	stopped  bool
+	result   error
+	stop     chan struct{}
+	wg       sync.WaitGroup
 }
 
 // listener is one open address.
@@ -465,11 +474,52 @@ func (g *Group) Close() error {
 	return errors.Join(errs...)
 }
 
+// closeAll closes every listener and every connection they accepted,
+// including the ones that a handler hijacked, and stops Reload from opening
+// more.
+func (g *Group) closeAll() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.shutdown = true
+	for addr, l := range g.listeners {
+		l.removed = true
+		l.closeAll()
+		delete(g.listeners, addr)
+	}
+}
+
+// ShutdownDeadline returns when the shutdown limit of g ends, which is five
+// seconds after Serve began to shut down. It is the zero time before that. The
+// caller that then waits for the handlers uses it as their deadline, so that
+// the connections and the handlers share the limit.
+func (g *Group) ShutdownDeadline() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.deadline
+}
+
+// ShutdownDeadline returns the earliest shutdown deadline of the groups that
+// have one, for a program that serves more than one group.
+func ShutdownDeadline(groups ...*Group) time.Time {
+	var first time.Time
+	for _, g := range groups {
+		if d := g.ShutdownDeadline(); !d.IsZero() && (first.IsZero() || d.Before(first)) {
+			first = d
+		}
+	}
+	return first
+}
+
 // Serve serves srv on every listener, including the ones that Reload opens
 // later, with TLS if tls is true. It returns when ctx is done, when srv is
 // closed, or when a listener stops that was not closed on purpose. Then it
-// closes srv and every listener. The error is http.ErrServerClosed unless a
-// listener failed.
+// closes srv, every listener, and every connection, including the hijacked
+// ones that srv does not know, so that the handlers that serve them return
+// soon. It waits for the connections to end, until the deadline that
+// ShutdownDeadline returns. A handler that was hijacked, or that serves an
+// HTTP/2 stream, may still be running then, so callers wait for their handlers
+// themselves, until the same deadline. The error is http.ErrServerClosed unless
+// a listener failed.
 func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 	g.mu.Lock()
 	if g.shutdown {
@@ -485,6 +535,18 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 		}
 	}
 	g.srv, g.tls, g.serving = srv, tls, true
+	previousState := srv.ConnState
+	srv.ConnState = func(c net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			g.conns.Begin()
+		case http.StateHijacked, http.StateClosed:
+			g.conns.End()
+		}
+		if previousState != nil {
+			previousState(c, state)
+		}
+	}
 	if previous := srv.ConnContext; previous != nil {
 		srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
 			return connContext(previous(ctx, c), c)
@@ -507,9 +569,18 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 		g.finish(http.ErrServerClosed)
 	case <-g.stop:
 	}
+	limit := g.shutdownLimit
+	if limit == 0 {
+		limit = inflight.ShutdownLimit
+	}
+	g.mu.Lock()
+	g.deadline = time.Now().Add(limit)
+	deadline := g.deadline
+	g.mu.Unlock()
 	_ = srv.Close()
-	g.Close()
+	g.closeAll()
 	g.wg.Wait()
+	g.conns.Wait(deadline)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.result

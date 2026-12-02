@@ -23,6 +23,7 @@ type service struct {
 	proxyConfig atomic.Pointer[proxy.Config]
 	listeners   *listen.Group
 	http        *http.Server
+	handler     proxy.Handler
 	log         *logging.Logger
 	mu          sync.Mutex
 }
@@ -53,7 +54,8 @@ func newService(path string) (_ *service, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s.http = listen.NewServer(proxy.NewProxyHandler(&s.proxyConfig, s.log), cfg.advanced.Listeners, s.log)
+	s.handler = proxy.NewProxyHandler(&s.proxyConfig, s.log)
+	s.http = listen.NewServer(s.handler, cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.http.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -108,6 +110,10 @@ func (s *service) Reload() error {
 func (s *service) Serve(ctx context.Context) error {
 	defer s.listeners.Close()
 	err := s.listeners.Serve(ctx, s.http, s.proxyConfig.Load().Certificate != nil)
+	// The connections are closed, so the requests that ran on them end and
+	// write their access log lines before the log is closed. They have what
+	// is left of the time that the connections had.
+	s.handler.WaitIdle("at shutdown", s.listeners.ShutdownDeadline())
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

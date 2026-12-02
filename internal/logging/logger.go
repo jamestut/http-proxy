@@ -9,6 +9,13 @@
 //
 //	2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
 //
+// A tunnel gets an open line as soon as it is established, and any other
+// request whose response is still running after a few seconds gets one, so
+// that long requests show up before they end. It has the same fields up to
+// the status, then "open", then the route:
+//
+//	2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 open route=office
+//
 // The level and whether the access log is enabled can change on reload.
 // Where the logs are written cannot, but reloading reopens the files so that
 // log rotation works.
@@ -45,6 +52,11 @@ type Logger struct {
 	mu     sync.Mutex // serializes Reload and Close, and guards cfg and closed
 	cfg    Config
 	closed bool
+
+	// limiters are the rate limiters that hold back a message for this
+	// logger. Close flushes them, so that the message is not lost.
+	limitersMu sync.Mutex
+	limiters   map[*RateLimiter]struct{}
 }
 
 // Open opens the logs described by cfg. Output without a file goes to stderr.
@@ -91,11 +103,49 @@ func (l *Logger) Reload(cfg Config) error {
 	return nil
 }
 
-// Close closes the log files. Later messages are discarded.
+// holdFor and release register a rate limiter that holds back a message for l,
+// and unregister it when the message is logged.
+func (l *Logger) holdFor(r *RateLimiter) {
+	if l == nil {
+		return
+	}
+	l.limitersMu.Lock()
+	defer l.limitersMu.Unlock()
+	if l.limiters == nil {
+		l.limiters = map[*RateLimiter]struct{}{}
+	}
+	l.limiters[r] = struct{}{}
+}
+
+func (l *Logger) release(r *RateLimiter) {
+	if l == nil {
+		return
+	}
+	l.limitersMu.Lock()
+	defer l.limitersMu.Unlock()
+	delete(l.limiters, r)
+}
+
+// flushLimiters logs the messages that rate limiters are still holding back.
+func (l *Logger) flushLimiters() {
+	l.limitersMu.Lock()
+	limiters := make([]*RateLimiter, 0, len(l.limiters))
+	for r := range l.limiters {
+		limiters = append(limiters, r)
+	}
+	l.limitersMu.Unlock()
+	for _, r := range limiters {
+		r.Flush()
+	}
+}
+
+// Close writes the messages that rate limiters are holding back, and closes
+// the log files. Later messages are discarded.
 func (l *Logger) Close() error {
 	if l == nil {
 		return nil
 	}
+	l.flushLimiters()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
@@ -201,11 +251,24 @@ type AccessRecord struct {
 	Err error
 }
 
-// Access writes an access log line if the access log is enabled.
+// Access writes the access log line of a finished request if the access log
+// is enabled.
 func (l *Logger) Access(r AccessRecord) {
-	if !l.AccessEnabled() {
-		return
+	if l.AccessEnabled() {
+		l.writeAccess(r)
 	}
+}
+
+// AccessAfterOpen writes the access log line of a finished request whose open
+// line AccessOpen wrote. It writes the line even if a reload has disabled the
+// access log since, so that every open line has its closing line.
+func (l *Logger) AccessAfterOpen(r AccessRecord) {
+	if l != nil {
+		l.writeAccess(r)
+	}
+}
+
+func (l *Logger) writeAccess(r AccessRecord) {
 	b := time.Now().AppendFormat(nil, timeFormat)
 	b = append(b, ' ')
 	b = r.appendFields(b)
@@ -218,6 +281,24 @@ func (l *Logger) Access(r AccessRecord) {
 	}
 	b = append(b, '\n')
 	_, _ = l.acc.Write(b)
+}
+
+// AccessOpen writes the access log line of a request that is still running,
+// if the access log is enabled, and reports whether it did. Only the client,
+// user, request, status, and route of r are used. The caller must then write
+// the line of the finished request with AccessAfterOpen.
+func (l *Logger) AccessOpen(r AccessRecord) bool {
+	if !l.AccessEnabled() {
+		return false
+	}
+	b := time.Now().AppendFormat(nil, timeFormat)
+	b = append(b, ' ')
+	b = r.appendFields(b)
+	b = append(b, " open route="...)
+	b = append(b, dash(r.Route)...)
+	b = append(b, '\n')
+	_, _ = l.acc.Write(b)
+	return true
 }
 
 // RequestFailed logs a failed request in the main log at the warn level, so

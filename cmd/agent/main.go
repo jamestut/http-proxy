@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -37,7 +36,7 @@ type service struct {
 	// advanced is the "advanced" setting of the active configuration. Reload
 	// holds mu while it uses it.
 	advanced advanced.Config
-	handler  http.Handler
+	handler  proxy.Handler
 	log      *logging.Logger
 	mu       sync.Mutex
 }

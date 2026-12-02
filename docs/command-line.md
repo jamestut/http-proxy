@@ -31,7 +31,7 @@ An `agent` that another agent replaces, or that the reverse proxy no longer has 
 
 | Signal | Effect |
 | --- | --- |
-| `SIGINT`, `SIGTERM` | Stop the program. Ctrl+C sends `SIGINT`. The program logs `received SIGTERM; shutting down` and exits. |
+| `SIGINT`, `SIGTERM` | Stop the program. Ctrl+C sends `SIGINT`. The program logs `received SIGTERM; shutting down` and exits. See [Shutdown](logging.md#shutdown) for what it does with open connections. |
 | `SIGHUP` | Reload the configuration. A failed reload is logged and the program keeps running. |
 
 ## One instance per configuration file

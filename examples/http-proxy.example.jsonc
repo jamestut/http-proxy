@@ -29,14 +29,14 @@
     // Optional | Default: stderr | Reload: requires restart (reload rejected)
     // "file": "http-proxy.log",
 
-    // Per-request access log settings (one line per proxied request).
+    // Access log settings. See docs/logging.md#access-log.
     // Optional | Default: off | Reload: see keys inside
     "access": {
       // File for the access log (appended; created at startup even when off; reopened on every reload).
       // Optional | Default: stderr | Reload: requires restart (reload rejected)
       // "file": "http-proxy-access.log",
 
-      // Write one access log line per proxied request.
+      // Write the access log lines of proxied requests. See docs/logging.md#open-lines.
       // Optional | Default: false | Reload: applies
       "enabled": false
     }

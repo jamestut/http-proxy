@@ -107,3 +107,5 @@ http-proxy: reload: config /etc/http-proxy/config.json: log.file: changing the l
 ```
 
 Every reload reopens the log files, which is how log rotation works. See [Rotate log files](logging.md#rotate-log-files).
+
+Disabling `log.access.enabled` while requests are running: see [Open lines](logging.md#open-lines).
