@@ -89,7 +89,7 @@ The agent connects out to the reverse proxy with one HTTP/2 connection, the link
 
 `agent_link.max_tunnels` is the number of tunnels that can be open on the link at once. Both programs enforce it, and the lower of the two values applies. At the limit, a new request fails at once with `502`, and the log names the setting, such as `reverse agent "remote" already has <number> open tunnels, the limit of advanced.agent_link.max_tunnels`. The reverse proxy counts the tunnels of each agent apart. When the limit of the agent is the lower one, the log says that the agent refused the tunnel, such as `reverse agent "remote" refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels`.
 
-A change of `max_tunnels` in `reverse-proxy` applies to new requests as soon as it is reloaded. The agent has its own outcome, see the [examples](../examples/agent.example.jsonc). The link keeps the total buffer that it started with, `max_tunnels` x `tunnel_buffer` of the time when the agent connected, until the agent connects again. After you raise `max_tunnels`, reconnect the agent so that all its tunnels can fill their own buffers.
+A change of `max_tunnels` in `reverse-proxy` applies to new requests as soon as it is reloaded. The agent has its own outcome, see [the agent's example](../examples/agent.example.jsonc). The link keeps the total buffer that it started with, `max_tunnels` x `tunnel_buffer` of the time when the agent connected, until the agent connects again. After you raise `max_tunnels`, reconnect the agent so that all its tunnels can fill their own buffers.
 
 ### Tunnel buffer
 
