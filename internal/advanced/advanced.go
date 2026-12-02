@@ -28,12 +28,15 @@ const (
 	// Listeners are the timeouts of the HTTP servers that accept clients
 	// and agents.
 	Listeners Group = 1 << iota
+	// Targets are the limits on reaching the destination of a request.
+	Targets
 )
 
 // Config is the validated "advanced" object. The settings of a group that the
 // program does not accept stay zero.
 type Config struct {
 	Listeners ListenersConfig
+	Targets   TargetsConfig
 }
 
 // groupDef describes one group: its key, the type its object decodes into,
@@ -44,8 +47,10 @@ type groupDef struct {
 	raw   reflect.Type
 	parse func(cfg *Config, raw any) error
 	// check returns the error for a setting that changed but needs a restart.
+	// It is nil for a group whose settings all apply on reload.
 	check func(old, cfg *Config) error
-	// warn logs the settings that changed and apply only later.
+	// warn logs the settings that changed and apply only later. It is nil
+	// for a group with no such settings.
 	warn func(log *logging.Logger, old, cfg *Config)
 }
 
@@ -66,6 +71,7 @@ func define[T any](key string, bit Group, parse func(cfg *Config, raw *T) error,
 // groups lists every group in the order they appear in the examples.
 var groups = []groupDef{
 	define("listeners", Listeners, parseListeners, checkListeners, warnListeners),
+	define("targets", Targets, parseTargets, nil, nil),
 }
 
 // SettingsType returns the type that the "advanced" object of a program that
@@ -118,6 +124,9 @@ func Parse(data json.RawMessage, accepted Group) (Config, error) {
 // that need a restart.
 func CheckReload(old, cfg Config) error {
 	for _, g := range groups {
+		if g.check == nil {
+			continue
+		}
 		if err := g.check(&old, &cfg); err != nil {
 			return err
 		}
@@ -129,7 +138,9 @@ func CheckReload(old, cfg Config) error {
 // only to connections made after the reload.
 func WarnReload(log *logging.Logger, old, cfg Config) {
 	for _, g := range groups {
-		g.warn(log, &old, &cfg)
+		if g.warn != nil {
+			g.warn(log, &old, &cfg)
+		}
 	}
 }
 

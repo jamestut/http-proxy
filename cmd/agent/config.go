@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
@@ -33,7 +34,12 @@ type fileConfig struct {
 	Agent *rawAgent         `json:"agent"`
 	Log   *logging.Settings `json:"log"`
 	Proxy json.RawMessage   `json:"proxy"`
+	// Advanced is last, as it is in the example.
+	Advanced json.RawMessage `json:"advanced"`
 }
+
+// advancedGroups are the groups of "advanced" that the agent accepts.
+const advancedGroups = advanced.Targets
 
 type snapshot struct {
 	log     logging.Config
@@ -117,6 +123,11 @@ func parseConfig(path string) (*snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	adv, err := advanced.Parse(raw.Advanced, advancedGroups)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ConnectTimeout = adv.Targets.ConnectTimeout
 	return &snapshot{log: logConfig, proxy: cfg, options: opts, plain: u.Scheme == "http"}, nil
 }
 

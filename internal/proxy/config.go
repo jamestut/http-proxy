@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -38,8 +39,23 @@ type Config struct {
 	Auth        *AuthConfig
 	Upstreams   map[string]*Upstream
 	Certificate *tls.Certificate
-	policy      policy
+	// ConnectTimeout is how long a request has to reach its destination by
+	// any route. The programs set it from advanced.targets.connect_timeout;
+	// zero means the default.
+	ConnectTimeout time.Duration
+	policy         policy
 }
+
+// connectTimeout returns the time limit for reaching a destination.
+func (c *Config) connectTimeout() time.Duration {
+	if c.ConnectTimeout > 0 {
+		return c.ConnectTimeout
+	}
+	return defaultConnectTimeout
+}
+
+// defaultConnectTimeout matches the default of advanced.targets.connect_timeout.
+const defaultConnectTimeout = 30 * time.Second
 
 type Credential struct {
 	Username string `json:"username"`

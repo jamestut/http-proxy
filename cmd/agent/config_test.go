@@ -172,3 +172,29 @@ func TestConfigTrustsCA(t *testing.T) {
 		t.Fatalf("agent.ca certificate is not trusted: %v", err)
 	}
 }
+
+func TestAdvancedTargetsConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	load := func(advanced string) (*snapshot, error) {
+		data := `{"agent":{"address":"https://example.com:8443","auth":{"type":"basic","username":"agent1","password":"secret"}},"proxy":{}` + advanced + `}`
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return loadConfig(path)
+	}
+	cfg, err := load("")
+	if err != nil || cfg.proxy.ConnectTimeout != 30*time.Second {
+		t.Fatalf("default: %v, %v", cfg, err)
+	}
+	if cfg, err = load(`,"advanced":{"targets":{"connect_timeout":4}}`); err != nil || cfg.proxy.ConnectTimeout != 4*time.Second {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+	for advanced, want := range map[string]string{
+		`,"advanced":{"targets":{"connect_timeout":0}}`: "advanced.targets.connect_timeout: must be a number of seconds greater than 0, not 0",
+		`,"advanced":{"listeners":{}}`:                  `advanced: unknown field "listeners"`,
+	} {
+		if _, err := load(advanced); err == nil || err.Error() != "config "+path+": "+want {
+			t.Errorf("%s: error = %v, want %q", advanced, err, want)
+		}
+	}
+}

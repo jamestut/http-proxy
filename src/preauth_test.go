@@ -291,3 +291,21 @@ func TestAdvancedListenersReload(t *testing.T) {
 		t.Errorf("unexpected warnings:\n%s", readLog(t, mainLog))
 	}
 }
+
+func TestAdvancedTargetsConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	runtimeWrite(t, path, `{"proxy":{}}`)
+	cfg, err := loadConfig(path)
+	if err != nil || cfg.proxy.ConnectTimeout != 30*time.Second {
+		t.Fatalf("default: %v, %v", cfg, err)
+	}
+	runtimeWrite(t, path, `{"proxy":{},"advanced":{"targets":{"connect_timeout":4}}}`)
+	if cfg, err = loadConfig(path); err != nil || cfg.proxy.ConnectTimeout != 4*time.Second {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+	runtimeWrite(t, path, `{"proxy":{},"advanced":{"targets":{"connect_timeout":0}}}`)
+	want := "config " + path + ": advanced.targets.connect_timeout: must be a number of seconds greater than 0, not 0"
+	if _, err := loadConfig(path); err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}

@@ -175,5 +175,22 @@
     "domain": {
       "*.example.com": "office"
     }
+  },
+
+  // --------------------------------------------------------------------------
+  // Advanced
+  // --------------------------------------------------------------------------
+  // Tuning keys that most configurations never set. Every group and key is optional.
+  // See docs/configuration.md.
+  // Optional | Default: all defaults below | Reload: see keys inside
+  "advanced": {
+    // Limits for reaching the destination of a request.
+    // Optional | Default: all defaults below | Reload: see keys inside
+    "targets": {
+      // Seconds a request has to reach its destination by any route: the DNS lookup, connecting to
+      // its addresses, and an upstream proxy's CONNECT reply. See docs/routing.md.
+      // Optional | Default: 30 | Reload: applies to new requests
+      "connect_timeout": 30
+    }
   }
 }

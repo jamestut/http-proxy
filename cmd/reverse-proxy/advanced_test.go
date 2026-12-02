@@ -76,3 +76,17 @@ func TestAdvancedListenersReload(t *testing.T) {
 		t.Errorf("log lacks exactly one warning:\n%s", e.log())
 	}
 }
+
+func TestAdvancedTargetsConfig(t *testing.T) {
+	e := newLogTestEnv(t)
+	e.write(nil, map[string]any{})
+	cfg, err := loadConfig(e.path)
+	if err != nil || cfg.proxy.ConnectTimeout != 30*time.Second {
+		t.Fatalf("default: %v, %v", cfg, err)
+	}
+	e.advanced = map[string]any{"targets": map[string]any{"connect_timeout": 4}}
+	e.write(nil, map[string]any{})
+	if cfg, err = loadConfig(e.path); err != nil || cfg.proxy.ConnectTimeout != 4*time.Second {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+}

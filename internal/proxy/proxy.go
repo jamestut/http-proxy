@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -29,15 +28,13 @@ import (
 type proxyHandler struct {
 	current *atomic.Pointer[Config]
 	dial    func(context.Context, string, string) (net.Conn, error)
+	// netDial opens TCP connections to destinations and upstreams. It is
+	// net.Dialer.DialContext unless a test replaces it.
+	netDial func(ctx context.Context, network, address string) (net.Conn, error)
 	log     *logging.Logger
 	mu      sync.Mutex
 	config  *Config
 	pools   map[string]*upstreamPool
-}
-
-type upstreamPool struct {
-	mu   sync.Mutex
-	conn *http2.ClientConn
 }
 
 // NewProxyHandler returns a handler that routes requests by the current
@@ -484,10 +481,20 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 	return nil, last
 }
 
+// dialTCP opens a TCP connection to address within limit.
+func (p *proxyHandler) dialTCP(ctx context.Context, limit time.Duration, address string) (net.Conn, error) {
+	if p.netDial != nil {
+		ctx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		return p.netDial(ctx, "tcp", address)
+	}
+	return (&net.Dialer{Timeout: limit}).DialContext(ctx, "tcp", address)
+}
+
 func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string, info *requestInfo) (net.Conn, error) {
 	info.setRoute(route)
 	if route == nil {
-		return (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", target)
+		return p.dialTCP(ctx, cfg.connectTimeout(), target)
 	}
 	up := cfg.Upstreams[*route]
 	if up == nil {
@@ -499,89 +506,18 @@ func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string
 	return p.dialUpstream(ctx, cfg, *route, up, target)
 }
 
-func (p *proxyHandler) pool(cfg *Config, name string) *upstreamPool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.current.Load() != cfg {
-		return &upstreamPool{}
-	}
-	if p.config != cfg {
-		p.config, p.pools = cfg, make(map[string]*upstreamPool)
-	}
-	if p.pools[name] == nil {
-		p.pools[name] = &upstreamPool{}
-	}
-	return p.pools[name]
-}
-
-func (p *proxyHandler) dialUpstream(ctx context.Context, cfg *Config, name string, up *Upstream, target string) (net.Conn, error) {
-	pool := p.pool(cfg, name)
-	pool.mu.Lock()
-	if pool.conn != nil && pool.conn.CanTakeNewRequest() {
-		cc := pool.conn
-		pool.mu.Unlock()
-		p.log.Debugf("reusing the HTTP/2 connection to upstream %q", name)
-		return connectH2(ctx, cc, up.Auth, target)
-	}
-	address, err := destination(up.URL.Host, map[bool]string{true: "443", false: "80"}[up.URL.Scheme == "https"])
-	if err != nil {
-		pool.mu.Unlock()
-		return nil, err
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(dialCtx, "tcp", address)
-	if err != nil {
-		pool.mu.Unlock()
-		return nil, err
-	}
-	if up.URL.Scheme == "https" {
-		tlsConn := tls.Client(conn, &tls.Config{RootCAs: up.Roots, ServerName: up.URL.Hostname(), NextProtos: []string{"h2", "http/1.1"}, MinVersion: tls.VersionTLS12})
-		if err = tlsConn.HandshakeContext(dialCtx); err != nil {
-			conn.Close()
-			pool.mu.Unlock()
-			return nil, err
-		}
-		conn = tlsConn
-		if tlsConn.ConnectionState().NegotiatedProtocol == "h2" {
-			cc, err := (&http2.Transport{IdleConnTimeout: 30 * time.Second}).NewClientConn(conn)
-			if err != nil {
-				conn.Close()
-				pool.mu.Unlock()
-				return nil, err
-			}
-			pool.conn = cc
-			pool.mu.Unlock()
-			p.log.Debugf("connected to upstream %q over HTTP/2", name)
-			return connectH2(ctx, cc, up.Auth, target)
-		}
-	} else if up.H2C {
-		cc, err := (&http2.Transport{AllowHTTP: true, IdleConnTimeout: 30 * time.Second}).NewClientConn(conn)
-		if err != nil {
-			conn.Close()
-			pool.mu.Unlock()
-			return nil, err
-		}
-		pool.conn = cc
-		pool.mu.Unlock()
-		p.log.Debugf("connected to upstream %q over HTTP/2 (h2c)", name)
-		return connectH2(ctx, cc, up.Auth, target)
-	}
-	pool.mu.Unlock()
-	return connectH1(ctx, conn, up.Auth, target)
-}
-
 func setUpstreamAuth(h http.Header, auth *Credential) {
 	if auth != nil {
 		h.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(auth.Username+":"+auth.Password)))
 	}
 }
 
-func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target string) (net.Conn, error) {
+// connectH1 asks the upstream proxy on conn to open a tunnel to target. The
+// reply must arrive by deadline.
+func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target string, deadline time.Time) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	_ = conn.SetDeadline(deadline)
 	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
 	setUpstreamAuth(req.Header, auth)
 	if err := req.Write(conn); err != nil {
@@ -615,9 +551,11 @@ func (c *bufferedConn) CloseWrite() error {
 	return nil
 }
 
-func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, target string) (net.Conn, error) {
+// connectH2 opens a tunnel to target on the HTTP/2 connection to an upstream
+// proxy. The reply must arrive by deadline, which does not limit the tunnel.
+func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, target string, deadline time.Time) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(30*time.Second, cancel)
+	timer := time.AfterFunc(time.Until(deadline), cancel)
 	reader, writer := io.Pipe()
 	req := (&http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: make(http.Header), Body: reader}).WithContext(ctx)
 	setUpstreamAuth(req.Header, auth)

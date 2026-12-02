@@ -40,6 +40,42 @@ func TestParseListeners(t *testing.T) {
 	}
 }
 
+func TestParseTargets(t *testing.T) {
+	for _, raw := range []string{"", `{}`, `{"targets": {}}`} {
+		cfg, err := parse(t, raw, Targets)
+		if err != nil || cfg.Targets.ConnectTimeout != 30*time.Second {
+			t.Errorf("%q: %+v, %v; want 30s", raw, cfg.Targets, err)
+		}
+	}
+	cfg, err := parse(t, `{"targets": {"connect_timeout": 7}}`, Listeners|Targets)
+	if err != nil || cfg.Targets.ConnectTimeout != 7*time.Second || cfg.Listeners.AuthTimeout != DefaultAuthTimeout {
+		t.Fatalf("%+v, %v", cfg, err)
+	}
+	for raw, want := range map[string]string{
+		`{"targets": {"connect_timeout": 0}}`:   "advanced.targets.connect_timeout: must be a number of seconds greater than 0, not 0",
+		`{"targets": {"connect_timeout": 1.5}}`: "advanced.targets.connect_timeout: must be a whole number, not 1.5",
+		`{"targets": {"bogus": 1}}`:             `advanced.targets: unknown field "bogus"`,
+		`{"targets": {}}`:                       `advanced: unknown field "targets"`,
+	} {
+		accepted := Targets
+		if raw == `{"targets": {}}` {
+			accepted = Listeners
+		}
+		if _, err := parse(t, raw, accepted); err == nil || err.Error() != want {
+			t.Errorf("%s: error = %v, want %q", raw, err, want)
+		}
+	}
+}
+
+func TestTargetsChangeOnReload(t *testing.T) {
+	old, _ := parse(t, ``, Targets)
+	changed, _ := parse(t, `{"targets": {"connect_timeout": 5}}`, Targets)
+	if err := CheckReload(old, changed); err != nil {
+		t.Errorf("connect_timeout is reloadable: %v", err)
+	}
+	WarnReload(nil, old, changed)
+}
+
 func TestParseErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name, advanced string
