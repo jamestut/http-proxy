@@ -9,8 +9,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/listen"
@@ -69,7 +69,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.proxy.Certificate != nil {
 		clientScheme = "HTTPS"
 	}
-	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme}, cfg.listen, s.log)
+	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +82,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.certificate != nil {
 		agentScheme = "HTTPS"
 	}
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme}, cfg.agentListen, s.log)
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.agentListen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +93,11 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
 	s.reverse.SetPing(cfg.pingIdle, cfg.pingTimeout)
-	s.clientHTTP = &http.Server{Handler: proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	s.clientHTTP = listen.NewServer(proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log), cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
 	}
-	s.agentHTTP = &http.Server{Handler: s.reverse.Handler(), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	s.agentHTTP = listen.NewServer(s.reverse.Handler(), cfg.advanced.Listeners, s.log)
 	if cfg.certificate != nil {
 		s.agentHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}
 	}
@@ -132,6 +132,9 @@ func (s *service) Reload() error {
 	if (cfg.certificate == nil) != (old.certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart"))
 	}
+	if err := advanced.CheckReload(old.advanced, cfg.advanced); err != nil {
+		return configfile.Wrap(s.path, err)
+	}
 	// The log reload is the last step that can fail, and it changes nothing when it does.
 	if err := s.log.Reload(cfg.log); err != nil {
 		return configfile.Wrap(s.path, err)
@@ -149,6 +152,9 @@ func (s *service) Reload() error {
 	// with them and drops those that did not.
 	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
 	s.warnAgentListenerChanges(old, cfg)
+	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
+	s.clientListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
+	s.agentListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)

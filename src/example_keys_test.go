@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile/configtest"
 	"http-proxy/internal/proxy"
 )
@@ -13,7 +14,10 @@ import (
 func TestExampleHasEveryKey(t *testing.T) {
 	keys := configtest.CheckExample(t, "../examples/http-proxy.example.jsonc",
 		reflect.TypeFor[fileConfig](),
-		map[string]reflect.Type{"proxy": reflect.TypeFor[proxy.Settings]()},
+		map[string]reflect.Type{
+			"proxy":    reflect.TypeFor[proxy.Settings](),
+			"advanced": advanced.SettingsType(advancedGroups),
+		},
 		nil)
 	t.Logf("keys: %q", configtest.Sorted(keys))
 }

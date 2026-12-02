@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
@@ -14,12 +15,18 @@ type fileConfig struct {
 	Listen []configfile.ListenEntry `json:"listen"`
 	Log    *logging.Settings        `json:"log"`
 	Proxy  json.RawMessage          `json:"proxy"`
+	// Advanced is last, as it is in the example.
+	Advanced json.RawMessage `json:"advanced"`
 }
 
+// advancedGroups are the groups of "advanced" that http-proxy accepts.
+const advancedGroups = advanced.Listeners
+
 type config struct {
-	listen configfile.Listen
-	log    logging.Config
-	proxy  *proxy.Config
+	listen   configfile.Listen
+	log      logging.Config
+	proxy    *proxy.Config
+	advanced advanced.Config
 }
 
 func loadConfig(path string) (*config, error) {
@@ -47,5 +54,9 @@ func parseConfig(path string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &config{listen: listen, log: logConfig, proxy: p}, nil
+	adv, err := advanced.Parse(raw.Advanced, advancedGroups)
+	if err != nil {
+		return nil, err
+	}
+	return &config{listen: listen, log: logConfig, proxy: p, advanced: adv}, nil
 }

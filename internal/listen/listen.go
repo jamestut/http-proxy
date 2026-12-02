@@ -4,6 +4,7 @@ package listen
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -12,9 +13,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 )
@@ -29,6 +32,70 @@ func ServerProtocols() *http.Protocols {
 	return &p
 }
 
+// NewServer returns an http.Server for the listeners of a program, with the
+// protocols, timeouts, and error log that every program uses. Every program
+// builds its servers here, so that they behave alike.
+func NewServer(handler http.Handler, cfg advanced.ListenersConfig, log *logging.Logger) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		Protocols:         ServerProtocols(),
+		ReadHeaderTimeout: cfg.HeaderTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: cfg.PingIdle,
+			PingTimeout:     cfg.PingTimeout,
+		},
+		ErrorLog: log.ErrorLog(),
+	}
+}
+
+// drainGrace is how long net/http may keep reading the unread request body
+// after a reply that closes the connection.
+const drainGrace = time.Second
+
+// CloseAfterReply makes the reply to a request that is not accepted close the
+// connection. Handlers call it before they reject a request that has not been
+// marked with MarkAccepted. On HTTP/1.1 net/http then sends the reply without
+// first reading the request body, which a client that never sends it would
+// keep waiting for, and on HTTP/2 it sends GOAWAY.
+//
+// After the handler returns, HTTP/1.1 still reads and discards what is left of
+// the body before it closes the connection, however long that takes. The read
+// deadline limits that to drainGrace, which is long enough for a client that
+// sent its body along with the headers to see the reply.
+func CloseAfterReply(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+	// A response writer that has no read deadline leaves the connection to
+	// the auth timeout.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(drainGrace))
+}
+
+type acceptedKey struct{}
+
+// MarkAccepted tells the listener that the request of ctx got past
+// authentication, so the connection it came in on is no longer closed for
+// being unauthenticated. A connection that is not accepted within the group's
+// auth timeout of being opened is closed. It does nothing for a context that
+// does not belong to a listener, and after the first call on a connection.
+func MarkAccepted(ctx context.Context) {
+	if c, ok := ctx.Value(acceptedKey{}).(*trackedConn); ok {
+		c.accept()
+	}
+}
+
+// connContext puts the connection that net/http sees into the context of its
+// requests, for MarkAccepted. For HTTPS that is a TLS connection around the
+// tracked one.
+func connContext(ctx context.Context, c net.Conn) context.Context {
+	if tc, ok := c.(*tls.Conn); ok {
+		c = tc.NetConn()
+	}
+	if tc, ok := c.(*trackedConn); ok {
+		return context.WithValue(ctx, acceptedKey{}, tc)
+	}
+	return ctx
+}
+
 // Options describe a group of listeners.
 type Options struct {
 	// Field is the path of the setting in the configuration file, such as
@@ -39,6 +106,10 @@ type Options struct {
 	For string
 	// Scheme is "HTTP" or "HTTPS". It only appears in log lines.
 	Scheme string
+	// AuthTimeout is how long a new connection has to make its first accepted
+	// request, see MarkAccepted. Zero means no limit. SetAuthTimeout changes
+	// it for later connections.
+	AuthTimeout time.Duration
 }
 
 // Group is the listeners of one "listen" setting. Its addresses change when
@@ -48,6 +119,8 @@ type Group struct {
 	log  *logging.Logger
 	// listen opens one listener. Tests replace it.
 	listen func(network, address string) (net.Listener, error)
+
+	authTimeout atomic.Int64
 
 	mu             sync.Mutex
 	listeners      map[netip.AddrPort]*listener
@@ -84,6 +157,7 @@ func Open(opts Options, cfg configfile.Listen, log *logging.Logger) (*Group, err
 
 func open(opts Options, cfg configfile.Listen, log *logging.Logger, listen func(network, address string) (net.Listener, error)) (*Group, error) {
 	g := &Group{opts: opts, log: log, listen: listen, listeners: map[netip.AddrPort]*listener{}, stop: make(chan struct{})}
+	g.authTimeout.Store(int64(opts.AuthTimeout))
 	if err := g.open(cfg); err != nil {
 		g.Close()
 		return nil, err
@@ -138,6 +212,8 @@ func (g *Group) add(addr netip.AddrPort) error {
 		return err
 	}
 	l := &listener{trackedListener: newTrackedListener(ln)}
+	l.authTimeout = &g.authTimeout
+	l.onAuthTimeout = g.logAuthTimeout
 	g.listeners[addr] = l
 	if g.serving {
 		g.start(l)
@@ -173,6 +249,16 @@ func (g *Group) listening() string {
 		return "listening"
 	}
 	return "listening for " + g.opts.For
+}
+
+// SetAuthTimeout changes the auth timeout for the connections accepted from
+// now on.
+func (g *Group) SetAuthTimeout(d time.Duration) {
+	g.authTimeout.Store(int64(d))
+}
+
+func (g *Group) logAuthTimeout(c *trackedConn, d time.Duration) {
+	g.log.Debugf("closed connection from %s: no accepted request within %s", c.RemoteAddr(), d)
 }
 
 // Addrs returns the addresses of the open listeners, in order.
@@ -306,6 +392,13 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 		return http.ErrServerClosed
 	}
 	g.srv, g.tls, g.serving = srv, tls, true
+	if previous := srv.ConnContext; previous != nil {
+		srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+			return connContext(previous(ctx, c), c)
+		}
+	} else {
+		srv.ConnContext = connContext
+	}
 	if !tls && srv.ReadHeaderTimeout > 0 && srv.Protocols != nil && srv.Protocols.UnencryptedHTTP2() {
 		g.prefaceTimeout = srv.ReadHeaderTimeout
 	} else {

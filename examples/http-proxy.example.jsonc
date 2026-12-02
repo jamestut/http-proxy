@@ -149,5 +149,39 @@
       "*.example.com": "office",
       "internal.example.com": null
     }
+  },
+
+  // --------------------------------------------------------------------------
+  // Advanced
+  // --------------------------------------------------------------------------
+  // Tuning keys that most configurations never set. Every group and key is optional.
+  // See docs/configuration.md.
+  // Optional | Default: all defaults below | Reload: see keys inside
+  "advanced": {
+    // Limits for connections from clients.
+    // Optional | Default: all defaults below | Reload: see keys inside
+    "listeners": {
+      // Seconds a new connection has to make its first accepted request (one that passes
+      // authentication). A connection that does not is closed.
+      // Optional | Default: 10 | Reload: next connection (logs warning)
+      "auth_timeout": 10,
+
+      // Seconds a client has to send the request headers (and, for h2c, the HTTP/2 preface).
+      // Optional | Default: 10 | Reload: requires restart (reload rejected)
+      "header_timeout": 10,
+
+      // Seconds an HTTP/1.1 connection may wait idle for its next request before it is closed.
+      // Optional | Default: 120 | Reload: requires restart (reload rejected)
+      "idle_timeout": 120,
+
+      // Seconds an HTTP/2 connection may be quiet before an HTTP/2 PING frame is sent to check
+      // that the peer is alive.
+      // Optional | Default: 30 | Reload: requires restart (reload rejected)
+      "ping_idle": 30,
+
+      // Seconds to wait for the reply to an HTTP/2 PING frame before closing the connection.
+      // Optional | Default: 15 | Reload: requires restart (reload rejected)
+      "ping_timeout": 15
+    }
   }
 }

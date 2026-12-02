@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
 
@@ -56,16 +57,21 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	info := newRequestInfo(r)
 	defer p.finish(info)
 	cfg := p.current.Load()
+	// A reply before the request is accepted closes the connection, so that an
+	// unauthenticated client cannot hold it open.
 	if cfg == nil {
+		listen.CloseAfterReply(w)
 		info.reject(w, "proxy unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	user, ok := proxyAuthorized(r, cfg.Auth)
 	if !ok {
+		listen.CloseAfterReply(w)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="http-proxy", charset="UTF-8"`)
 		info.reject(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
+	listen.MarkAccepted(r.Context())
 	info.user = user
 	if r.Method == http.MethodConnect {
 		p.serveConnect(w, r, cfg, info)

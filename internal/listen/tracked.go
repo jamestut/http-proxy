@@ -24,6 +24,13 @@ type trackedListener struct {
 	closed         bool
 	prefaceTimeout time.Duration
 	conns          map[*trackedConn]struct{}
+	// authTimeout is the time a new connection has to make an accepted
+	// request, shared by the listeners of a group and read on every accept so
+	// that a reload applies to the next connection. Zero disables it.
+	authTimeout *atomic.Int64
+	// onAuthTimeout runs when a connection is closed for not being accepted
+	// in time.
+	onAuthTimeout func(*trackedConn, time.Duration)
 }
 
 func newTrackedListener(ln net.Listener) *trackedListener {
@@ -49,6 +56,16 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	}
 	c := &trackedConn{Conn: conn, owner: l, prefaceTimeout: l.prefaceTimeout}
 	l.conns[c] = struct{}{}
+	if l.authTimeout != nil {
+		if d := time.Duration(l.authTimeout.Load()); d > 0 {
+			c.authTimer.Store(time.AfterFunc(d, func() {
+				if l.onAuthTimeout != nil {
+					l.onAuthTimeout(c, d)
+				}
+				_ = c.Close()
+			}))
+		}
+	}
 	return c, nil
 }
 
@@ -84,6 +101,21 @@ type trackedConn struct {
 	prefaceLen     int
 	prefaceArmed   bool
 	prefaceDone    atomic.Bool
+	// authTimer closes the connection if it is not accepted in time. It is
+	// nil if there is no such limit, and stopped once the connection is
+	// accepted.
+	authTimer atomic.Pointer[time.Timer]
+}
+
+// accept stops the authentication timer for good.
+func (c *trackedConn) accept() {
+	c.stopAuthTimer()
+}
+
+func (c *trackedConn) stopAuthTimer() {
+	if t := c.authTimer.Load(); t != nil {
+		t.Stop()
+	}
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
@@ -127,6 +159,7 @@ func (c *trackedConn) SetReadDeadline(t time.Time) error {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
+		c.stopAuthTimer()
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
 		c.owner.mu.Unlock()

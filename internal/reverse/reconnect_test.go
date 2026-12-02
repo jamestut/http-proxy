@@ -83,6 +83,8 @@ func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	serverLog, serverOut := testLogger(t)
 	agentLog, agentOut := testLogger(t)
 	s, ts, roots := registrationServer(t, &serverPassword, serverLog)
+	// This test counts every failed login, so none may be held back.
+	s.failedLogins = logging.NewRateLimiter(0)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {

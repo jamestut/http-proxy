@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
@@ -29,7 +30,12 @@ type fileConfig struct {
 	AgentListener *agentListenerConfig     `json:"agent_listener"`
 	Log           *logging.Settings        `json:"log"`
 	Proxy         json.RawMessage          `json:"proxy"`
+	// Advanced is last, as it is in the example.
+	Advanced json.RawMessage `json:"advanced"`
 }
+
+// advancedGroups are the groups of "advanced" that reverse-proxy accepts.
+const advancedGroups = advanced.Listeners
 
 type config struct {
 	listen      configfile.Listen
@@ -40,6 +46,7 @@ type config struct {
 	pingTimeout time.Duration
 	log         logging.Config
 	proxy       *proxy.Config
+	advanced    advanced.Config
 }
 
 func loadConfig(path string) (*config, error) {
@@ -86,6 +93,9 @@ func parseConfig(path string) (*config, error) {
 		return nil, err
 	}
 	if cfg.proxy, err = proxy.ParseConfig(raw.Proxy, path, proxy.Reverse); err != nil {
+		return nil, err
+	}
+	if cfg.advanced, err = advanced.Parse(raw.Advanced, advancedGroups); err != nil {
 		return nil, err
 	}
 	return cfg, nil

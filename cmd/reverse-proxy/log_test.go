@@ -31,6 +31,9 @@ type logTestEnv struct {
 	agentAddrs  []string
 	// proxy is the "proxy" object that write puts in the configuration.
 	proxy map[string]any
+	// advanced is the "advanced" object that write puts in the configuration,
+	// if it is not nil.
+	advanced map[string]any
 }
 
 func newLogTestEnv(t *testing.T) *logTestEnv {
@@ -67,6 +70,9 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	value := map[string]any{"listen": listenObject(e.t, clientAddrs...), "agent_listener": listener, "log": log, "proxy": map[string]any{}}
 	if e.proxy != nil {
 		value["proxy"] = e.proxy
+	}
+	if e.advanced != nil {
+		value["advanced"] = e.advanced
 	}
 	data, err := json.Marshal(value)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile/configtest"
 	"http-proxy/internal/proxy"
 )
@@ -13,7 +14,10 @@ import (
 func TestExampleHasEveryKey(t *testing.T) {
 	keys := configtest.CheckExample(t, "../../examples/reverse-proxy.example.jsonc",
 		reflect.TypeFor[fileConfig](),
-		map[string]reflect.Type{"proxy": reflect.TypeFor[proxy.Settings]()},
+		map[string]reflect.Type{
+			"proxy":    reflect.TypeFor[proxy.Settings](),
+			"advanced": advanced.SettingsType(advancedGroups),
+		},
 		map[string]string{
 			// Agents connect to the reverse proxy and are identified by
 			// their upstream credentials, so an upstream has no address

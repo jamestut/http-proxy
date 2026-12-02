@@ -543,11 +543,12 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
-	if status, reused := request("first"); status != http.StatusProxyAuthRequired || !reused {
-		t.Fatalf("old credentials after reload: status %d, reused %v", status, reused)
-	}
 	if status, reused := request("second"); status == http.StatusProxyAuthRequired || !reused {
 		t.Fatalf("new credentials after reload: status %d, reused %v", status, reused)
+	}
+	// A rejection closes the connection, so the old credentials are tried last.
+	if status, reused := request("first"); status != http.StatusProxyAuthRequired || !reused {
+		t.Fatalf("old credentials after reload: status %d, reused %v", status, reused)
 	}
 }
 
@@ -688,6 +689,19 @@ func TestRuntimeH2CRequestsConnectAndReload(t *testing.T) {
 
 	assertEcho(pw1, rb1, "existing tunnel after reload")
 
+	if status, body, reused := httpRequest("second"); status != http.StatusOK || body != "origin ok" || !reused {
+		t.Fatalf("new credentials HTTP after reload: status %d, body %q, reused %v", status, body, reused)
+	}
+	status, pw2, rb2 := openTunnel("second")
+	defer pw2.Close()
+	defer rb2.Close()
+	if status != http.StatusOK {
+		t.Fatalf("new credentials CONNECT after reload: status %d", status)
+	}
+	assertEcho(pw2, rb2, "new tunnel after reload")
+
+	// A rejection closes the connection, so the old credentials are tried
+	// last, after the checks that need the open connections.
 	if status, _, reused := httpRequest("first"); status != http.StatusProxyAuthRequired || !reused {
 		t.Fatalf("old credentials HTTP after reload: status %d, reused %v", status, reused)
 	}
@@ -699,17 +713,6 @@ func TestRuntimeH2CRequestsConnectAndReload(t *testing.T) {
 		pwOld.Close()
 		rbOld.Close()
 	}
-
-	if status, body, reused := httpRequest("second"); status != http.StatusOK || body != "origin ok" || !reused {
-		t.Fatalf("new credentials HTTP after reload: status %d, body %q, reused %v", status, body, reused)
-	}
-	status, pw2, rb2 := openTunnel("second")
-	defer pw2.Close()
-	defer rb2.Close()
-	if status != http.StatusOK {
-		t.Fatalf("new credentials CONNECT after reload: status %d", status)
-	}
-	assertEcho(pw2, rb2, "new tunnel after reload")
 
 	if got := httpDials.Load(); got != 1 {
 		t.Fatalf("http h2c dials = %d, want 1 reused connection", got)

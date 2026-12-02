@@ -8,8 +8,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 
+	"http-proxy/internal/advanced"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/listen"
@@ -49,11 +49,11 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy)}, cfg.listen, s.log)
+	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy), AuthTimeout: cfg.advanced.Listeners.AuthTimeout}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
-	s.http = &http.Server{Handler: proxy.NewProxyHandler(&s.proxyConfig, s.log), Protocols: listen.ServerProtocols(), ReadHeaderTimeout: 10 * time.Second, ErrorLog: s.log.ErrorLog()}
+	s.http = listen.NewServer(proxy.NewProxyHandler(&s.proxyConfig, s.log), cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.http.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -85,6 +85,9 @@ func (s *service) Reload() error {
 	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
+	if err := advanced.CheckReload(old.advanced, cfg.advanced); err != nil {
+		return configfile.Wrap(s.path, err)
+	}
 	// The log reload is the last step that can fail, and it changes nothing when it does.
 	if err := s.log.Reload(cfg.log); err != nil {
 		return configfile.Wrap(s.path, err)
@@ -92,6 +95,8 @@ func (s *service) Reload() error {
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	cfg.proxy.LogWarnings(s.log)
+	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
+	s.listeners.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.

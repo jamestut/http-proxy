@@ -17,8 +17,14 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 )
+
+// failedLoginInterval is the shortest time between two warnings about agents
+// that failed to log in, so that a client guessing credentials cannot flood
+// the log.
+const failedLoginInterval = 10 * time.Second
 
 const stopPath = "/_reverse/terminate"
 
@@ -33,6 +39,7 @@ type Server struct {
 	closed                bool
 	pingIdle, pingTimeout time.Duration
 	log                   *logging.Logger
+	failedLogins          *logging.RateLimiter
 }
 type session struct {
 	cc     *http2.ClientConn
@@ -49,7 +56,7 @@ func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Du
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 5 * time.Second
 	}
-	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log}
+	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log, failedLogins: logging.NewRateLimiter(failedLoginInterval)}
 }
 
 // SetShutdownTimeout configures the time allowed for subsequent terminations.
@@ -69,27 +76,36 @@ func (s *Server) SetPing(idle, timeout time.Duration) {
 	s.mu.Unlock()
 }
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.serveHTTP) }
+
+// rejectUnaccepted answers a request that was not accepted and closes the
+// connection, so that an unauthenticated client cannot hold it open.
+func rejectUnaccepted(w http.ResponseWriter, message string, status int) {
+	listen.CloseAfterReply(w)
+	http.Error(w, message, status)
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor != 2 || r.Method != http.MethodPost {
-		http.Error(w, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported)
+		rejectUnaccepted(w, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported)
 		return
 	}
 	user, pass, ok := r.BasicAuth()
 	if !ok || s.auth == nil {
-		s.log.Warnf("agent from %s sent no credentials", r.RemoteAddr)
+		s.failedLogins.Warnf(s.log, "agent from %s sent no credentials", r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		rejectUnaccepted(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	s.replace.Lock()
 	name, ok := s.auth(user, pass)
 	if !ok || name == "" {
 		s.replace.Unlock()
-		s.log.Warnf("agent from %s failed authentication as %q", r.RemoteAddr, user)
+		s.failedLogins.Warnf(s.log, "agent from %s failed authentication as %q", r.RemoteAddr, user)
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		rejectUnaccepted(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	listen.MarkAccepted(r.Context())
 	f, ok := w.(http.Flusher)
 	if !ok {
 		s.replace.Unlock()
@@ -100,7 +116,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.closed {
 		s.mu.Unlock()
 		s.replace.Unlock()
-		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		rejectUnaccepted(w, "server closed", http.StatusServiceUnavailable)
 		return
 	}
 	idle, timeout := s.pingIdle, s.pingTimeout
