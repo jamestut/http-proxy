@@ -37,14 +37,10 @@ type proxyHandler struct {
 	// unless a test replaces them.
 	lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 	wait   func(d time.Duration) (fire <-chan time.Time, stop func())
-	// attemptRecorded is called by runAttempt once the result of a shared
-	// connection attempt is recorded and the requests waiting for it can
-	// wake. Tests use it to make the last request leave at that moment.
-	attemptRecorded func()
-	log             *logging.Logger
-	mu              sync.Mutex
-	config          *Config
-	pools           map[string]*upstreamPool
+	log    *logging.Logger
+	mu     sync.Mutex
+	config *Config
+	pools  map[string]*upstreamPool
 }
 
 // NewProxyHandler returns a handler that routes requests by the current

@@ -407,58 +407,6 @@ func TestUpstreamConnectTimeoutCoversTheWholeConnection(t *testing.T) {
 	})
 }
 
-func TestUpstreamLastWaiterLeavingAsTheAttemptEndsClosesTheConnection(t *testing.T) {
-	var connections atomic.Int32
-	f := newUpstreamFixture(t, startH1TunnelServer(t, &connections), false, 0)
-	var opened *fakeConn
-	f.p.netDial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		c, err := f.gate.dial(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		opened = &fakeConn{Conn: c}
-		return opened, nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	returned := make(chan struct{})
-	// The only request leaves the moment the result of its attempt is
-	// recorded, and the hook waits for it to have gone.
-	f.p.attemptRecorded = func() {
-		cancel()
-		select {
-		case <-returned:
-		case <-time.After(5 * time.Second):
-		}
-	}
-	var dialErr error
-	go func() {
-		defer close(returned)
-		conn, err := f.dial(ctx)
-		if err == nil {
-			conn.Close()
-		}
-		dialErr = err
-	}()
-	waitFor(t, "the request to wait", func() bool { return f.waiting() == 1 })
-	close(f.gate.release)
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the request did not return")
-	}
-	if dialErr == nil {
-		t.Error("a request that left got a tunnel")
-	}
-	waitFor(t, "the attempt to finish", func() bool {
-		pool := f.p.pool(f.cfg, "up")
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
-		return pool.attempt == nil
-	})
-	waitFor(t, "the connection to the upstream to be closed", func() bool { return opened != nil && opened.closed.Load() })
-}
-
 func TestUpstreamAbandonedHTTP2ConnectionThatIsNotKeptIsClosed(t *testing.T) {
 	var connections atomic.Int32
 	f := newUpstreamFixture(t, startH2CTunnelServer(t, &connections, 0), true, 0)

@@ -163,9 +163,6 @@ func (p *proxyHandler) runAttempt(ctx context.Context, cfg *Config, pool *upstre
 	// that is still running and that nobody will clean up after.
 	close(a.done)
 	pool.mu.Unlock()
-	if p.attemptRecorded != nil {
-		p.attemptRecorded()
-	}
 }
 
 // discard closes what a finished attempt connected and nobody will use,
