@@ -75,6 +75,49 @@ func TestParseTCP(t *testing.T) {
 	}
 }
 
+func TestTCPBounds(t *testing.T) {
+	cfg, err := parse(t, `{"tcp": {"keepalive_idle": 32767, "keepalive_interval": 32767, "keepalive_count": 127, "retransmit_timeout": 2147483}}`, TCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TCP.KeepAliveIdle != 32767*time.Second || cfg.TCP.KeepAliveCount != 127 || cfg.TCP.RetransmitTimeout != 2147483*time.Second {
+		t.Errorf("maximums = %+v", cfg.TCP)
+	}
+	for raw, want := range map[string]string{
+		`{"tcp": {"keepalive_idle": 32768}}`:                   "advanced.tcp.keepalive_idle: is too large, the maximum is 32767 seconds",
+		`{"tcp": {"keepalive_interval": 32768}}`:               "advanced.tcp.keepalive_interval: is too large, the maximum is 32767 seconds",
+		`{"tcp": {"keepalive_count": 128}}`:                    "advanced.tcp.keepalive_count: is too large, the maximum is 127",
+		`{"tcp": {"retransmit_timeout": 2147484}}`:             "advanced.tcp.retransmit_timeout: is too large, the maximum is 2147483 seconds",
+		`{"tcp": {"retransmit_timeout": 4294968}}`:             "advanced.tcp.retransmit_timeout: is too large, the maximum is 2147483 seconds",
+		`{"tcp": {"retransmit_timeout": 9223372036854775807}}`: "advanced.tcp.retransmit_timeout: is too large",
+	} {
+		_, err := parse(t, raw, TCP)
+		if err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%s: error = %v, want %q", raw, err, want)
+		}
+	}
+}
+
+// TestTCPMaximumsReachTheSocket checks that the largest values are accepted by
+// the operating system and read back unchanged.
+func TestTCPMaximumsReachTheSocket(t *testing.T) {
+	cfg := TCPConfig{KeepAliveIdle: MaxKeepAliveSeconds * time.Second, KeepAliveInterval: MaxKeepAliveSeconds * time.Second, KeepAliveCount: MaxKeepAliveCount}
+	if retransmitSupported {
+		cfg.RetransmitTimeout = MaxRetransmitSeconds * time.Second
+	}
+	accepted, dialed := tcpPair(t, cfg)
+	for name, conn := range map[string]net.Conn{"accepted": accepted, "dialed": dialed} {
+		got, err := tcptest.Read(conn)
+		if err != nil {
+			t.Skipf("cannot read the socket options: %v", err)
+		}
+		want := tcptest.Options{KeepAlive: true, KeepAliveIdle: cfg.KeepAliveIdle, KeepAliveInterval: cfg.KeepAliveInterval, KeepAliveCount: cfg.KeepAliveCount, Retransmit: cfg.RetransmitTimeout}
+		if got != want {
+			t.Errorf("%s: options = %+v, want %+v", name, got, want)
+		}
+	}
+}
+
 func TestRetransmitTimeoutUnsupported(t *testing.T) {
 	defer func(v bool) { retransmitSupported = v }(retransmitSupported)
 	retransmitSupported = false
