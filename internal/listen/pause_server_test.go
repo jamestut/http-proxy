@@ -527,7 +527,8 @@ func TestPauseShutdownClosesAStalledConnection(t *testing.T) {
 	}
 }
 
-// pauseDraining makes a rejected upload and waits until its connection drains.
+// pauseDraining makes a rejected upload and waits until the server has closed
+// its side of the connection.
 func pauseDraining(t *testing.T, s *pauseGroup) {
 	t.Helper()
 	conn, _ := pauseProtocols[0].dial(t, s.address)
@@ -545,30 +546,76 @@ func pauseDraining(t *testing.T, s *pauseGroup) {
 		t.Fatal(err)
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
-	// The end of the stream is the start of the drain.
+	// The end of the stream is the start of the close.
 	if _, err := r.ReadByte(); err != io.EOF {
 		t.Fatalf("after the reply: %v", err)
 	}
 }
 
+// httpClosePause is how long net/http waits between closing its side of a
+// connection with an unread request body and closing the connection.
+const httpClosePause = 500 * time.Millisecond
+
+// pauseWaitDrain waits until a connection of the group is draining.
+func pauseWaitDrain(t *testing.T, s *pauseGroup) {
+	t.Helper()
+	draining := func() bool {
+		s.g.mu.Lock()
+		defer s.g.mu.Unlock()
+		for _, l := range s.g.listeners {
+			l.trackedListener.mu.Lock()
+			defer l.trackedListener.mu.Unlock()
+			for c := range l.conns {
+				c.mu.Lock()
+				found := c.draining
+				c.mu.Unlock()
+				if found {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for start := time.Now(); !draining(); time.Sleep(2 * time.Millisecond) {
+		if time.Since(start) > httpClosePause+time.Second {
+			t.Fatal("no connection started to drain")
+		}
+	}
+}
+
+// A shutdown or reload closes a rejected upload at once, both while net/http
+// pauses before it closes the connection and while the connection drains. A
+// shutdown during the pause waits for it to end.
 func TestPauseShutdownAndReloadEndADrain(t *testing.T) {
-	for _, how := range []string{"shutdown", "reload"} {
-		t.Run(how, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, how string
+		drain     bool
+		within    time.Duration
+	}{
+		{"shutdown during the pause", "shutdown", false, httpClosePause + drainGrace/2},
+		{"reload during the pause", "reload", false, drainGrace / 2},
+		{"shutdown during the drain", "shutdown", true, drainGrace / 2},
+		{"reload during the drain", "reload", true, drainGrace / 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s := pauseServe(t, false, pauseSettings(), Limits{PendingBuffer: pauseSmallest}, pauseStallHandler)
 			pauseDraining(t, s)
+			if tc.drain {
+				pauseWaitDrain(t, s)
+			}
 			if open, pending := pauseCounts(&s.g.conLimits); open != 1 || pending != 1 {
-				t.Fatalf("while draining: %d open and %d pending", open, pending)
+				t.Fatalf("while closing: %d open and %d pending", open, pending)
 			}
 			start := time.Now()
-			if how == "shutdown" {
+			if tc.how == "shutdown" {
 				s.cancel()
 				<-s.done
 			} else {
 				s.g.Reload(listed(t, local(listentest.FreePort(t))))
 			}
 			pauseWaitCounts(t, &s.g.conLimits, 0, 0, 200*time.Millisecond)
-			if took := time.Since(start); took > drainGrace/2 {
-				t.Errorf("the %s took %v", how, took)
+			if took := time.Since(start); took > tc.within {
+				t.Errorf("the %s took %v", tc.how, took)
 			}
 			pauseNoGoroutines(t)
 		})

@@ -4,9 +4,10 @@ This repository has three programs: `http-proxy` in `./src`, `reverse-proxy` in 
 
 ## Build from source
 
-You need the Go version in `go.mod`, which is Go 1.26 or later. Build each program with `go build`:
+You need Go 1.26.11, the version in `go.mod`. Set `GOTOOLCHAIN` to use it for builds and checks that you run by hand. Go downloads that version if you do not have it. Build each program with `go build`:
 
 ```sh
+export GOTOOLCHAIN=go1.26.11
 go build -o http-proxy ./src
 go build -o reverse-proxy ./cmd/reverse-proxy
 go build -o agent ./cmd/agent
@@ -16,7 +17,7 @@ A binary from a plain `go build` reports the version `dev` and an unknown build 
 
 ## Build the release binaries
 
-`build.sh` builds all three programs for macOS ARM64, Linux ARM64, and Linux x64 into `dist/`. It names each file `<program>-<os>-<arch>`, where `<os>-<arch>` is `darwin-arm64`, `linux-arm64`, or `linux-x64`.
+`build.sh` builds all three programs for macOS ARM64, Linux ARM64, and Linux x64 into `dist/`. It sets `GOTOOLCHAIN` itself, so it always builds with Go 1.26.11. It names each file `<program>-<os>-<arch>`, where `<os>-<arch>` is `darwin-arm64`, `linux-arm64`, or `linux-x64`.
 
 ```sh
 ./build.sh
@@ -41,7 +42,7 @@ The script builds without cgo, so the binaries do not depend on system libraries
 
 ## Checks
 
-Run these before you finish a change. Each must pass, and `gofmt` must print nothing:
+Run these before you finish a change, with `GOTOOLCHAIN` set as in [Build from source](#build-from-source). Each must pass, and `gofmt` must print nothing:
 
 ```sh
 gofmt -l .

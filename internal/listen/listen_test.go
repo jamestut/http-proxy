@@ -835,11 +835,11 @@ func assertStalledClientCloses(t *testing.T, address string, timeout time.Durati
 		}
 	}
 	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	var buf [1]byte
-	_, err = conn.Read(buf[:])
+	reply, err := io.ReadAll(conn)
 	elapsed := time.Since(start)
-	if err == nil {
-		t.Fatalf("client with %q received unexpected data", initial)
+	// net/http answers part of a request with 400 before it closes.
+	if len(reply) > 0 && !strings.HasPrefix(string(reply), "HTTP/1.1 400 ") {
+		t.Fatalf("client with %q received %q, want nothing or 400", initial, reply)
 	}
 	var ne net.Error
 	if errors.As(err, &ne) && ne.Timeout() {
@@ -890,7 +890,7 @@ func TestServerProtocols(t *testing.T) {
 	}
 }
 
-func TestPrefaceTimeoutClosesStalledClients(t *testing.T) {
+func TestHeaderTimeoutClosesStalledClients(t *testing.T) {
 	log, _ := testLogger(t)
 	port := listentest.FreePort(t)
 	g, err := Open(testOptions, listed(t, local(port)), log)
@@ -918,7 +918,7 @@ func TestPrefaceTimeoutClosesStalledClients(t *testing.T) {
 	}
 }
 
-func TestHTTP11WithinPrefaceTimeout(t *testing.T) {
+func TestHTTP11WithinHeaderTimeout(t *testing.T) {
 	log, _ := testLogger(t)
 	port := listentest.FreePort(t)
 	g, err := Open(testOptions, listed(t, local(port)), log)
@@ -978,7 +978,7 @@ func TestH2CClientSucceedsAndStaysAlivePastReadHeaderTimeout(t *testing.T) {
 	}
 }
 
-func TestReloadAddedListenerInheritsPrefaceTimeoutAndH2C(t *testing.T) {
+func TestReloadAddedListenerInheritsHeaderTimeoutAndH2C(t *testing.T) {
 	log, _ := testLogger(t)
 	ports := listentest.FreePorts(t, 2)
 	g, err := Open(testOptions, listed(t, local(ports[0])), log)

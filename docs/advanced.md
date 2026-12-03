@@ -35,7 +35,7 @@ Two limits cap the connections that clients and agents make to the program. The 
 - `max_connections` caps the open connections, including the ones that carry tunnels. An HTTP/2 connection counts once, however many requests and tunnels it carries.
 - `max_pending_per_address` caps the connections from one client address that have no accepted request yet, in the sense of [Clients that do not authenticate](#clients-that-do-not-authenticate). It keeps one machine from taking every connection without logging in.
 
-When the program closes a connection from a client that has sent data but had no accepted request, for example after a rejected login, a failed TLS handshake, or `header_timeout`, the connection can count against both limits for up to about a second longer if the client keeps its end open.
+When the program closes a connection from a client that has sent data but had no accepted request, for example after a rejected login, a failed TLS handshake, or `header_timeout`, the connection can count against both limits for up to about 1.5 seconds longer if the client keeps its end open.
 
 A client address is an IPv4 address, or the /64 prefix of an IPv6 address.
 

@@ -240,13 +240,12 @@ type Group struct {
 	conns         inflight.Counter
 	shutdownLimit time.Duration
 
-	mu             sync.Mutex
-	listeners      map[netip.AddrPort]*listener
-	shutdown       bool
-	srv            *http.Server
-	tls            bool
-	prefaceTimeout time.Duration
-	serving        bool
+	mu        sync.Mutex
+	listeners map[netip.AddrPort]*listener
+	shutdown  bool
+	srv       *http.Server
+	tls       bool
+	serving   bool
 	// deadline is when the shutdown limit ends, once Serve is shutting down.
 	deadline time.Time
 	stopped  bool
@@ -638,11 +637,6 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 	} else {
 		srv.ConnContext = connContext
 	}
-	if !tls && srv.ReadHeaderTimeout > 0 && srv.Protocols != nil && srv.Protocols.UnencryptedHTTP2() {
-		g.prefaceTimeout = srv.ReadHeaderTimeout
-	} else {
-		g.prefaceTimeout = 0
-	}
 	for _, l := range g.listeners {
 		g.start(l)
 	}
@@ -672,7 +666,6 @@ func (g *Group) Serve(ctx context.Context, srv *http.Server, tls bool) error {
 
 // start serves l with the group's lock held.
 func (g *Group) start(l *listener) {
-	l.setPrefaceTimeout(g.prefaceTimeout)
 	g.wg.Add(1)
 	go func() {
 		defer g.wg.Done()

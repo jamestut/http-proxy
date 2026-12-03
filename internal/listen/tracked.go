@@ -13,21 +13,14 @@ import (
 	"http-proxy/internal/logging"
 )
 
-// h2Preface is the 24-byte HTTP/2 client connection preface. net/http peeks
-// the first 14 bytes and then all 24 bytes on unencrypted listeners with h2c
-// enabled before arming ReadHeaderTimeout, so trackedConn enforces
-// prefaceTimeout across those initial reads.
-const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-
 // trackedListener remembers the connections it accepted, so that they can be
 // closed together with the listener. The connections are the raw ones, below
 // TLS, and a hijacked connection stays one of them.
 type trackedListener struct {
 	net.Listener
-	mu             sync.Mutex
-	closed         bool
-	prefaceTimeout time.Duration
-	conns          map[*trackedConn]struct{}
+	mu     sync.Mutex
+	closed bool
+	conns  map[*trackedConn]struct{}
 	// authTimeout is the time a new connection has to make an accepted
 	// request, shared by the listeners of a group and read on every accept so
 	// that a reload applies to the next connection. Zero disables it.
@@ -61,12 +54,6 @@ type trackedListener struct {
 
 func newTrackedListener(ln net.Listener) *trackedListener {
 	return &trackedListener{Listener: ln, conns: map[*trackedConn]struct{}{}}
-}
-
-func (l *trackedListener) setPrefaceTimeout(d time.Duration) {
-	l.mu.Lock()
-	l.prefaceTimeout = d
-	l.mu.Unlock()
 }
 
 // Accept returns the next connection that is within the limits. It closes the
@@ -106,7 +93,7 @@ func (l *trackedListener) track(conn net.Conn, client netip.Prefix) (net.Conn, e
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	c := &trackedConn{Conn: conn, owner: l, client: client, prefaceTimeout: l.prefaceTimeout}
+	c := &trackedConn{Conn: conn, owner: l, client: client}
 	// A listener that closes a connection over a read limit never waits.
 	if l.pendingReadLimit == 0 {
 		c.pauseAt = l.counter.pendingBuffer()
@@ -162,13 +149,8 @@ type trackedConn struct {
 	net.Conn
 	owner *trackedListener
 	// client is what the limits count the connection under.
-	client         netip.Prefix
-	once           sync.Once
-	prefaceTimeout time.Duration
-	prefaceBuf     [len(h2Preface)]byte
-	prefaceLen     int
-	prefaceArmed   bool
-	prefaceDone    atomic.Bool
+	client netip.Prefix
+	once   sync.Once
 	// authTimer closes the connection if it is not accepted in time. It is
 	// nil if there is no such limit, and stopped once the connection is
 	// accepted.
@@ -258,7 +240,7 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 	if c.pauseAt > 0 {
 		return c.readPausing(p)
 	}
-	n, err := c.readPreface(p)
+	n, err := c.Conn.Read(p)
 	if n > 0 && c.readLimited() {
 		limit := c.owner.pendingReadLimit
 		// leavePending fails if the connection was accepted or closed since.
@@ -288,7 +270,7 @@ func (c *trackedConn) readPausing(p []byte) (int, error) {
 	if room > 0 && len(p) > room {
 		p = p[:room]
 	}
-	n, err := c.readPreface(p)
+	n, err := c.Conn.Read(p)
 	if room > 0 {
 		c.pendingRead.Add(int64(n))
 	}
@@ -362,7 +344,6 @@ func (c *trackedConn) wakeReadLocked() {
 // set on the underlying connection. It fails if the connection is draining,
 // which has a deadline of its own.
 func (c *trackedConn) setDeadline(t time.Time, set func(time.Time) error) error {
-	c.prefaceDone.Store(true)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.draining {
@@ -371,47 +352,6 @@ func (c *trackedConn) setDeadline(t time.Time, set func(time.Time) error) error 
 	c.readDeadline = t
 	c.wakeReadLocked()
 	return set(t)
-}
-
-// readPreface reads from the connection, with the time limit for the HTTP/2
-// preface while that is still to come.
-func (c *trackedConn) readPreface(p []byte) (int, error) {
-	if c.prefaceTimeout == 0 || c.prefaceDone.Load() {
-		return c.Conn.Read(p)
-	}
-	if !c.prefaceArmed {
-		c.prefaceArmed = true
-		c.setPrefaceDeadline(time.Now().Add(c.prefaceTimeout))
-	}
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		copied := copy(c.prefaceBuf[c.prefaceLen:], p[:n])
-		c.prefaceLen += copied
-		if (c.prefaceLen >= 14 && string(c.prefaceBuf[:14]) != h2Preface[:14]) || c.prefaceLen == len(c.prefaceBuf) {
-			if c.prefaceDone.CompareAndSwap(false, true) {
-				c.setPrefaceDeadline(time.Time{})
-			}
-		}
-	}
-	if err != nil && c.prefaceDone.CompareAndSwap(false, true) {
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			_ = c.Close()
-		} else {
-			c.setPrefaceDeadline(time.Time{})
-		}
-	}
-	return n, err
-}
-
-// setPrefaceDeadline sets the read deadline of the HTTP/2 preface on the
-// underlying connection, unless the connection is draining.
-func (c *trackedConn) setPrefaceDeadline(t time.Time) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.draining {
-		_ = c.Conn.SetReadDeadline(t)
-	}
 }
 
 func (c *trackedConn) SetDeadline(t time.Time) error {

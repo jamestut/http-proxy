@@ -3,6 +3,8 @@ set -eu
 
 cd "$(dirname "$0")"
 
+export GOTOOLCHAIN=go1.26.11
+
 archive=0
 case "$#" in
   0) ;;
