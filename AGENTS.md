@@ -41,7 +41,7 @@ Docs, examples and comments describe the current behaviour as if it had always w
 - Give every `http.Server` an `ErrorLog` from the logger: `logger.ErrorLog()` for servers that accept client or agent connections, and `logger.MainErrorLog()` for the others, such as the agent's link server. Log keys, such as `log.level`, are the same in every program and are parsed by `logging.Parse`.
 - Of the `log` settings, a reload may change only `log.level` and `log.access.enabled`.
 - When a reload changes a setting that applies only to later connections, log a `warn` saying so. When it changes one that needs a new connection to apply, reconnect or disconnect, and log the reason at `info`.
-- Never fail silently: write every failure to the log it belongs in. If that log is disabled, such as the access log with `log.access.enabled: false`, the failure is not written. Never log passwords.
+- Never fail silently: write every failure to the log it belongs in. If that log is disabled, such as the access log with `log.access.enabled: false`, the failure is not written. Never log passwords. The one exception is that a JSON syntax error for the config file may keep the text Go's JSON library quotes from it, even when that is part of a password.
 
 ## Documentation
 
