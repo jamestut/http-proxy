@@ -40,4 +40,4 @@ The file adds to the system's trusted CAs and does not replace them. A certifica
 
 `agent.ca` is accepted only with an `https://` `agent.address`, and the `ca` of an upstream is accepted only with an `https://` host.
 
-If a program cannot verify a certificate, the error text contains `tls: failed to verify certificate: x509:`. A request through an upstream fails with `502`, and the `request failed` warning in the log has that text in its `error=` field. For an agent, see [Agent connection failures](reverse-proxy.md#agent-connection-failures).
+If a program cannot verify a certificate, the error text contains `tls: failed to verify certificate: x509:`. A request through an upstream fails with `502`, and the line of the request in the [access log](logging.md#access-log) has that text in its `error=` field. For an agent, see [Agent connection failures](reverse-proxy.md#agent-connection-failures).

@@ -35,14 +35,28 @@
     // Optional | Default: system CAs only | Reload: reconnects at once
     // "ca": "proxy-ca.crt",
 
-    // HTTP proxy used to reach the reverse proxy (http:// host with no
-    // credentials/path/query; omit auth if none).
+    // HTTP proxy that the agent uses to reach the reverse proxy. Uncomment it only if the agent
+    // can reach the reverse proxy through a proxy alone. See docs/reverse-proxy.md.
     // Optional | Default: direct connection | Reload: reconnects at once
     // "connect_proxy": {
+    //   // Proxy URL: http:// with host and optional port; no credentials, path, query, or fragment.
+    //   // Required | Reload: reconnects at once
     //   "host": "http://proxy.example.net:3128",
+    //
+    //   // Credentials sent to the proxy (never placed in the host URL). Omit if it needs none.
+    //   // See docs/configuration.md#credentials.
+    //   // Optional | Default: none | Reload: reconnects at once
     //   "auth": {
+    //     // Credential type (only basic is supported).
+    //     // Required | Reload: reconnects at once
     //     "type": "basic",
+    //
+    //     // 1-63 lowercase ASCII letters and digits only.
+    //     // Required | Reload: reconnects at once
     //     "username": "proxyuser",
+    //
+    //     // Non-empty with no control characters.
+    //     // Required | Reload: reconnects at once
     //     "password": "connect-proxy-password"
     //   }
     // },
@@ -74,10 +88,12 @@
     // Optional | Default: off | Reload: see keys inside
     "access": {
       // File for the access log (appended; created at startup even when off; reopened on every reload).
+      // Unset while enabled: lines go to stderr and the program logs a warning.
       // Optional | Default: stderr | Reload: requires restart (reload rejected)
       // "file": "agent-access.log",
 
-      // Write the access log lines of requests, authentication failures, and connection errors (logs warning when false). See docs/logging.md#access-log.
+      // Write the access log: request lines, failures, and connection errors.
+      // Logs a warning when false. See docs/logging.md#access-log.
       // Optional | Default: false | Reload: applies
       "enabled": false
     }
@@ -96,7 +112,7 @@
     "upstreams": {
       // User-chosen upstream name (1-127 lowercase ASCII letters, digits, and hyphens).
       "office": {
-        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, or query.
+        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, query, or fragment.
         // Required | Reload: applies to new requests
         "host": "https://office-proxy.example.net:8443",
 
@@ -124,7 +140,7 @@
 
       // Plain HTTP upstream using HTTP/2 without TLS.
       "local": {
-        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, or query.
+        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, query, or fragment.
         // Required | Reload: applies to new requests
         "host": "http://127.0.0.1:8081",
 

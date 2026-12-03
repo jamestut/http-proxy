@@ -405,7 +405,7 @@ func ParseProxyURL(s string, allowHTTPS bool) (*url.URL, error) {
 		kind = "an HTTP or HTTPS"
 	}
 	u, err := url.Parse(s)
-	if err != nil || !(u.Scheme == "http" || allowHTTPS && u.Scheme == "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || !(u.Scheme == "http" || allowHTTPS && u.Scheme == "https") || !BareURL(s, u) {
 		return nil, fmt.Errorf("must be %s proxy URL without credentials, path, query, or fragment, such as \"http://proxy.example.net:3128\"", kind)
 	}
 	if err := ValidateURLHost(u); err != nil {
@@ -414,7 +414,17 @@ func ParseProxyURL(s string, allowHTTPS bool) (*url.URL, error) {
 	return u, nil
 }
 
-// ValidateURLHost checks the address and port of a parsed URL.
+// BareURL reports whether u, which was parsed from s, is only a scheme, a host,
+// and a port, with at most a "/" after them: it has a host, and no credentials,
+// path, query, or fragment. The parser drops an empty query and an empty
+// fragment, "http://proxy?" and "http://proxy#", so s is checked for them too.
+func BareURL(s string, u *url.URL) bool {
+	return u.Hostname() != "" && u.User == nil && (u.Path == "" || u.Path == "/") && u.RawQuery == "" && !u.ForceQuery &&
+		u.Fragment == "" && u.Opaque == "" && !strings.ContainsAny(s, "?#")
+}
+
+// ValidateURLHost checks the address and port of a parsed URL. What it accepts
+// is also what a program can connect to: the rules are those of destination.
 func ValidateURLHost(u *url.URL) error {
 	if strings.Contains(u.Hostname(), ":") {
 		if !strings.HasPrefix(u.Host, "[") {
@@ -427,11 +437,16 @@ func ValidateURLHost(u *url.URL) error {
 	if strings.HasSuffix(u.Host, ":") {
 		return errors.New("port must not be empty")
 	}
-	if p := u.Port(); p != "" {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("port must be a number from 1 to 65535, not %q", p)
+	if p := u.Port(); p != "" && !validPort(p) {
+		if n, err := strconv.Atoi(p); err == nil && n >= 1 && n <= 65535 {
+			return fmt.Errorf("port must not have leading zeros, not %q", p)
 		}
+		return fmt.Errorf("port must be a number from 1 to 65535, not %q", p)
+	}
+	// What is left is what destination has to say, so that no host that this
+	// accepts is one that every later dial rejects.
+	if _, err := destination(u.Host, "80"); err != nil {
+		return err
 	}
 	return nil
 }

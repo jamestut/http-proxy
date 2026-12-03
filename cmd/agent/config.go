@@ -69,7 +69,7 @@ func parseConfig(path string) (*snapshot, error) {
 		return nil, errors.New("agent: is required")
 	}
 	u, err := url.Parse(a.Address)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !proxy.BareURL(a.Address, u) {
 		return nil, errors.New(`agent.address: must be an HTTP or HTTPS URL without credentials, path, query, or fragment, such as "https://proxy.example.net:8443"`)
 	}
 	if err := proxy.ValidateURLHost(u); err != nil {

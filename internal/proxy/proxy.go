@@ -45,9 +45,11 @@ type proxyHandler struct {
 	log       *logging.Logger
 	// active counts the requests that ServeHTTP has not finished.
 	active inflight.Counter
-	mu     sync.Mutex
-	config *Config
-	pools  map[string]*upstreamPool
+	// reportedLost is set when a warning has said that requests are lost.
+	reportedLost atomic.Bool
+	mu           sync.Mutex
+	config       *Config
+	pools        map[string]*upstreamPool
 }
 
 // openDelay is how long the response of a plain HTTP request may run before
@@ -65,7 +67,12 @@ type Handler interface {
 	// as one that waiting for the connections used up, still gets the
 	// warning. The event says when the requests had to end, such as "at
 	// shutdown", and completes the sentence "N requests were still running
-	// <event>".
+	// <event>". It is called when the warning is written, so that it can
+	// tell what has happened while WaitIdle waited. The warning says that the
+	// access log lines of the requests are lost if the event is
+	// inflight.AtShutdown, and that they are written when the requests end
+	// otherwise. Requests are reported as lost at most once: a call for
+	// inflight.AtShutdown returns at once after one that has reported them.
 	//
 	// A request counts from the moment it enters ServeHTTP. The HTTP/2
 	// server does not wait for its stream handlers when a connection closes,
@@ -73,7 +80,7 @@ type Handler interface {
 	// ServeHTTP is not counted, and its access log line can be lost without
 	// a warning. Its context is already canceled then, so the request fails
 	// at once and the client gets no response either.
-	WaitIdle(event string, deadline time.Time)
+	WaitIdle(event func() string, deadline time.Time)
 }
 
 // NewProxyHandler returns a handler that routes requests by the current
@@ -168,15 +175,32 @@ func (p *proxyHandler) announceLater(info *requestInfo) {
 }
 
 // WaitIdle implements Handler.
-func (p *proxyHandler) WaitIdle(event string, deadline time.Time) {
-	n := p.active.Wait(deadline)
-	switch n {
-	case 0:
-	case 1:
-		p.log.Warnf("1 request was still running %s; its access log line is lost", event)
-	default:
-		p.log.Warnf("%d requests were still running %s; their access log lines are lost", n, event)
+func (p *proxyHandler) WaitIdle(event func() string, deadline time.Time) {
+	if event() == inflight.AtShutdown && p.reportedLost.Load() {
+		return
 	}
+	n := p.active.Wait(deadline)
+	if n == 0 {
+		return
+	}
+	what := event()
+	// At shutdown the log is closed once the program has waited, so the lines
+	// are lost. When only a connection ended, the program keeps running and the
+	// requests write their lines when they end.
+	subject, fate := "its access log line", "is written when it ends"
+	verb := "request was"
+	if n != 1 {
+		subject, verb = "their access log lines", "requests were"
+		fate = "are written when they end"
+	}
+	if what == inflight.AtShutdown {
+		p.reportedLost.Store(true)
+		fate = "is lost"
+		if n != 1 {
+			fate = "are lost"
+		}
+	}
+	p.log.Warnf("%d %s still running %s; %s %s", n, verb, what, subject, fate)
 }
 
 // requestInfo collects what the access log says about one request.
@@ -260,6 +284,41 @@ func (r countingReader) Read(b []byte) (int, error) {
 	n, err := r.ReadCloser.Read(b)
 	r.n.Add(int64(n))
 	return n, err
+}
+
+// failureRecorder remembers the error of a read, other than the end of the
+// body.
+type failureRecorder struct {
+	io.ReadCloser
+	failure *atomic.Pointer[error]
+}
+
+func (r *failureRecorder) Read(b []byte) (int, error) {
+	n, err := r.ReadCloser.Read(b)
+	if err != nil && err != io.EOF {
+		r.failure.Store(&err)
+	}
+	return n, err
+}
+
+// roundTripError is the error of a failed round trip for the log. dial and
+// body are the errors of the connection to the destination and of reading the
+// request body, if there were any, and conn is the connection to the
+// destination, if it was made. The dial error is not about the destination's
+// reply and has its own wording, so it is logged as it is, as is the error of
+// the client's body. Any other error happened writing the request or reading
+// the reply.
+func roundTripError(err error, dial, body *error, conn *peerhttp.ReplyWatch) error {
+	// The error of the dial has its own words and has been through
+	// peerhttp.ConnError. An error of the request body is the client's, and its
+	// parse errors quote what the client sent.
+	if dial != nil && peerhttp.Caused(err, *dial) {
+		return peerhttp.ConnError(err)
+	}
+	if body != nil && peerhttp.Caused(err, *body) {
+		return peerhttp.RequestError(err)
+	}
+	return peerhttp.TransportError(err, conn)
 }
 
 // trackingReader remembers how reading ended, to tell a failing upstream
@@ -362,11 +421,26 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
+	// How an error of the round trip arose decides what the log says about it,
+	// see peerhttp.TransportError.
+	var (
+		dialFailure, bodyFailure atomic.Pointer[error]
+		conn                     atomic.Pointer[peerhttp.ReplyWatch]
+	)
 	transport := &http.Transport{
 		Proxy:             nil,
 		DisableKeepAlives: true,
+		// The destination is a peer like any other, see peerhttp.MaxHeaderBytes.
+		MaxResponseHeaderBytes: peerhttp.MaxHeaderBytes,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return p.dialTarget(ctx, cfg, target, info)
+			c, err := p.dialTarget(ctx, cfg, target, info)
+			if err != nil {
+				dialFailure.Store(&err)
+				return nil, err
+			}
+			watch := &peerhttp.ReplyWatch{Conn: c}
+			conn.Store(watch)
+			return watch, nil
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -377,11 +451,11 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	out.Header.Del("Proxy-Authenticate")
 	out.Close = false
 	if out.Body != nil && out.Body != http.NoBody {
-		out.Body = countingReader{out.Body, &info.body}
+		out.Body = &failureRecorder{ReadCloser: countingReader{out.Body, &info.body}, failure: &bodyFailure}
 	}
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
-		info.note(err)
+		info.note(roundTripError(err, dialFailure.Load(), bodyFailure.Load(), conn.Load()))
 		info.reject(w, "proxy connection failed", http.StatusBadGateway)
 		return
 	}
@@ -407,7 +481,7 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	sent, err := io.Copy(&flushingWriter{w: w}, body)
 	info.sent = sent
 	if body.err != nil && body.err != io.EOF {
-		info.note(fmt.Errorf("read upstream response: %w", body.err))
+		info.note(fmt.Errorf("read upstream response: %w", peerhttp.ReplyError(body.err, conn.Load())))
 	} else if err != nil {
 		info.note(err)
 	}
@@ -424,10 +498,20 @@ func stripHopHeaders(h http.Header) {
 	}
 }
 
+// isHostPort reports whether the target of a CONNECT is only a host and a
+// port, as the proxy takes the destination from. Go parses "CONNECT
+// user:pass@host:443/path?query" without complaint and keeps just the host and
+// port in r.Host, and an HTTP/2 :authority is not parsed at all. The target is
+// checked as it was sent, because Go unescapes r.Host. A path, as in "CONNECT
+// /x HTTP/1.1", leaves the URL without a host.
+func isHostPort(r *http.Request) bool {
+	u := r.URL
+	return u != nil && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == "" &&
+		!strings.ContainsAny(r.RequestURI, "@/?#") && !strings.ContainsAny(r.Host, "@/?#")
+}
+
 func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg *Config, info *requestInfo) {
-	// The request target of a CONNECT is host:port. A path, as in
-	// "CONNECT /x HTTP/1.1", leaves the URL without a host.
-	if r.URL == nil || r.URL.Host == "" {
+	if !isHostPort(r) {
 		info.note(errors.New("invalid destination: CONNECT requires host:port"))
 		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
@@ -536,7 +620,10 @@ func clientDestination(authority, defaultPort string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid destination: %w", err)
 	}
-	host, _, _ := net.SplitHostPort(target)
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return "", errors.New("invalid destination: invalid authority")
+	}
 	if strings.Contains(host, ":") && strings.Contains(host, "%") {
 		return "", errors.New("invalid destination: scoped IPv6 destinations are not supported")
 	}
@@ -586,22 +673,61 @@ func validHostName(host string) error {
 }
 
 func destination(authority, defaultPort string) (string, error) {
-	host, port, err := net.SplitHostPort(authority)
-	if err != nil && defaultPort != "" {
-		if strings.Contains(authority, ":") && !(strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]")) {
+	var host, port string
+	if rest, ok := strings.CutPrefix(authority, "["); ok {
+		// Brackets hold an IPv6 address, which may have a zone, and nothing
+		// else. Whether a zone is supported is for the caller to say.
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
 			return "", errors.New("invalid authority")
 		}
-		host, port = strings.Trim(authority, "[]"), defaultPort
-		err = nil
+		host = rest[:end]
+		if addr, err := netip.ParseAddr(host); err != nil || !addr.Is6() || strings.Contains(host, "[") {
+			return "", errors.New("invalid authority")
+		}
+		switch after := rest[end+1:]; {
+		case after == "" && defaultPort != "":
+			port = defaultPort
+		case strings.HasPrefix(after, ":") && !strings.ContainsAny(after[1:], "[]:"):
+			port = after[1:]
+		default:
+			return "", errors.New("invalid authority")
+		}
+	} else {
+		if strings.ContainsAny(authority, "[]") || strings.Count(authority, ":") > 1 {
+			return "", errors.New("invalid authority")
+		}
+		var hasPort bool
+		host, port, hasPort = strings.Cut(authority, ":")
+		if !hasPort {
+			if defaultPort == "" {
+				return "", errors.New("invalid authority")
+			}
+			port = defaultPort
+		}
 	}
-	if err != nil || host == "" {
+	if host == "" {
 		return "", errors.New("invalid authority")
 	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
+	if !validPort(port) {
 		return "", errors.New("invalid port")
 	}
 	return net.JoinHostPort(host, port), nil
+}
+
+// validPort reports whether port is a port number as it is usually written: 1
+// to 65535, in digits, without a sign or leading zeros.
+func validPort(port string) bool {
+	if port == "" || port[0] == '0' || len(port) > 5 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n <= 65535
 }
 
 // dialTarget connects to target by the routing rules, and records the route
@@ -716,6 +842,8 @@ func connectH2(ctx context.Context, cc *http2.ClientConn, auth *Credential, targ
 	req := (&http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: make(http.Header), Body: reader}).WithContext(ctx)
 	setUpstreamAuth(req.Header, auth)
 	resp, err := cc.RoundTrip(req)
+	// The error of an HTTP/2 connection can quote what the upstream sent.
+	err = peerhttp.ConnError(err)
 	if hook := connectH2Hook.Load(); hook != nil {
 		(*hook)()
 	}

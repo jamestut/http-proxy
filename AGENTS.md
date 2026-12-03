@@ -38,10 +38,10 @@ Docs, examples and comments describe the current behaviour as if it had always w
 - A failure to open a listen address is logged at `error` and the reload carries on. The comparison is against the addresses that are open, not the previous configuration, so the next reload retries.
 - Reject reloads that switch a listener between HTTP and HTTPS.
 - Log only through `internal/logging`, never with the `log` package or by printing to standard error. Use a level: `error` for failed reloads and unexpected stops, `warn` for insecure settings and failures that are worked around, `info` for listening or connection targets, connection state changes with their reason, reloads, and shutdown, and `debug` for diagnostic detail. Do not prefix messages with `warning:`.
-- Give every `http.Server` `ErrorLog: logger.ErrorLog()`. Log keys, such as `log.level`, are the same in every program and are parsed by `logging.Parse`.
+- Give every `http.Server` an `ErrorLog` from the logger: `logger.ErrorLog()` for servers that accept client or agent connections, and `logger.MainErrorLog()` for the others, such as the agent's link server. Log keys, such as `log.level`, are the same in every program and are parsed by `logging.Parse`.
 - Of the `log` settings, a reload may change only `log.level` and `log.access.enabled`.
 - When a reload changes a setting that applies only to later connections, log a `warn` saying so. When it changes one that needs a new connection to apply, reconnect or disconnect, and log the reason at `info`.
-- Never fail silently. Never log passwords.
+- Never fail silently: write every failure to the log it belongs in. If that log is disabled, such as the access log with `log.access.enabled: false`, the failure is not written. Never log passwords.
 
 ## Documentation
 

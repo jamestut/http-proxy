@@ -5,9 +5,8 @@
   // --------------------------------------------------------------------------
   // Listen
   // --------------------------------------------------------------------------
-  // Client listen addresses. Each entry serves its own IP family only, so list IPv4 and IPv6
-  // to accept both. Must not overlap with agent_listener.listen.
-  // See docs/configuration.md#listen-addresses and docs/reload.md#listen-addresses.
+  // Client listen addresses; list IPv4 and IPv6 to accept both. Must not overlap with
+  // agent_listener.listen. See docs/configuration.md#listen-addresses and docs/reload.md#listen-addresses.
   // Optional | Default: 127.0.0.1 and ::1 on port 8080 | Reload: applies (opens added, closes removed with connections)
   "listen": [
     // host is an IP address (not a host name such as localhost); port is 1-65535.
@@ -61,10 +60,12 @@
     // Optional | Default: off | Reload: see keys inside
     "access": {
       // File for the access log (appended; created at startup even when off; reopened on every reload).
+      // Unset while enabled: lines go to stderr and the program logs a warning.
       // Optional | Default: stderr | Reload: requires restart (reload rejected)
       // "file": "reverse-proxy-access.log",
 
-      // Write the access log lines of requests, authentication failures, and connection errors (logs warning when false). See docs/logging.md#access-log.
+      // Write the access log: request lines, failures, and connection errors.
+      // Logs a warning when false. See docs/logging.md#access-log.
       // Optional | Default: false | Reload: applies
       "enabled": false
     }

@@ -39,10 +39,13 @@ const (
 
 // Server manages authenticated reverse connections.
 type Server struct {
-	auth     func(string, string) (string, bool)
-	timeout  time.Duration
-	replace  sync.Mutex
-	pending  sync.WaitGroup
+	auth    func(string, string) (string, bool)
+	timeout time.Duration
+	replace sync.Mutex
+	pending sync.WaitGroup
+	// handlers counts the requests of agents that serveHTTP has not finished,
+	// see WaitIdle.
+	handlers inflight.Counter
 	mu       sync.Mutex
 	sessions map[string]*session
 	closed   bool
@@ -124,7 +127,25 @@ func rejectAccess(log *logging.Logger, w http.ResponseWriter, r *http.Request, r
 	})
 }
 
+// WaitIdle waits until every request of an agent that the handler has served
+// has returned, or until deadline, which a program that stops calls once its
+// listener for agents has closed its connections. The HTTP/2 server does not
+// wait for its handlers, and the handler of an agent's connection logs that it
+// ended, so that line would be lost if the log were closed first. If requests
+// are still running at the deadline, it logs one warning and returns. event
+// completes the sentence "N requests of agents were still running <event>",
+// see proxy.Handler.
+func (s *Server) WaitIdle(event func() string, deadline time.Time) {
+	if n := s.handlers.Wait(deadline); n == 1 {
+		s.log.Warnf("1 request of an agent was still running %s; its log line is lost", event())
+	} else if n > 1 {
+		s.log.Warnf("%d requests of agents were still running %s; their log lines are lost", n, event())
+	}
+}
+
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	s.handlers.Begin()
+	defer s.handlers.End()
 	if r.ProtoMajor != 2 || r.Method != http.MethodPost {
 		rejectAccess(s.log, w, r, agentRoute, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported, true, logging.NewEvent(logging.KindHTTP2Required, "", "HTTP/2 POST required"))
 		return
@@ -395,6 +416,8 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 	}
 	req.Host = target
 	resp, err := sess.cc.RoundTrip(req)
+	// The error of an HTTP/2 connection can quote what the agent sent.
+	err = peerhttp.ConnError(err)
 	if hook := dialHook.Load(); hook != nil {
 		(*hook)()
 	}
@@ -452,9 +475,10 @@ type ClientOptions struct {
 	// it goes through. The zero value stands for the defaults.
 	TCP advanced.TCPConfig
 	// Handler serves the requests that arrive on the link. If it also has a
-	// WaitIdle(event string, deadline time.Time) method, as proxy.Handler
-	// does, the client calls it when the link ends, so that the requests that
-	// were running on it have returned. They have five seconds.
+	// WaitIdle(event func() string, deadline time.Time) method, as
+	// proxy.Handler does, the client calls it when the link ends, so that the
+	// requests that were running on it have returned. They have five seconds.
+	// It calls it again, for inflight.ShutdownEvent, when Run returns.
 	Handler http.Handler
 	// Log receives the client's messages. It may be nil.
 	Log *logging.Logger
@@ -462,6 +486,11 @@ type ClientOptions struct {
 	// soon as it is triggered, so that Run connects again with the options
 	// it then gets. It must not be reused for options that replace these.
 	Change *Change
+
+	// shutdown is the context that Run was given. It is set for each attempt, whose
+	// own context also ends when Change is triggered. A link that ends because
+	// of that is not the end of the agent.
+	shutdown context.Context
 }
 
 // Change signals that a set of ClientOptions has been replaced by one that
@@ -503,14 +532,34 @@ func (c *Change) triggered() (string, bool) {
 	}
 }
 
-// Run reconnects until the context is cancelled or the server terminates the agent.
+// idleWaiter is a handler that can wait for its running requests, as
+// proxy.Handler does.
+type idleWaiter interface {
+	WaitIdle(event func() string, deadline time.Time)
+}
+
+// Run reconnects until the context is cancelled or the server terminates the
+// agent. Then it gives the requests that are still running inflight.ShutdownLimit
+// to end, see ClientOptions.Handler.
 func Run(ctx context.Context, options func() ClientOptions) error {
+	var handler http.Handler
+	err := run(ctx, options, &handler)
+	if w, ok := handler.(idleWaiter); ok {
+		w.WaitIdle(inflight.ShutdownEvent, time.Now().Add(inflight.ShutdownLimit))
+	}
+	return err
+}
+
+// run is Run without the wait at the end. It sets handler to that of the options
+// of the latest attempt.
+func run(ctx context.Context, options func() ClientOptions, handler *http.Handler) error {
 	var reason string
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		opts := options()
+		*handler = opts.Handler
 		if reason != "" {
 			opts.Log.Infof("reconnecting to %s: configuration changed (%s)", opts.Address, reason)
 			reason = ""
@@ -567,6 +616,7 @@ func errorKey(err error) string {
 
 // runAttempt runs one connection, ending it when opts.Change is triggered.
 func runAttempt(ctx context.Context, opts ClientOptions) (connected, stopped bool, err error) {
+	opts.shutdown = ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if changed := opts.Change.channel(); changed != nil {
@@ -643,10 +693,12 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	cc, err := tr.NewClientConn(conn)
 	if err != nil {
 		conn.Close()
-		return false, false, timedOut(err)
+		return false, false, timedOut(peerhttp.ConnError(err))
 	}
 	defer cc.Close()
 	resp, err := cc.RoundTrip(req)
+	// The error of an HTTP/2 connection can quote what the reverse proxy sent.
+	err = peerhttp.ConnError(err)
 	if hook := registerHook.Load(); hook != nil {
 		(*hook)()
 	}
@@ -677,16 +729,17 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	defer c.Close()
 	exitRequested := make(chan struct{}, 1)
 	// exiting is set when the reverse proxy asks the agent to exit, before the
-	// link ends.
+	// reply that may end the link is sent.
 	var exiting atomic.Bool
 	var open atomic.Int64
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == stopPath {
+			// Set before the reply is sent, which may end the link.
+			exiting.Store(true)
 			w.WriteHeader(http.StatusOK)
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			exiting.Store(true)
 			select {
 			case exitRequested <- struct{}{}:
 			default:
@@ -720,13 +773,13 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 			MaxConcurrentStreams:         uint32(link.MaxTunnels) + 1,
 			MaxUploadBufferPerStream:     int32(link.StreamWindow()),
 			MaxUploadBufferPerConnection: int32(link.ConnWindow()),
-		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.ErrorLog(), MaxHeaderBytes: peerhttp.MaxHeaderBytes}})
+		}).ServeConn(c, &http2.ServeConnOpts{Handler: handler, BaseConfig: &http.Server{ErrorLog: opts.Log.MainErrorLog(), MaxHeaderBytes: peerhttp.MaxHeaderBytes}})
 		// ServeConn returns without waiting for the handlers, which end
 		// because the link is closed.
-		if w, ok := opts.Handler.(interface {
-			WaitIdle(event string, deadline time.Time)
-		}); ok {
-			w.WaitIdle(linkEndEvent(ctx, opts, exiting.Load()), time.Now().Add(inflight.ShutdownLimit))
+		if w, ok := opts.Handler.(idleWaiter); ok {
+			// The event is worked out when the warning is written, as the
+			// agent may be told to stop while it waits.
+			w.WaitIdle(func() string { return linkEndEvent(ctx, opts, exiting.Load()) }, time.Now().Add(inflight.ShutdownLimit))
 		}
 		close(done)
 	}()
@@ -736,26 +789,39 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 		<-done
 		return true, true, nil
 	case <-done:
-		select {
-		case <-exitRequested:
+		// The link may end before the handler has sent on exitRequested, but
+		// exiting is set before the reply that ends it.
+		if exiting.Load() {
 			return true, true, nil
-		default:
-			return true, false, errors.New("connection closed")
 		}
+		return true, false, errors.New("connection closed")
 	case <-ctx.Done():
 		c.Close()
 		<-done
+		// A reload that ends the link may race with a request to exit.
+		if exiting.Load() {
+			return true, true, nil
+		}
 		return true, false, ctx.Err()
 	}
 }
 
 // linkEndEvent says why the link ended, for the warning about requests that
 // outlast it. The agent stops when the reverse proxy asked it to exit, or when
-// the context is canceled without a change of the options, which ends the link
-// for a reconnect. Any other link ends before a reconnect.
+// Run's context is canceled, which a program does to stop. Any other link ends
+// before a reconnect, including one that a change of the options ends.
 func linkEndEvent(ctx context.Context, opts ClientOptions, exiting bool) string {
-	if _, changed := opts.Change.triggered(); exiting || (!changed && ctx.Err() != nil) {
-		return "at shutdown"
+	stopping := exiting
+	switch {
+	case opts.shutdown != nil:
+		stopping = stopping || opts.shutdown.Err() != nil
+	default:
+		// runOnce without runAttempt: the context is the only one.
+		_, changed := opts.Change.triggered()
+		stopping = stopping || (!changed && ctx.Err() != nil)
+	}
+	if stopping {
+		return inflight.AtShutdown
 	}
 	return "when the connection to " + opts.Address + " ended"
 }
@@ -838,27 +904,42 @@ func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, use
 	}
 	fail := func(err error) (net.Conn, error) { c.Close(); return nil, err }
 	if proxy != nil {
+		// A proxy that accepts the connection and then says nothing holds the
+		// handshake until the timeout, which a stop or a change of the options
+		// must not wait for: canceling ctx closes the connection.
+		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+		failHandshake := func(err error) (net.Conn, error) {
+			stop()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+			return fail(err)
+		}
 		req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: make(http.Header)}
 		if proxy.User != nil {
 			pass, _ := proxy.User.Password()
 			req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(proxy.User.Username()+":"+pass)))
 		}
 		if err = req.Write(c); err != nil {
-			return fail(err)
+			return failHandshake(err)
 		}
 		resp, br, e := peerhttp.ReadConnectResponse(c, req)
 		if e != nil {
 			if errors.Is(e, peerhttp.ErrHeadersTooLarge) || errors.Is(e, peerhttp.ErrMalformedResponse) {
 				e = fmt.Errorf("proxy CONNECT: %w", e)
 			}
-			return fail(e)
+			return failHandshake(e)
 		}
 		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			return fail(fmt.Errorf("proxy CONNECT: %s", peerhttp.Status(resp.StatusCode)))
+			return failHandshake(fmt.Errorf("proxy CONNECT: %s", peerhttp.Status(resp.StatusCode)))
 		}
 		if br.Buffered() != 0 {
-			return fail(errors.New("unexpected buffered proxy data"))
+			return failHandshake(errors.New("unexpected buffered proxy data"))
+		}
+		// The connection is closed if ctx was canceled as the handshake ended.
+		if !stop() {
+			return fail(ctx.Err())
 		}
 	}
 	if !useTLS {
@@ -906,6 +987,9 @@ func (c *carrier) Read(p []byte) (int, error) {
 	n, e := c.r.Read(p)
 	if e != nil {
 		c.Close()
+		// The HTTP/2 server on the link logs what Read returns, and the errors
+		// of the HTTP/2 connection that this carries can quote what the peer sent.
+		e = peerhttp.ConnError(e)
 	}
 	return n, e
 }

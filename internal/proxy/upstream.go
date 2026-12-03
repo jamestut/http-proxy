@@ -256,7 +256,7 @@ func (p *proxyHandler) connectUpstream(ctx context.Context, cfg *Config, name st
 		cc, err := upstreamTransport(cfg, false).NewClientConn(tlsConn)
 		if err != nil {
 			tlsConn.Close()
-			return nil, nil, err
+			return nil, nil, peerhttp.ConnError(err)
 		}
 		p.log.Debugf("connected to upstream %q over HTTP/2", name)
 		return nil, cc, nil
@@ -265,7 +265,7 @@ func (p *proxyHandler) connectUpstream(ctx context.Context, cfg *Config, name st
 		cc, err := upstreamTransport(cfg, true).NewClientConn(conn)
 		if err != nil {
 			conn.Close()
-			return nil, nil, err
+			return nil, nil, peerhttp.ConnError(err)
 		}
 		p.log.Debugf("connected to upstream %q over HTTP/2 (h2c)", name)
 		return nil, cc, nil

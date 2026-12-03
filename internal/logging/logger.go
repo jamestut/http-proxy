@@ -50,6 +50,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,6 +59,7 @@ import (
 	"unicode/utf8"
 
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/quoted"
 )
 
 const timeFormat = "2006-01-02T15:04:05.000Z07:00"
@@ -193,8 +195,9 @@ func (l *Logger) logf(level slog.Level, format string, args ...any) {
 }
 
 // ErrorLog returns a standard logger for http.Server.ErrorLog. Accept errors
-// and handler panics go to the main log at the error level; per-connection
-// errors such as TLS handshake failures go to the access log.
+// and handler panics go to the main log at the error level; errors of a
+// client's connection, such as TLS handshake failures, go to the access log;
+// any other message goes to the main log at the debug level.
 func (l *Logger) ErrorLog() *log.Logger {
 	return l.ErrorLogFor("")
 }
@@ -206,6 +209,17 @@ func (l *Logger) ErrorLogFor(route string) *log.Logger {
 		return log.New(io.Discard, "", 0)
 	}
 	return log.New(serverErrorWriter{l: l, route: route}, "", 0)
+}
+
+// MainErrorLog returns a standard logger for the http.Server.ErrorLog of a
+// server whose connections are not clients' connections, such as the agent's
+// link to the reverse proxy. Everything goes to the main log: accept errors and
+// handler panics at the error level, any other message at the debug level.
+func (l *Logger) MainErrorLog() *log.Logger {
+	if l == nil {
+		return log.New(io.Discard, "", 0)
+	}
+	return log.New(stdlibWriter{l}, "", 0)
 }
 
 // RedirectStdlib makes the standard log package write to l, for libraries
@@ -283,40 +297,53 @@ func summaryCount(n int, overflow bool) string {
 	return " (" + strconv.Itoa(n) + more + " events happened)"
 }
 
-// writeMainSummary writes the summary of the events of a window in the main log.
+// writeMainSummary writes the summary of the events of a window in the main
+// log, whatever the level is by then: the events were counted while it let them
+// through, and a reload may have raised it since, so that no count is lost.
 func (l *Logger) writeMainSummary(k mainKey, n int, overflow bool) {
-	ctx := context.Background()
-	if !l.slog.Enabled(ctx, k.level) {
-		return
-	}
 	r := slog.NewRecord(l.clock.Now(), k.level, k.text+summaryCount(n, overflow), 0)
-	_ = l.slog.Handler().Handle(ctx, r)
+	_ = l.slog.Handler().Handle(context.Background(), r)
 }
 
 // serverErrorWriter routes http.Server.ErrorLog lines: accept errors and
-// handler panics go to the main log at error, and connection errors go to the
-// access log.
+// handler panics go to the main log at error, errors of a client's connection
+// go to the access log, and anything else, such as the report of a handler that
+// misuses the response, goes to the main log at debug.
 type serverErrorWriter struct {
 	l     *Logger
 	route string
 }
 
+// Every message is classified as it is, and what it quotes is replaced before
+// it is logged, see quoted.Redact.
 func (w serverErrorWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimSuffix(string(p), "\n")
 	switch {
 	case isPanic(msg):
-		w.l.logf(slog.LevelError, "%s", msg)
+		w.l.logPanic(msg)
 	case isAcceptError(msg):
-		w.l.logAcceptError(msg)
-	case w.l.AccessEnabled():
-		client, errMsg, kind := parseServerError(msg)
+		w.l.logAcceptError(quoted.Redact(msg))
+	default:
+		client, errMsg, kind, ok := parseServerError(msg)
+		if !ok {
+			msg = quoted.Redact(msg)
+			w.l.logRepeated(w.l.noisyAgg, slog.LevelDebug, libraryKey(msg), msg, maxStdlibKey)
+			break
+		}
 		w.l.Access(AccessRecord{
 			Client: client,
 			Route:  w.route,
-			Err:    NewEvent(kind, "", errMsg),
+			Err:    NewEvent(kind, "", quoted.Redact(errMsg)),
 		})
 	}
 	return len(p), nil
+}
+
+// logPanic logs the report of a panic in a handler at the error level. The
+// value of the panic may be what a peer sent, so what it quotes is replaced.
+// The stack that follows is as it is.
+func (l *Logger) logPanic(msg string) {
+	l.logf(slog.LevelError, "%s", redactBeforeStack(msg))
 }
 
 // logAcceptError logs a failure to accept connections, which net/http repeats
@@ -330,43 +357,55 @@ func (l *Logger) logAcceptError(msg string) {
 	l.logRepeated(l.acceptAgg, slog.LevelError, key, msg, maxStdlibKey)
 }
 
-func parseServerError(msg string) (client, errMsg string, kind Kind) {
+// parseServerError recognizes the messages about the connection of a client,
+// and reports ok=false for any other message.
+func parseServerError(msg string) (client, errMsg string, kind Kind, ok bool) {
 	if rest, ok := strings.CutPrefix(msg, "http: TLS handshake error from "); ok {
 		if addr, reason, ok := strings.Cut(rest, ": "); ok {
-			return addr, "TLS handshake error: " + reason, KindTLSHandshake
+			return addr, "TLS handshake error: " + reason, KindTLSHandshake, true
 		}
 	}
 	if rest, ok := strings.CutPrefix(msg, "http2: server: error reading preface from client "); ok {
 		if addr, reason, ok := strings.Cut(rest, ": "); ok {
-			return addr, "HTTP/2 preface error: " + reason, KindHTTP2Preface
+			return addr, "HTTP/2 preface error: " + reason, KindHTTP2Preface, true
 		}
 	}
 	if rest, ok := strings.CutPrefix(msg, "http2: server connection error from "); ok {
 		if addr, reason, ok := strings.Cut(rest, ": "); ok {
-			return addr, "http2: server connection error: " + reason, KindHTTP2ConnError
+			return addr, "http2: server connection error: " + reason, KindHTTP2ConnError, true
 		}
 	}
 	if addr, ok := strings.CutPrefix(msg, "timeout waiting for SETTINGS frames from "); ok {
-		return addr, "timeout waiting for SETTINGS frames", KindSettingsTimeout
+		return addr, "timeout waiting for SETTINGS frames", KindSettingsTimeout, true
 	}
 	if strings.HasPrefix(msg, "http2: received GOAWAY") {
-		return "", msg, KindGoAway
+		return "", msg, KindGoAway, true
 	}
-	return "", msg, KindConnError
+	return "", "", kindNone, false
 }
 
-// stdlibWriter receives the lines of a standard logger.
+// frameLength is the length of a frame in the text of an HTTP/2 error, such as
+// "[FrameHeader GOAWAY len=19]", which differs between events that are the same.
+var frameLength = regexp.MustCompile(`\blen=\d+`)
+
+// libraryKey is the key that tells apart the events of a message from a
+// library: the message without what differs between repeats of the same event.
+func libraryKey(msg string) string { return frameLength.ReplaceAllString(msg, "len=N") }
+
+// stdlibWriter receives the lines of a standard logger. Like serverErrorWriter,
+// it classifies a message as it is and replaces what it quotes before it logs.
 type stdlibWriter struct{ l *Logger }
 
 func (w stdlibWriter) Write(p []byte) (int, error) {
 	msg := strings.TrimSuffix(string(p), "\n")
 	switch {
 	case isPanic(msg):
-		w.l.logf(slog.LevelError, "%s", msg)
+		w.l.logPanic(msg)
 	case isAcceptError(msg):
-		w.l.logAcceptError(msg)
+		w.l.logAcceptError(quoted.Redact(msg))
 	default:
-		w.l.logRepeated(w.l.noisyAgg, slog.LevelDebug, msg, msg, maxStdlibKey)
+		msg = quoted.Redact(msg)
+		w.l.logRepeated(w.l.noisyAgg, slog.LevelDebug, libraryKey(msg), msg, maxStdlibKey)
 	}
 	return len(p), nil
 }
@@ -384,15 +423,6 @@ func isPanic(msg string) bool {
 }
 
 func isAcceptError(msg string) bool { return strings.HasPrefix(msg, acceptErrorPrefix) }
-
-// stdlibLevel classifies a message from the standard library by how it starts,
-// so that text from a peer inside a message cannot raise its level.
-func stdlibLevel(msg string) slog.Level {
-	if isPanic(msg) || isAcceptError(msg) {
-		return slog.LevelError
-	}
-	return slog.LevelDebug
-}
 
 // AccessRecord describes one finished request.
 type AccessRecord struct {
@@ -463,7 +493,7 @@ func (l *Logger) writeAccessSummary(k accessKey, n int, overflow bool) {
 	b = append(b, ' ')
 	switch {
 	case overflow:
-		b = append(b, "(other clients)"...)
+		b = append(b, "(other_clients)"...)
 	case k.client.IsValid():
 		if k.client.Addr().Is4() {
 			b = append(b, k.client.Addr().String()...)
@@ -507,13 +537,81 @@ func (l *Logger) AccessOpen(r AccessRecord) bool {
 }
 
 // RequestLine returns the request line as the client sent it, without any
-// password in the URL.
+// password in the target: the text of the target is the client's, and only a
+// password is replaced, with "xxxxx". That covers a URL with a scheme, the
+// authority of a CONNECT, "user:pass@host:port", which Go does not parse as a
+// URL with a scheme, or at all over HTTP/2, and any other target that has the
+// shape of user information in front of a host, see redactTarget.
 func RequestLine(r *http.Request) string {
 	target := r.RequestURI
-	if r.URL != nil && r.URL.User != nil && r.URL.Scheme != "" {
-		target = r.URL.Redacted()
+	if target == "" && r.URL != nil && r.URL.User != nil {
+		// A request that was not read from a connection.
+		target = r.URL.String()
 	}
-	return r.Method + " " + target + " " + r.Proto
+	return r.Method + " " + redactTarget(target) + " " + r.Proto
+}
+
+// redactTarget replaces the password in the user information of a request
+// target, whatever its form, such as "http://alice:secret@example.com/",
+// "alice:secret@example.com:443", "//alice:secret@example.com/",
+// "alice:secret@example.com:80", or "http:alice:secret@example.com/". The user
+// information is in the part that looks like an authority: after an optional
+// "scheme:" and an optional "//", up to the first "/", "?" or "#". It ends at
+// the last "@" of that part, and the password starts at its first ":". A target
+// without such a part, such as "/users/a@b" or "/x?u=a:b@c", is returned as it
+// is.
+//
+// "alice:secret@example.com" starts like a scheme and a path, so a target is
+// read with and without a scheme. Where the reading is not certain, as for
+// "alice:s3cret:part2@example.com", the one that finds the password earliest is
+// used: more is redacted, never less.
+func redactTarget(s string) string {
+	start, at := -1, 0
+	consider := func(from int) {
+		rest := s[from:]
+		if strings.HasPrefix(rest, "//") {
+			from += 2
+			rest = rest[2:]
+		}
+		end := strings.IndexAny(rest, "/?#")
+		if end < 0 {
+			end = len(rest)
+		}
+		authority := rest[:end]
+		last := strings.LastIndexByte(authority, '@')
+		if last < 0 {
+			return
+		}
+		colon := strings.IndexByte(authority[:last], ':')
+		if colon < 0 {
+			return
+		}
+		if password := from + colon + 1; start < 0 || password < start {
+			start, at = password, from+last
+		}
+	}
+	consider(0)
+	if i := strings.IndexByte(s, ':'); i > 0 && isScheme(s[:i]) {
+		consider(i + 1)
+	}
+	if start < 0 {
+		return s
+	}
+	return s[:start] + "xxxxx" + s[at:]
+}
+
+// isScheme reports whether s can be the scheme of a URL.
+func isScheme(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		case i > 0 && (c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'):
+		default:
+			return false
+		}
+	}
+	return s != ""
 }
 
 // appendFields appends the client, user, request line, and status. The text

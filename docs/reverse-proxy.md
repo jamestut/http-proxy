@@ -50,7 +50,7 @@ Copy [`examples/agent.example.jsonc`](../examples/agent.example.jsonc) to `agent
 - `agent.ca` is needed for an `https://` address if the certificate is self-signed or from a private CA. Uncomment it and set it to the certificate file. See [Trusted certificates](tls.md#trusted-certificates).
 - `agent.connect_proxy` is needed only if the agent can reach the reverse proxy through an HTTP proxy only. Uncomment it and set the proxy. Remove its `auth` if that proxy needs none.
 
-The agent applies its own routing rules to the traffic it receives, in the same format as for `http-proxy`. The example has an upstream and a domain rule that you must edit. To connect to every destination directly, remove `upstreams` and `domain` from its `proxy` object. The agent has no clients of its own, so `proxy.auth` and `proxy.tls` are not allowed there.
+The agent applies its own routing rules to the traffic it receives, in the same format as for `http-proxy`. The example has an upstream and a domain rule that you must edit. To connect to every destination directly, remove `upstreams`, `defaults`, `ip`, and `domain` from its `proxy` object. The agent has no clients of its own, so `proxy.auth` and `proxy.tls` are not allowed there.
 
 ### 5. Run and verify
 
@@ -69,7 +69,7 @@ On the reverse proxy machine, send a test request:
 curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I https://example.com/
 ```
 
-A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the log says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels` or `reverse agent "remote" refused the tunnel`, the reverse proxy or the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
+A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the `error=` field of the request's line in the [access log](logging.md#access-log) says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels` or `reverse agent "remote" refused the tunnel`, the reverse proxy or the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
 
 ## Agent connections
 

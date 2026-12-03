@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -222,7 +223,7 @@ func TestAgentListenerDoesNotLogNamesThatCannotBeUsernames(t *testing.T) {
 	for _, user := range []string{"Evil User", "evil\nuser", strings.Repeat("a", 5000), "ok1", "ok1", "ok1"} {
 		attempt(user)
 	}
-	got := out.String()
+	got := fixedDurations(out.String())
 	for _, leaked := range []string{"Evil", "evil", "aaaa"} {
 		if strings.Contains(got, leaked) {
 			t.Errorf("the log has %q:\n%s", leaked, got)
@@ -273,7 +274,7 @@ func TestAgentListenerReportsMalformedCredentialsAndAggregatesRejections(t *test
 		}
 	}
 	// The first of each kind has its own line.
-	got := out.String()
+	got := fixedDurations(out.String())
 	for _, want := range []string{
 		` 401 sent=13 received=0 duration=0s route=(agent) error="invalid credentials"`,
 		` 401 sent=13 received=0 duration=0s route=(agent) error="no credentials"`,
@@ -436,5 +437,87 @@ func TestAgentLinkRefusesMoreThan64KiBOfRequestHeaders(t *testing.T) {
 	// The agent announces its limit, and the reverse proxy does not send more.
 	if err := send(200 << 10); err == nil || !strings.Contains(err.Error(), "larger than peer's advertised limit") {
 		t.Errorf("headers of 200 KiB: error = %v", err)
+	}
+}
+
+// A proxy that takes the connection and never answers does not hold the agent
+// when it is stopped, or when its options change, or when its time is up.
+func TestDialReverseEndsWhenTheContextEndsDuringTheProxyHandshake(t *testing.T) {
+	stalled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stalled.Close() })
+	go func() {
+		for {
+			c, err := stalled.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	proxyURL, err := url.Parse("http://" + stalled.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, timeout := range map[string]time.Duration{"with a timeout": time.Minute, "without a timeout": 0} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				conn, err := dialReverse(ctx, "tcp", "agent.example:80", nil, false, proxyURL, timeout, advanced.TCPConfig{})
+				if err == nil {
+					conn.Close()
+				}
+				result <- err
+			}()
+			select {
+			case err := <-result:
+				t.Fatalf("dialReverse returned %v before the context ended", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			cancel()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("error = %v, want the cancellation", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("dialReverse did not return after the context ended")
+			}
+		})
+	}
+}
+
+// The same through the agent: the connect time ends the attempt, and the error
+// says that time was up.
+func TestRunOnceEndsWhenTheConnectTimeIsUpDuringTheProxyHandshake(t *testing.T) {
+	stalled, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { stalled.Close() })
+	go func() {
+		for {
+			c, err := stalled.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	proxyURL, err := url.Parse("http://" + stalled.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, _, err = runOnce(context.Background(), ClientOptions{Address: "http://agent-target.example:80", Username: "agent", Password: "secret", ProxyURL: proxyURL, ConnectTimeout: 300 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("error = %v, want the deadline", err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("took %v", took)
 	}
 }

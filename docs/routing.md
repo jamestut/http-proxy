@@ -32,9 +32,11 @@ The Linux release binaries use Go's own DNS resolver instead of the system resol
 
 ## Destination rules
 
-The program checks the destination of a request before it looks anything up or routes it. A request that fails a check gets a `400` response, and the [access log](logging.md#access-log) has `error="invalid destination: <reason>"`. The rules apply to every destination, whatever route it would take.
+The program checks the destination of a request before it looks anything up or routes it. A request that fails a check gets a `400` response, and the [access log](logging.md#access-log) has `error="invalid destination: <reason>"`. The rules apply to every destination, whatever route it would take, to a CONNECT and to a plain HTTP request, on HTTP/1.1 and on HTTP/2.
 
-- A CONNECT request must target `host:port`. A plain HTTP request without a port uses port 80. The port is a number from 1 to 65535. The reasons are `CONNECT requires host:port`, `invalid authority` for any `host:port` that cannot be read, and `invalid port`.
+- A CONNECT request must target `host:port`. A target with user information, a path, or a query, such as `alice:s3cret@example.com:443` or `example.com:443/x`, has the reason `CONNECT requires host:port`. A plain HTTP request without a port uses port 80.
+- A destination that cannot be read as `host:port` has the reason `invalid authority`. Brackets are only for an IPv6 address, so any other text in brackets, such as `[example.com]` or `[10.0.0.1]`, and any unmatched, stray, or repeated bracket, such as `[[::1]]` or `]example.com[`, is `invalid authority`. So is anything after the port, such as `example.com:80:90` or `[::1]:80:90`.
+- The port is a decimal number from 1 to 65535, with no sign and no leading zero (`invalid port`).
 - An IP address is not checked further, except that a scoped IPv6 address, such as `fe80::1%eth0`, is not supported (`scoped IPv6 destinations are not supported`).
 - A host name must be written in ASCII. For an internationalized name, the client must send its punycode form, such as `xn--bcher-kva.example`. The program does not convert it (`host name must be ASCII; use its punycode form (xn--...)`).
 - A host name is at most 253 bytes, not counting a trailing dot (`host name is longer than 253 bytes`).
@@ -45,7 +47,7 @@ The program checks the destination of a request before it looks anything up or r
 
 In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic can go through. Each upstream has these keys:
 
-- `host` is an `http://` or `https://` proxy URL, with no credentials, path, or query.
+- `host` is an `http://` or `https://` proxy URL, with no credentials, path, query, or fragment. The host and port in the URL follow the bracket and port rules of [destinations](#destination-rules), and so do the URLs in `agent.address` and `agent.connect_proxy.host`. A host that does not follow them, such as `http://[fe80::1%25en%5B0]:3128` with a bracket in its zone, is rejected when the file loads.
 - `auth` holds the credentials for the upstream, if it needs them. See [Credentials](configuration.md#credentials).
 - `ca` is the CA file for an `https://` host. See [Trusted certificates](tls.md#trusted-certificates).
 - `h2c` connects to an `http://` host using HTTP/2 without TLS (h2c, prior knowledge) to multiplex CONNECT tunnels over one connection. It is valid only with an `http://` host. An `https://` host negotiates HTTP/2 via TLS ALPN with HTTP/1.1 fallback.

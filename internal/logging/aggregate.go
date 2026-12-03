@@ -71,11 +71,9 @@ type aggregator[K comparable] struct {
 	// first, or, if overflow is set, the number of all events.
 	emit func(key K, n int, overflow bool)
 
-	// flushMu is held for the whole of a tick, from taking the counts to
-	// emitting the last summary, so that close waits for a tick in progress.
-	// It is taken before mu.
-	flushMu sync.Mutex
-
+	// mu is held while a line is written, whether the first line of an event
+	// or a summary, so that the summaries of a window come before the first
+	// lines of the next window, and close waits for a tick in progress.
 	mu         sync.Mutex
 	keys       map[K]*int
 	order      []K
@@ -143,14 +141,15 @@ func (a *aggregator[K]) schedule() {
 	})
 }
 
-// tick emits the summaries of the window and starts the next one.
+// tick emits the summaries of the window and starts the next one. It holds the
+// lock until the last summary is written: an event of the next window that
+// has the key of one of them waits for the summary, so that its first line is
+// not written before it.
 func (a *aggregator[K]) tick() {
-	a.flushMu.Lock()
-	defer a.flushMu.Unlock()
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	keys, order, other, otherOrder := a.keys, a.order, a.other, a.otherOrder
 	a.reset()
-	a.mu.Unlock()
 	for _, key := range order {
 		if n := *keys[key]; n > 0 {
 			a.emit(key, n, false)
@@ -205,9 +204,6 @@ const (
 	KindGoAway
 	// KindSettingsTimeout is a peer that did not send HTTP/2 SETTINGS in time.
 	KindSettingsTimeout
-	// KindConnError is any other failure that the HTTP server reports for a
-	// connection.
-	KindConnError
 	// KindHTTP2Required is a request to the agent listener that is not an
 	// HTTP/2 POST.
 	KindHTTP2Required
@@ -243,8 +239,6 @@ func (k Kind) text(detail string) string {
 		return "http2: received GOAWAY"
 	case KindSettingsTimeout:
 		return "timeout waiting for SETTINGS frames"
-	case KindConnError:
-		return "other connection error"
 	case KindHTTP2Required:
 		return "HTTP/2 POST required"
 	}

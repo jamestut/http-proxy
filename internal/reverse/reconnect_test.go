@@ -58,10 +58,19 @@ func advanceUntilLogged(t *testing.T, clock *logtest.Clock, out *safeBuffer, wan
 	}
 }
 
+// fixedDurations returns log text with every duration as 0s. Access log
+// durations are measured on the real clock and rounded to milliseconds, so a
+// test cannot expect a particular one.
+func fixedDurations(s string) string {
+	return durationField.ReplaceAllString(s, "duration=0s")
+}
+
+var durationField = regexp.MustCompile(`duration=\S+`)
+
 func waitForLog(t *testing.T, out *safeBuffer, want string, count int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
-	for strings.Count(out.String(), want) < count {
+	for strings.Count(fixedDurations(out.String()), want) < count {
 		if time.Now().After(deadline) {
 			t.Fatalf("log lacks %d of %q:\n%s", count, want, out)
 		}

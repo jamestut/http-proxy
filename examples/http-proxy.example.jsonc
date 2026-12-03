@@ -33,10 +33,12 @@
     // Optional | Default: off | Reload: see keys inside
     "access": {
       // File for the access log (appended; created at startup even when off; reopened on every reload).
+      // Unset while enabled: lines go to stderr and the program logs a warning.
       // Optional | Default: stderr | Reload: requires restart (reload rejected)
       // "file": "http-proxy-access.log",
 
-      // Write the access log lines of requests, authentication failures, and connection errors (logs warning when false). See docs/logging.md#access-log.
+      // Write the access log: request lines, failures, and connection errors.
+      // Logs a warning when false. See docs/logging.md#access-log.
       // Optional | Default: false | Reload: applies
       "enabled": false
     }
@@ -76,7 +78,7 @@
     "upstreams": {
       // User-chosen upstream name (1-127 lowercase ASCII letters, digits, and hyphens).
       "office": {
-        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, or query.
+        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, query, or fragment.
         // Required | Reload: applies to new requests
         "host": "https://proxy.example.net:8443",
 
@@ -104,7 +106,7 @@
 
       // Plain HTTP upstream using HTTP/2 without TLS.
       "local": {
-        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, or query.
+        // Upstream URL: http:// or https:// with host and optional port; no credentials, path, query, or fragment.
         // Required | Reload: applies to new requests
         "host": "http://127.0.0.1:8081",
 

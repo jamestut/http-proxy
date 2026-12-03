@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"http-proxy/internal/inflight"
 	"http-proxy/internal/logging"
 )
 
@@ -257,7 +258,7 @@ func TestNoLinesWhenAccessLogIsDisabledBeforeTheOpenLine(t *testing.T) {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	// The lines of the request are written when WaitIdle returns.
-	p.WaitIdle("at shutdown", time.Now().Add(5*time.Second))
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(5*time.Second))
 	if out.String() != "" {
 		t.Errorf("a disabled access log wrote:\n%s", out)
 	}
@@ -304,7 +305,7 @@ func TestWaitIdleReturnsAtOnceWhenNothingRuns(t *testing.T) {
 	var current atomic.Pointer[Config]
 	current.Store(&Config{})
 	p := NewProxyHandler(&current, log).(*proxyHandler)
-	p.WaitIdle("at shutdown", time.Now().Add(time.Minute))
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(time.Minute))
 	if out.String() != "" {
 		t.Errorf("logged:\n%s", out)
 	}
@@ -320,7 +321,7 @@ func TestWaitIdleWaitsForTheLineOfARunningRequest(t *testing.T) {
 
 	idle := make(chan struct{})
 	go func() {
-		p.WaitIdle("at shutdown", time.Now().Add(time.Minute))
+		p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(time.Minute))
 		close(idle)
 	}()
 	select {
@@ -351,8 +352,8 @@ func TestWaitIdleWarnsAboutRequestsThatOutlastTheLimit(t *testing.T) {
 	}{
 		{1, "at shutdown", `\[warn\] 1 request was still running at shutdown; its access log line is lost$`},
 		{3, "at shutdown", `\[warn\] 3 requests were still running at shutdown; their access log lines are lost$`},
-		{1, "when the connection to http://127.0.0.1:1 ended", `\[warn\] 1 request was still running when the connection to http://127\.0\.0\.1:1 ended; its access log line is lost$`},
-		{2, "when the connection to http://127.0.0.1:1 ended", `\[warn\] 2 requests were still running when the connection to http://127\.0\.0\.1:1 ended; their access log lines are lost$`},
+		{1, "when the connection to http://127.0.0.1:1 ended", `\[warn\] 1 request was still running when the connection to http://127\.0\.0\.1:1 ended; its access log line is written when it ends$`},
+		{2, "when the connection to http://127.0.0.1:1 ended", `\[warn\] 2 requests were still running when the connection to http://127\.0\.0\.1:1 ended; their access log lines are written when they end$`},
 	} {
 		t.Run(fmt.Sprintf("%d %s", tc.tunnels, tc.event), func(t *testing.T) {
 			log, out := accessLogger(t, true)
@@ -362,7 +363,7 @@ func TestWaitIdleWarnsAboutRequestsThatOutlastTheLimit(t *testing.T) {
 			for range tc.tunnels {
 				openTunnel(t, p)
 			}
-			p.WaitIdle(tc.event, time.Now().Add(20*time.Millisecond))
+			p.WaitIdle(func() string { return tc.event }, time.Now().Add(20*time.Millisecond))
 			out.waitFor(t, stamp+tc.want)
 			if n := strings.Count(out.String(), "[warn]"); n != 1 {
 				t.Errorf("%d warnings:\n%s", n, out)
@@ -381,7 +382,7 @@ func TestWaitIdleWarnsOnceWhenTheDeadlineHasPassed(t *testing.T) {
 	openTunnel(t, p)
 	openTunnel(t, p)
 	start := time.Now()
-	p.WaitIdle("at shutdown", start.Add(-time.Second))
+	p.WaitIdle(inflight.ShutdownEvent, start.Add(-time.Second))
 	if time.Since(start) > time.Second {
 		t.Error("WaitIdle waited although the deadline had passed")
 	}
@@ -396,8 +397,64 @@ func TestWaitIdleDoesNotWarnWhenNothingRunsAfterTheDeadline(t *testing.T) {
 	var current atomic.Pointer[Config]
 	current.Store(&Config{})
 	p := NewProxyHandler(&current, log).(*proxyHandler)
-	p.WaitIdle("at shutdown", time.Now().Add(-time.Second))
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(-time.Second))
 	if out.String() != "" {
 		t.Errorf("logged:\n%s", out)
 	}
+}
+
+// The event is the state when the warning is written: a program that is told
+// to stop while it waits for the requests of a lost connection reports them
+// as lost.
+func TestWaitIdleAsksForTheEventWhenItWarns(t *testing.T) {
+	log, out := accessLogger(t, true)
+	var current atomic.Pointer[Config]
+	current.Store(&Config{})
+	p := NewProxyHandler(&current, log).(*proxyHandler)
+	openTunnel(t, p)
+	var stopping atomic.Bool
+	event := func() string {
+		if stopping.Load() {
+			return inflight.AtShutdown
+		}
+		return "when the connection to http://127.0.0.1:1 ended"
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.WaitIdle(event, time.Now().Add(300*time.Millisecond))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	stopping.Store(true)
+	<-done
+	out.waitFor(t, stamp+`\[warn\] 1 request was still running at shutdown; its access log line is lost$`)
+}
+
+// Requests that a warning has reported as lost are not reported again, and
+// are not waited for again.
+func TestWaitIdleReportsLostRequestsOnce(t *testing.T) {
+	log, out := accessLogger(t, true)
+	var current atomic.Pointer[Config]
+	current.Store(&Config{})
+	p := NewProxyHandler(&current, log).(*proxyHandler)
+	openTunnel(t, p)
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(20*time.Millisecond))
+	start := time.Now()
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(time.Minute))
+	if time.Since(start) > time.Second {
+		t.Error("the second WaitIdle waited")
+	}
+	if n := strings.Count(out.String(), "[warn]"); n != 1 {
+		t.Errorf("%d warnings:\n%s", n, out)
+	}
+
+	// Requests that are said to be written when they end may still be lost
+	// later, and are then reported.
+	log, out = accessLogger(t, true)
+	p = NewProxyHandler(&current, log).(*proxyHandler)
+	openTunnel(t, p)
+	p.WaitIdle(func() string { return "when the connection to x ended" }, time.Now().Add(20*time.Millisecond))
+	p.WaitIdle(inflight.ShutdownEvent, time.Now().Add(20*time.Millisecond))
+	out.waitFor(t, `\[warn\] 1 request was still running when the connection to x ended; its access log line is written when it ends$`)
+	out.waitFor(t, `\[warn\] 1 request was still running at shutdown; its access log line is lost$`)
 }

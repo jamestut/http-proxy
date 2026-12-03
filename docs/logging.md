@@ -44,7 +44,7 @@ Main log lines have a timestamp, a level, and a message:
 2026-11-28T10:15:12.002+07:00 [error] configuration reload failed (SIGHUP): config /etc/http-proxy.json: proxy.tls: switching the client listener between HTTP and HTTPS requires a restart
 ```
 
-The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. Of the lines that Go's HTTP libraries write, only these go to the main log, at `error`: those that start with `http: panic serving` or `http2: panic serving`, and those that start with `http: Accept error`. The other lines about a connection, such as TLS handshake failures, go to the access log, and any other library message is written at `debug`. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
+The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. The `http.Server` of each program also receives the messages of Go's HTTP libraries. Panics (`http: panic serving ...`, `http2: panic serving ...`) and accept errors (`http: Accept error ...`) go to the main log at `error`. Only these errors of a client's connection go to the access log: `http: TLS handshake error from ...`, `http2: server: error reading preface from client ...`, `http2: server connection error from ...`, `timeout waiting for SETTINGS frames from ...`, and `http2: received GOAWAY ...`. Any other library message, such as `http: superfluous response.WriteHeader call ...`, goes to the main log at `debug`, where [repeated](#repeated-events) messages are aggregated. The errors on the link of the agent to the reverse proxy go only to the main log, never as access lines: the preface and connection errors at `debug`, and panics at `error`. The link has no listener, so it has no accept errors. Go libraries quote what a peer sent in their messages, so every line that comes from a library, whichever log it goes to, has each quoted string replaced with `"..."`. So does the error of a request that fails while its body from the client is read or while it is written to the destination, such as `malformed MIME header: missing colon: "..."` or `net/http: invalid trailer field name "..."`. An HTTP/2 stream error of such a request has no cause. A message without quotes, such as `invalid byte in chunk length`, and a dial error with the name of its upstream are not changed. Library messages look like `HTTP/2 preface error: bogus greeting \"...\"` in the `error=` field of the access log, or `Unsolicited response received on idle HTTP channel starting with "..."; err=<nil>` in the main log. For a panic, the panic value before the goroutine stack is changed, and the stack is kept. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
 
 The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted`, and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
 
@@ -52,7 +52,7 @@ If the program stops with an error while the main log is a file, the error is al
 
 ## Access log
 
-The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
@@ -82,11 +82,11 @@ The fields are:
 
   A destination that the program refuses before it looks anything up is a `400` with `invalid destination: <reason>`. See [Destination rules](routing.md#destination-rules).
 
-A field without a value is `-` (or `(undef)` for `route=`), such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged.
+A field without a value is `-` (or `(undef)` for `route=`), such as the client address of a request that came through the reverse proxy to an agent. Passwords and credentials are never logged. The request line is the request target as the client sent it, with only a password replaced by `xxxxx`: a CONNECT to `alice:s3cret@example.com:443` shows `alice:xxxxx@example.com:443`, and a request for `http://alice:s3cret@example.com/` shows `http://alice:xxxxx@example.com/`. This holds for every method and for every form of target, such as `//alice:s3cret@example.com/`. When it is not clear where the user name ends and the password starts, more is replaced: `http:alice:pw@h/` shows `http:xxxxx@h/`. A path such as `/users/a@b` is not changed.
 
 ### Line length
 
-A client decides what its request line, its user name, and its errors say, so each field has a limit, counted in bytes of the text as it is written, after escaping:
+A client decides what its request line, its user name, and its errors say, so each field has a limit, counted in bytes of the text as it is written, after escaping. The client and the user are not quoted, so they never contain a space, and the access log writes a space in them as `\x20`:
 
 | Text | Limit |
 | --- | --- |
@@ -95,7 +95,7 @@ A client decides what its request line, its user name, and its errors say, so ea
 | The client and the user | 256 |
 | A message in the main log | 4096 |
 
-A value that does not fit loses its middle. The start and the end stay, with a marker between them that counts the bytes of the original text that were left out:
+A value that does not fit loses its middle. The start and the end stay, with a marker between them that counts the bytes of the original text that were left out. The marker of a quoted field, the request line or `error=`, is `[...N bytes omitted...]`. The marker of the client or the user is `[...N_bytes_omitted...]`, with underscores, so that it has no space either:
 
 ```text
 2026-11-28T10:15:14.100+07:00 127.0.0.1:53440 - "GET http://example.com/aaaa[...100000 bytes omitted...]aaaa HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="no credentials"
@@ -115,18 +115,18 @@ These failures are aggregated. A request that passed authentication is never agg
 
 - `no credentials`, `invalid credentials`, `authentication failed: invalid username`, and `authentication failed as "<user>"`, for the `407` of a proxy listener and the `401` of the agent listener.
 - `closed: no accepted request within <time>`, for a connection that did not make an accepted request within `auth_timeout`.
-- The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, `timeout waiting for SETTINGS frames`, and `other connection error` for any other.
+- The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, and `timeout waiting for SETTINGS frames`.
 - `HTTP/2 POST required`, the `505` of the agent listener.
 
 Events are the same when their client, route, kind of failure, status, and detail are the same. The client is its IPv4 address without the port, or the /64 prefix of an IPv6 address, which a summary shows as `2001:db8:1:2::/64`. The detail is the user name of `authentication failed as "<user>"` and the time of `closed: no accepted request within <time>`. Other kinds have none, so the summary of a TLS handshake error does not give the reason, and only the first line has it. A client that sends `no credentials` and `authentication failed as "alice"` has two events, each with its own first line and summary.
 
 The windows start at multiples of 10 seconds on the clock, such as `10:15:10`, whatever time the first event comes. An event that does not repeat in its window has no summary. A summary has no request, `sent=`, `received=`, or `duration=`, and has `-` for a client that the event did not have, or for a status that it did not have.
 
-A window tells apart at most 10,000 different events. After that, the events are not written in full. They are counted by route, kind, and status for all clients, and the summary of the window says `(other clients)` and counts all of them: `(N events happened)`. The detail is left out of these summaries, so a name does not appear.
+A window tells apart at most 10,000 different events. After that, the events are not written in full. They are counted by route, kind, and status for all clients, and the summary of the window says `(other_clients)` and counts all of them: `(N events happened)`. The detail is left out of these summaries, so a name does not appear.
 
 A summary is written when its window ends, even when a [reload](reload.md#log-files) has disabled the access log in between, and when the program stops. While the access log is disabled, events are neither written nor counted.
 
-The main log aggregates in the same way, in windows of 10 seconds, the lines that Go libraries repeat: the `http: Accept error` lines, which Go repeats for as long as a program cannot accept connections, and the library messages at the `debug` level. The first is written, and the summary is the message and `(N more events happened)`. Messages that differ only in the time of the next try are the same. After 10,000 different messages in a window, the rest is counted as `(other messages)`.
+The main log aggregates in the same way, in windows of 10 seconds, the lines that Go libraries repeat: the `http: Accept error` lines, which Go repeats for as long as a program cannot accept connections, and the library messages at the `debug` level. The first is written, and the summary is the message and `(N more events happened)`. Messages that differ only in the time of the next try are the same. After 10,000 different messages in a window, the rest is counted as `(other messages)`. The summary of a window is written even if a [reload](reload.md#log-files) has raised `log.level` since the events were counted, and it comes before the first line of the same event in the next window.
 
 The agent does the same for the warning that it cannot connect to the reverse proxy, which it would write at every retry, in windows of one minute. The warnings are the same when their text is the same without the delay that they end with and without the local address and port of a network error, so a new reason is written in full. See [Agent connection failures](reverse-proxy.md#agent-connection-failures).
 
@@ -153,10 +153,12 @@ When the program stops after `SIGINT` or `SIGTERM`, it closes every open client 
 
 For one request, the message is `1 request was still running at shutdown; its access log line is lost`.
 
-An `agent` also waits for its tunnels, for at most 5 seconds, whenever its connection to the reverse proxy ends. The message depends on what follows:
+A `reverse-proxy` also waits for the connections of its agents to end, so that it writes the line about each one before the log closes (`agent "<name>" from <address> disconnected`). If requests of agents are still running when the wait ends, it logs `2 requests of agents were still running at shutdown; their log lines are lost`, or for one request `1 request of an agent was still running at shutdown; its log line is lost`.
+
+An `agent` also waits for its tunnels, for at most 5 seconds, whenever its connection to the reverse proxy ends, and when it exits. The message depends on what follows, and only the first case loses access log lines:
 
 - `at shutdown`, when the agent stops, either because it received `SIGINT` or `SIGTERM` or because the reverse proxy asked it to exit. See [Agent connections](reverse-proxy.md#agent-connections).
-- `when the connection to <address> ended`, when the agent connects again afterwards, such as after it lost the connection or after a [reload](reload.md#agent-connection-settings) that makes it reconnect. For example: `2 requests were still running when the connection to https://proxy.example.net:8443 ended; their access log lines are lost`.
+- `when the connection to <address> ended`, when the agent connects again afterwards, such as after it lost the connection or after a [reload](reload.md#agent-connection-settings) that makes it reconnect. The agent keeps running, so the requests write their access log lines when they end. If the agent stops while it waits, the message is the one for `at shutdown`, with the lines lost. For example: `2 requests were still running when the connection to https://proxy.example.net:8443 ended; their access log lines are written when they end`. For one request, the message ends with `its access log line is written when it ends`.
 
 ## Rotate log files
 

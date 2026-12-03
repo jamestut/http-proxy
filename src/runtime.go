@@ -12,6 +12,7 @@ import (
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
+	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
 	"http-proxy/internal/logging"
 	"http-proxy/internal/proxy"
@@ -115,7 +116,7 @@ func (s *service) Serve(ctx context.Context) error {
 	// The connections are closed, so the requests that ran on them end and
 	// write their access log lines before the log is closed. They have what
 	// is left of the time that the connections had.
-	s.handler.WaitIdle("at shutdown", s.listeners.ShutdownDeadline())
+	s.handler.WaitIdle(inflight.ShutdownEvent, s.listeners.ShutdownDeadline())
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

@@ -181,7 +181,6 @@ func TestErrorLogRoutesConnectionErrorsToAccessLog(t *testing.T) {
 	l, _ = open(t, Config{Level: slog.LevelInfo, File: mainFile, Access: AccessConfig{Enabled: true, File: accessFile}})
 	l.ErrorLog().Printf("http: TLS handshake error from 10.0.0.1:5000: EOF")
 	l.ErrorLogFor("(agent)").Printf("http2: server: error reading preface from client 10.0.0.2:6000: EOF")
-	l.ErrorLog().Printf("http: other server error")
 	if got := read(t, mainFile); got != "" {
 		t.Fatalf("main log wrote %q", got)
 	}
@@ -189,7 +188,6 @@ func TestErrorLogRoutesConnectionErrorsToAccessLog(t *testing.T) {
 	want := []string{
 		`^` + timestamp + ` 10\.0\.0\.1:5000 - - - sent=0 received=0 duration=0s route=\(undef\) error="TLS handshake error: EOF"$`,
 		`^` + timestamp + ` 10\.0\.0\.2:6000 - - - sent=0 received=0 duration=0s route=\(agent\) error="HTTP/2 preface error: EOF"$`,
-		`^` + timestamp + ` - - - - sent=0 received=0 duration=0s route=\(undef\) error="http: other server error"$`,
 	}
 	if len(lines) != len(want) {
 		t.Fatalf("access lines = %q", lines)
@@ -197,6 +195,69 @@ func TestErrorLogRoutesConnectionErrorsToAccessLog(t *testing.T) {
 	for i, pattern := range want {
 		if !regexp.MustCompile(pattern).MatchString(lines[i]) {
 			t.Errorf("line %d = %q, want match for %s", i, lines[i], pattern)
+		}
+	}
+}
+
+// Messages of net/http that are not about the connection of a client, such as
+// the report of a handler that misuses the response, are not access events.
+func TestErrorLogSendsOtherMessagesToTheMainLogAtDebug(t *testing.T) {
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.log")
+	accessFile := filepath.Join(dir, "access.log")
+	cfg := Config{Level: slog.LevelDebug, File: mainFile, Access: AccessConfig{Enabled: true, File: accessFile}}
+	l, _ := open(t, cfg)
+	for _, msg := range []string{
+		"http: superfluous response.WriteHeader call from example.com/x.handler (x.go:12)",
+		"http: response.Write on hijacked connection from example.com/x.handler (x.go:13)",
+	} {
+		l.ErrorLog().Print(msg)
+		l.ErrorLogFor("(agent)").Print(msg)
+	}
+	if got := read(t, accessFile); got != "" {
+		t.Errorf("access log wrote %q", got)
+	}
+	got := read(t, mainFile)
+	if strings.Count(got, "\n") != 2 || strings.Count(got, "[debug] http: superfluous response.WriteHeader call from") != 1 || strings.Count(got, "[debug] http: response.Write on hijacked connection from") != 1 {
+		t.Errorf("main log = %q, want each message once at debug", got)
+	}
+
+	// Below the debug level they are not written, and the access log stays empty.
+	cfg.Level = slog.LevelInfo
+	if err := l.Reload(cfg); err != nil {
+		t.Fatal(err)
+	}
+	l.ErrorLog().Print("http: superfluous response.WriteHeader call from example.com/y.handler (y.go:1)")
+	if again := read(t, mainFile); again != got {
+		t.Errorf("main log changed at info: %q", again)
+	}
+	if got := read(t, accessFile); got != "" {
+		t.Errorf("access log wrote %q", got)
+	}
+}
+
+func TestMainErrorLogNeverWritesToTheAccessLog(t *testing.T) {
+	dir := t.TempDir()
+	mainFile := filepath.Join(dir, "main.log")
+	accessFile := filepath.Join(dir, "access.log")
+	l, _ := open(t, Config{Level: slog.LevelDebug, File: mainFile, Access: AccessConfig{Enabled: true, File: accessFile}})
+	e := l.MainErrorLog()
+	e.Print("http2: server: error reading preface from client 10.0.0.2:6000: EOF")
+	e.Print("http: superfluous response.WriteHeader call from example.com/x.handler (x.go:12)")
+	e.Print("http: panic serving 10.0.0.1:1: boom")
+	e.Print("http: Accept error: too many open files; retrying in 5ms")
+	if got := read(t, accessFile); got != "" {
+		t.Errorf("access log wrote %q", got)
+	}
+	got := read(t, mainFile)
+	for _, want := range []string{
+		"[debug] http2: server: error reading preface from client 10.0.0.2:6000: EOF\n",
+		"[debug] http: superfluous response.WriteHeader call from example.com/x.handler (x.go:12)\n",
+		"[error] http: panic serving 10.0.0.1:1: boom\n",
+		"[error] http: Accept error: too many open files; retrying in 5ms\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("main log = %q, want it to contain %q", got, want)
 		}
 	}
 }
@@ -280,6 +341,7 @@ func TestNilLoggerDiscards(t *testing.T) {
 	}
 	l.ErrorLog().Print("x")
 	l.ErrorLogFor("(agent)").Print("x")
+	l.MainErrorLog().Print("x")
 	l.RedirectStdlib()()
 	if l.AccessEnabled() || l.MainIsFile() || l.Reload(Config{}) != nil || l.Close() != nil {
 		t.Fatal("nil logger misbehaves")
@@ -631,5 +693,110 @@ func TestAccessAfterOpenWritesWhenTheAccessLogWasDisabled(t *testing.T) {
 	l.AccessAfterOpen(AccessRecord{Request: "GET /closing HTTP/1.1", Status: 200, Sent: 3})
 	if got := stderr.String(); !strings.Contains(got, `"GET /closing HTTP/1.1" 200 sent=3 received=0`) {
 		t.Errorf("closing line = %q", got)
+	}
+}
+
+// target returns a function that builds a request that has the target as it
+// was sent, which Go may not have parsed.
+func target(method, requestURI string) func() *http.Request {
+	return func() *http.Request {
+		return &http.Request{Method: method, RequestURI: requestURI, Proto: "HTTP/1.1"}
+	}
+}
+
+func TestRequestLineNeverHasAPassword(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func() *http.Request
+		want  string
+	}{
+		{"absolute URL", func() *http.Request {
+			return httptest.NewRequest("GET", "http://alice:s3cret@example.com/a?b=1", nil)
+		}, `GET http://alice:xxxxx@example.com/a?b=1 HTTP/1.1`},
+		{"no password", func() *http.Request {
+			return httptest.NewRequest("GET", "http://alice@example.com/a", nil)
+		}, `GET http://alice@example.com/a HTTP/1.1`},
+		{"path", func() *http.Request { return httptest.NewRequest("GET", "/a?b=1", nil) }, `GET /a?b=1 HTTP/1.1`},
+		{"CONNECT authority", func() *http.Request {
+			return httptest.NewRequest("CONNECT", "alice:s3cret@example.com:443", nil)
+		}, `CONNECT alice:xxxxx@example.com:443 HTTP/1.1`},
+		{"CONNECT without password", func() *http.Request {
+			return httptest.NewRequest("CONNECT", "alice@example.com:443", nil)
+		}, `CONNECT alice@example.com:443 HTTP/1.1`},
+		{"CONNECT host and port", func() *http.Request {
+			return httptest.NewRequest("CONNECT", "example.com:443", nil)
+		}, `CONNECT example.com:443 HTTP/1.1`},
+		{"CONNECT with an at sign in the password", func() *http.Request {
+			r := httptest.NewRequest("CONNECT", "example.com:443", nil)
+			r.RequestURI = "alice:s3@cret@example.com:443/x"
+			return r
+		}, `CONNECT alice:xxxxx@example.com:443/x HTTP/1.1`},
+		// Targets that Go does not parse as a URL with user information, and
+		// that are forwarded as a path or rejected, are logged as they were
+		// sent, with the password replaced.
+		{"network path", target("GET", "//alice:s3cret@example.com/"), `GET //alice:xxxxx@example.com/ HTTP/1.1`},
+		{"network path with a query", target("GET", "//alice:s3cret@example.com?x=a:b@c"), `GET //alice:xxxxx@example.com?x=a:b@c HTTP/1.1`},
+		{"authority form for a method that is not CONNECT", target("GET", "alice:s3cret@example.com:80"), `GET alice:xxxxx@example.com:80 HTTP/1.1`},
+		{"scheme without slashes", target("GET", "http:alice:s3cret@example.com/"), `GET http:xxxxx@example.com/ HTTP/1.1`},
+		{"scheme without slashes, no path", target("GET", "http:alice:s3cret@example.com"), `GET http:xxxxx@example.com HTTP/1.1`},
+		// Where the password starts is not certain, so more is replaced.
+		{"colon in the password", target("GET", "alice:s3cret:part2@example.com:80"), `GET alice:xxxxx@example.com:80 HTTP/1.1`},
+		{"colon in the password, second part", target("GET", "alice:p:s3cret@h"), `GET alice:xxxxx@h HTTP/1.1`},
+		{"port-like password", target("GET", "alice:s3cret:80@host"), `GET alice:xxxxx@host HTTP/1.1`},
+		{"at sign and colon in the password", target("GET", "alice:p@ss:s3cret@h/"), `GET alice:xxxxx@h/ HTTP/1.1`},
+		{"scheme and colon in the password", target("GET", "http:alice:pa:s3cret@h/"), `GET http:xxxxx@h/ HTTP/1.1`},
+		{"absolute URL with a colon in the password", target("GET", "http://alice:p:s3cret@h/x"), `GET http://alice:xxxxx@h/x HTTP/1.1`},
+		{"CONNECT with a colon in the password", target("CONNECT", "alice:p:s3cret@host:443"), `CONNECT alice:xxxxx@host:443 HTTP/1.1`},
+		{"CONNECT with a path that has an at sign", target("CONNECT", "/?u=a:b@c"), `CONNECT /?u=a:b@c HTTP/1.1`},
+		{"CONNECT with an absolute URL and an at sign in the query", target("CONNECT", "http://example.com/p?u=a:b@h"), `CONNECT http://example.com/p?u=a:b@h HTTP/1.1`},
+		{"text of the client is kept", target("GET", "http://@@"), `GET http://@@ HTTP/1.1`},
+		{"scheme in capitals is kept", target("GET", "HTTP://alice@h/.."), `GET HTTP://alice@h/.. HTTP/1.1`},
+		{"network path without a password", target("GET", "//alice@example.com/"), `GET //alice@example.com/ HTTP/1.1`},
+		// A target that does not have the shape of an authority is not changed.
+		{"path with an at sign", target("GET", "/users/a@b"), `GET /users/a@b HTTP/1.1`},
+		{"path with a colon and an at sign", target("GET", "/users/a:b@c"), `GET /users/a:b@c HTTP/1.1`},
+		{"query with a colon and an at sign", target("GET", "/x?user=a:b@c"), `GET /x?user=a:b@c HTTP/1.1`},
+		{"query without a path", target("GET", "?user=a:b@c"), `GET ?user=a:b@c HTTP/1.1`},
+		{"asterisk", target("OPTIONS", "*"), `OPTIONS * HTTP/1.1`},
+		{"host and port", target("GET", "example.com:80"), `GET example.com:80 HTTP/1.1`},
+		{"empty", target("GET", ""), `GET  HTTP/1.1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RequestLine(tc.build())
+			if got != tc.want || strings.Contains(got, "s3cret") {
+				t.Errorf("RequestLine = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Whatever the form of the target, and whatever the password has in it, the
+// password is not in the line. The passwords have ":" and "@" in them, which
+// make it uncertain where they start and end.
+func TestRequestLineNeverHasAPasswordWhateverItHas(t *testing.T) {
+	parts := []string{"S3CRET", ":", "@", "S3CRET:", ":S3CRET", "p@S3CRET", "80", "a:b"}
+	var passwords []string
+	for _, a := range parts {
+		passwords = append(passwords, "S3CRET"+a, a+"S3CRET", a+"S3CRET"+a)
+		for _, b := range parts {
+			passwords = append(passwords, a+"S3CRET"+b)
+		}
+	}
+	targets := []string{"%s@h", "%s@h:80", "%s@h/", "%s@h/x?y=1", "%s@h?y=1", "//%s@h/", "//%s@h", "http://%s@h/x", "https://%s@h:8443", "http:%s@h/", "%s@[::1]:443"}
+	n := 0
+	for _, method := range []string{"GET", "CONNECT", "POST"} {
+		for _, form := range targets {
+			for _, password := range passwords {
+				userinfo := "alice:" + password
+				got := RequestLine(target(method, strings.Replace(form, "%s", userinfo, 1))())
+				if strings.Contains(got, "S3CRET") {
+					t.Fatalf("%s %s: the line has the password: %q", method, strings.Replace(form, "%s", userinfo, 1), got)
+				}
+				n++
+			}
+		}
+	}
+	if n < 1000 {
+		t.Fatalf("only %d targets", n)
 	}
 }

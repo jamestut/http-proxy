@@ -105,22 +105,17 @@ func TestFailedLoginsGoToAccessLog(t *testing.T) {
 		t.Fatalf("status %d", w.Code)
 	}
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	lines := strings.Split(strings.TrimSpace(fixedDurations(out.String())), "\n")
 	if len(lines) != 3 {
 		t.Fatalf("logged %d lines, want 3:\n%s", len(lines), out)
 	}
 	if strings.Contains(out.String(), "[warn]") || strings.Contains(out.String(), "wrong") {
 		t.Fatalf("unexpected main log or secret in output:\n%s", out)
 	}
-	for i, want := range []string{
-		` 192\.0\.2\.1:1234 - "POST https://example/ HTTP/2\.0" 401 sent=\d+ received=0 duration=0s route=\(agent\) error="authentication failed as \\"one\\""$`,
-		` 192\.0\.2\.1:1234 - "POST https://example/ HTTP/2\.0" 401 sent=\d+ received=0 duration=0s route=\(agent\) error="no credentials"$`,
-		` 192\.0\.2\.1:1234 - "GET https://example/ HTTP/1\.1" 505 sent=\d+ received=0 duration=0s route=\(agent\) error="HTTP/2 POST required"$`,
-	} {
-		if !strings.Contains(lines[i], "route=(agent)") {
-			t.Errorf("line %d = %q, want route=(agent)", i, lines[i])
+	for i, line := range lines {
+		if !strings.Contains(line, "route=(agent)") {
+			t.Errorf("line %d = %q, want route=(agent)", i, line)
 		}
-		_ = want
 	}
 	if !strings.HasSuffix(lines[0], ` 192.0.2.1:1234 - "POST https://example/ HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"one\""`) {
 		t.Errorf("first line = %q", lines[0])
@@ -303,4 +298,21 @@ func TestAgentPortAuthTimeout(t *testing.T) {
 		time.Sleep(time.Second)
 		verifyEchoDial(t, s, "agent")
 	})
+}
+
+// The log of the agent listener does not have a password that is in the target
+// of a request either.
+func TestAgentListenerLogsNoPasswordFromTheTarget(t *testing.T) {
+	logger, logs, _ := testLoggerClock(t)
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, logger)
+	defer s.Close()
+	for _, target := range []string{"//alice:s3cret@example.com/", "alice:s3cret@example.com:80", "http:alice:s3cret@example.com/"} {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "https://example/", nil)
+		r.RequestURI = target
+		s.Handler().ServeHTTP(w, r)
+	}
+	if strings.Contains(logs.String(), "s3cret") || !strings.Contains(logs.String(), `"GET //alice:xxxxx@example.com/ HTTP/1.1"`) {
+		t.Errorf("log:\n%s", logs)
+	}
 }

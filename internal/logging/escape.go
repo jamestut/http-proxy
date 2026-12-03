@@ -54,13 +54,20 @@ func lastUnitWidth(s string) int {
 //
 // The work is proportional to limit, not to the length of s.
 func appendCapped(b []byte, s string, limit int, esc escapeFunc) []byte {
+	return appendCappedMarked(b, s, limit, esc, false)
+}
+
+// appendCappedMarked is appendCapped. If noSpaces is set, the marker has
+// underscores where it has spaces, "[...5000_bytes_omitted...]", for a field
+// that is not quoted, which may not have a space in it.
+func appendCappedMarked(b []byte, s string, limit int, esc escapeFunc, noSpaces bool) []byte {
 	start := len(b)
 	for i := 0; i < len(s); {
 		w := unitWidth(s[i:])
 		b = esc(b, s[i:i+w])
 		i += w
 		if len(b)-start > limit {
-			return appendCut(b[:start], s, limit, esc)
+			return appendCut(b[:start], s, limit, esc, noSpaces)
 		}
 	}
 	return b
@@ -68,7 +75,7 @@ func appendCapped(b []byte, s string, limit int, esc escapeFunc) []byte {
 
 // appendCut appends the start and the end of s, with a marker between them,
 // in at most limit bytes.
-func appendCut(b []byte, s string, limit int, esc escapeFunc) []byte {
+func appendCut(b []byte, s string, limit int, esc escapeFunc, noSpaces bool) []byte {
 	// The longest marker has as many digits as s has bytes.
 	const markerText = len("[...") + len(" bytes omitted...]")
 	room := limit - markerText - len(strconv.Itoa(len(s)))
@@ -110,7 +117,11 @@ func appendCut(b []byte, s string, limit int, esc escapeFunc) []byte {
 	if tailStart > head && room >= 0 {
 		b = append(b, "[..."...)
 		b = strconv.AppendInt(b, int64(tailStart-head), 10)
-		b = append(b, " bytes omitted...]"...)
+		if noSpaces {
+			b = append(b, "_bytes_omitted...]"...)
+		} else {
+			b = append(b, " bytes omitted...]"...)
+		}
 	}
 	for i := len(ends) - 1; i >= 0; i-- {
 		from := 0
@@ -120,6 +131,15 @@ func appendCut(b []byte, s string, limit int, esc escapeFunc) []byte {
 		b = append(b, tail[from:ends[i]]...)
 	}
 	return b
+}
+
+// fieldUnit escapes a unit of a field that is not quoted, which is separated
+// from the next by a space. It is quoteUnit, with the space escaped too.
+func fieldUnit(dst []byte, unit string) []byte {
+	if unit == " " {
+		return append(dst, `\x20`...)
+	}
+	return quoteUnit(dst, unit)
 }
 
 // quoteUnit escapes a unit as strconv.QuoteToASCII does inside the quotes.
@@ -170,7 +190,8 @@ func appendQuoted(b []byte, s string, limit int) []byte {
 	return append(b, '"')
 }
 
-// appendField appends a client or user field of an access log line.
+// appendField appends a client or user field of an access log line. It is not
+// quoted, so it has no space, not even in its marker.
 func appendField(b []byte, s string) []byte {
-	return appendCapped(b, s, maxIdentField, quoteUnit)
+	return appendCappedMarked(b, s, maxIdentField, fieldUnit, true)
 }

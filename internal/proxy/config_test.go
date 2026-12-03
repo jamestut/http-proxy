@@ -9,7 +9,9 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -211,6 +213,18 @@ func TestConfigErrorMessages(t *testing.T) {
 		{fmt.Sprintf(`{"upstreams":{%q:{"host":"http://proxy"}}}`, strings.Repeat("a", 128)), fmt.Sprintf("proxy.upstreams.%s: must be at most 127 characters", strings.Repeat("a", 128))},
 		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","username":"a","password":""}}}}`, "proxy.upstreams.a.auth.password: must not be empty"},
 		{`{"upstreams":{"a":{"host":"http://proxy:0"}}}`, `proxy.upstreams.a.host: port must be a number from 1 to 65535, not "0"`},
+		{`{"upstreams":{"a":{"host":"http://proxy#"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://proxy:3128#"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"https://proxy/#"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://proxy?"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://proxy/?"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://proxy:00080"}}}`, `proxy.upstreams.a.host: port must not have leading zeros, not "00080"`},
+		{`{"upstreams":{"a":{"host":"http://proxy:+80"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://[proxy.example.net]:80"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://[10.0.0.1]"}}}`, `proxy.upstreams.a.host: must be an HTTP or HTTPS proxy URL`},
+		{`{"upstreams":{"a":{"host":"http://[fe80::1%25en%5D0]:80"}}}`, `proxy.upstreams.a.host: invalid authority`},
+		{`{"upstreams":{"a":{"host":"http://[fe80::1%25en%5B0]:80"}}}`, `proxy.upstreams.a.host: invalid authority`},
+		{`{"upstreams":{"a":{"host":"http://proxy:65536"}}}`, `proxy.upstreams.a.host: port must be a number from 1 to 65535, not "65536"`},
 		{`{"defaults":{"unqualified_domain":"missing"}}`, `proxy.defaults.unqualified_domain: unknown upstream "missing"`},
 		{`{"ip":{"10.0.0.0/33":null}}`, `proxy.ip["10.0.0.0/33"]: must be an IPv4 or IPv6 CIDR prefix`},
 		{`{"domain":{"a*.example.com":null}}`, `proxy.domain["a*.example.com"]: must be a domain name or *.domain pattern`},
@@ -375,6 +389,63 @@ func TestSameCertificate(t *testing.T) {
 	} {
 		if got := SameCertificate(tc.x, tc.y); got != tc.want {
 			t.Errorf("%s: SameCertificate = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A proxy URL that the configuration accepts is one that the proxy can use:
+// the address that it dials for it is valid by the rules of destination, and is
+// in the form that a dial takes, host and port that net.SplitHostPort can split.
+func TestAcceptedProxyURLHostsAreDialable(t *testing.T) {
+	check := func(raw string) (accepted bool) {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil || ValidateURLHost(u) != nil {
+			return false
+		}
+		defaultPort := map[string]string{"http": "80", "https": "443"}[u.Scheme]
+		target, err := destination(u.Host, defaultPort)
+		if err != nil {
+			t.Errorf("%s is accepted by ValidateURLHost, but destination says: %v", raw, err)
+			return true
+		}
+		host, port, err := net.SplitHostPort(target)
+		if err != nil || net.JoinHostPort(host, port) != target {
+			t.Errorf("%s is accepted, but its address %q cannot be dialed: %v", raw, target, err)
+		}
+		return true
+	}
+	for _, raw := range []string{
+		"http://proxy", "https://proxy", "http://proxy:3128", "https://proxy.example.net:443", "http://127.0.0.1:8080",
+		"https://[::1]", "http://[::1]:8080", "http://[2001:db8::1]:3128", "http://[fe80::1%25en0]:80", "https://[fe80::1%25en0]",
+	} {
+		if !check(raw) {
+			t.Errorf("%s is not accepted", raw)
+		}
+	}
+	for _, host := range []string{
+		"proxy:00080", "proxy:+80", "proxy:080", "[proxy]", "[proxy]:80", "[127.0.0.1]:80",
+		"[::1", "::1", "proxy:", "proxy:0", "proxy:65536", "proxy:80:80", "[[::1]]", "]proxy[",
+		"[fe80::1%25en%5D0]:80", "[fe80::1%25en%5B0]", "[fe80::1%25en%5B0]:80", "[::1]:80:90", "[::1]:8%5D", "[::1]%5D:80",
+	} {
+		for _, scheme := range []string{"http", "https"} {
+			check(scheme + "://" + host)
+		}
+	}
+}
+
+func TestBareURL(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"http://proxy": true, "http://proxy/": true, "https://proxy:3128": true, "http://[::1]:80/": true,
+		"http://proxy#": false, "http://proxy/#": false, "http://proxy#x": false, "http://proxy?": false, "http://proxy?x=1": false,
+		"http://proxy/p": false, "http://u@proxy": false, "http://u:p@proxy": false, "http://": false,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if got := BareURL(raw, u); got != want {
+			t.Errorf("BareURL(%q) = %v, want %v", raw, got, want)
 		}
 	}
 }

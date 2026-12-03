@@ -4,8 +4,10 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -23,7 +25,7 @@ func lines(out *safeBuffer) []string {
 	return strings.Split(s, "\n")
 }
 
-var marker = regexp.MustCompile(`\[\.\.\.(\d+) bytes omitted\.\.\.\]`)
+var marker = regexp.MustCompile(`\[\.\.\.(\d+)[ _]bytes[ _]omitted\.\.\.\]`)
 
 // omitted returns the number in the marker of s, or -1 if there is none.
 func omitted(t *testing.T, s string) int {
@@ -53,9 +55,7 @@ func TestAccessFieldsAreCapped(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("lines = %d", len(got))
 	}
-	// The marker has spaces.
-	word := `((?:\S| bytes omitted\.\.\.\])+)`
-	fields := regexp.MustCompile(`^\S+ ` + word + ` ` + word + ` ("(?:[^"\\]|\\.)*") `).FindStringSubmatch(got[0])
+	fields := regexp.MustCompile(`^\S+ (\S+) (\S+) ("(?:[^"\\]|\\.)*") `).FindStringSubmatch(got[0])
 	if fields == nil {
 		t.Fatalf("line does not parse: %.300s", got[0])
 	}
@@ -88,6 +88,43 @@ func TestAccessFieldsAreCapped(t *testing.T) {
 		if len(line) > 256+256+2048+1024+200 {
 			t.Errorf("line of %d bytes", len(line))
 		}
+	}
+}
+
+// The client and the user are columns without quotes, so whatever they hold, a
+// line has them as single words.
+func TestUnquotedFieldsNeverHaveASpace(t *testing.T) {
+	l, stderr := open(t, Config{Level: slog.LevelInfo, Access: AccessConfig{Enabled: true}})
+	for _, value := range []string{
+		"a b c",
+		"a b" + strings.Repeat(" ", 3000) + "end of it",
+		"START " + strings.Repeat("x y ", 3000) + " END",
+		"tab\there and\nnewline",
+	} {
+		l.Access(AccessRecord{Client: value, User: value, Request: "GET / HTTP/1.1", Status: 200})
+		l.AccessOpen(AccessRecord{Client: value, User: value, Request: "GET / HTTP/1.1", Status: 200})
+	}
+	got := lines(stderr)
+	if len(got) != 8 {
+		t.Fatalf("lines = %d", len(got))
+	}
+	for _, line := range got {
+		fields := regexp.MustCompile(`^\S+ (\S+) (\S+) "GET / HTTP/1\.1" 200 `).FindStringSubmatch(line)
+		if fields == nil {
+			t.Errorf("line does not parse into words: %.300q", line)
+			continue
+		}
+		for _, f := range fields[1:] {
+			if len(f) > maxIdentField {
+				t.Errorf("field of %d bytes", len(f))
+			}
+		}
+	}
+	if !strings.Contains(got[0], ` a\x20b\x20c a\x20b\x20c "GET`) {
+		t.Errorf("line = %q, want the spaces escaped", got[0])
+	}
+	if m := marker.FindString(got[2]); m == "" || strings.Contains(m, " ") {
+		t.Errorf("marker %q in %.300q, want one without spaces", m, got[2])
 	}
 }
 
@@ -173,17 +210,19 @@ func TestInvalidUTF8IsEscaped(t *testing.T) {
 }
 
 func TestOnlyThePrefixOfALineMakesItAPanicOrAcceptError(t *testing.T) {
-	for msg, want := range map[string]slog.Level{
-		"http: panic serving 1.2.3.4:5: boom":                                             slog.LevelError,
-		"http2: panic serving 1.2.3.4:5: boom":                                            slog.LevelError,
-		"http: Accept error: too many open files":                                         slog.LevelError,
-		"http: TLS handshake error from 1.2.3.4:5: x":                                     slog.LevelDebug,
-		"x http: panic serving 1.2.3.4:5: boom":                                           slog.LevelDebug,
-		"http: TLS handshake error: no ALPN panic serving":                                slog.LevelDebug,
-		"tls: client requested unsupported application protocols (aaa panic serving bbb)": slog.LevelDebug,
+	for msg, want := range map[string]string{
+		"http: panic serving 1.2.3.4:5: boom":                                             "[error]",
+		"http2: panic serving 1.2.3.4:5: boom":                                            "[error]",
+		"http: Accept error: too many open files":                                         "[error]",
+		"http: TLS handshake error from 1.2.3.4:5: x":                                     "[debug]",
+		"x http: panic serving 1.2.3.4:5: boom":                                           "[debug]",
+		"http: TLS handshake error: no ALPN panic serving":                                "[debug]",
+		"tls: client requested unsupported application protocols (aaa panic serving bbb)": "[debug]",
 	} {
-		if got := stdlibLevel(msg); got != want {
-			t.Errorf("stdlibLevel(%q) = %v, want %v", msg, got, want)
+		l, stderr := open(t, Config{Level: slog.LevelDebug})
+		stdlibWrite(l, msg)
+		if got := lines(stderr); len(got) != 1 || !strings.Contains(got[0], " "+want+" "+msg) {
+			t.Errorf("stdlib line %q: lines = %q, want one at %s", msg, got, want)
 		}
 	}
 
@@ -205,7 +244,7 @@ func TestErrorLogParsesTheClientOfConnectionErrors(t *testing.T) {
 	e := l.ErrorLogFor("(agent)")
 	e.Print("http2: server connection error from 10.0.0.3:7000: connection error: PROTOCOL_ERROR")
 	e.Print("timeout waiting for SETTINGS frames from [2001:db8::1]:7001")
-	e.Print("http2: received GOAWAY &{FrameHeader:{valid:true} LastStreamID:0 ErrCode:ENHANCE_YOUR_CALM}, starting graceful shutdown")
+	e.Print("http2: received GOAWAY [FrameHeader GOAWAY len=19], starting graceful shutdown")
 	want := []string{
 		` 10.0.0.3:7000 - - - sent=0 received=0 duration=0s route=(agent) error="http2: server connection error: connection error: PROTOCOL_ERROR"`,
 		` [2001:db8::1]:7001 - - - sent=0 received=0 duration=0s route=(agent) error="timeout waiting for SETTINGS frames"`,
@@ -425,9 +464,9 @@ func TestEventsBeyondTheKeyLimitAreCountedTogether(t *testing.T) {
 		`203.0.113.1 - - 407 route=(undef) error="no credentials" (1 more event happened)`,
 		`203.0.113.2 - - 407 route=(undef) error="no credentials" (1 more event happened)`,
 		`203.0.113.3 - - 407 route=(undef) error="no credentials" (1 more event happened)`,
-		`(other clients) - - 407 route=(undef) error="no credentials" (6 events happened)`,
-		`(other clients) - - 407 route=(undef) error="authentication failed" (1 event happened)`,
-		`(other clients) - - 401 route=(agent) error="no credentials" (1 event happened)`,
+		`(other_clients) - - 407 route=(undef) error="no credentials" (6 events happened)`,
+		`(other_clients) - - 407 route=(undef) error="authentication failed" (1 event happened)`,
+		`(other_clients) - - 401 route=(agent) error="no credentials" (1 event happened)`,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("summaries = %q", got)
@@ -474,9 +513,9 @@ func TestGoAwayFloodIsOneLineAndOneSummary(t *testing.T) {
 	e := l.ErrorLogFor("(agent)")
 	const flood = 5000
 	for i := 0; i < flood; i++ {
-		e.Printf("http2: received GOAWAY &{FrameHeader:{valid:true} LastStreamID:%d ErrCode:ENHANCE_YOUR_CALM debugData:%q}, starting graceful shutdown", i, strings.Repeat("d", 100))
+		e.Printf("http2: received GOAWAY [FrameHeader GOAWAY len=%d], starting graceful shutdown", 8+i)
 	}
-	if got := lines(stderr); len(got) != 1 || !strings.Contains(got[0], ` - - - - sent=0 received=0 duration=0s route=(agent) error="http2: received GOAWAY &{`) {
+	if got := lines(stderr); len(got) != 1 || !strings.Contains(got[0], ` - - - - sent=0 received=0 duration=0s route=(agent) error="http2: received GOAWAY [FrameHeader`) {
 		t.Fatalf("lines = %.300q", got)
 	}
 	clock.Advance(10 * time.Second)
@@ -537,6 +576,26 @@ func TestStdlibLinesAreAggregated(t *testing.T) {
 	clock.Advance(10 * time.Second)
 	if n := len(lines(stderr)); n != 6 {
 		t.Errorf("lines = %q", lines(stderr)[6:])
+	}
+}
+
+// What was counted while the level let it through is summarized, even if a
+// reload has raised the level before the window ends.
+func TestMainSummaryIsWrittenAfterTheLevelIsRaised(t *testing.T) {
+	l, stderr, clock := aggregated(t, Config{Level: slog.LevelDebug})
+	for i := 0; i < 4; i++ {
+		stdlibWrite(l, "http2: Transport: unknown frame type 0x42")
+	}
+	if got := lines(stderr); len(got) != 1 {
+		t.Fatalf("lines = %q", got)
+	}
+	if err := l.Reload(Config{Level: slog.LevelWarn}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(10 * time.Second)
+	got := lines(stderr)
+	if len(got) != 2 || !strings.HasSuffix(got[1], "[debug] http2: Transport: unknown frame type 0x42 (3 more events happened)") {
+		t.Errorf("lines = %q, want a summary of the 3 events", got)
 	}
 }
 
@@ -703,5 +762,84 @@ func TestCutAtRune(t *testing.T) {
 	long := "start" + strings.Repeat("\x80", 200)
 	if got := cutAtRune(long, 100); len(got) < 90 {
 		t.Errorf("cut of continuation bytes = %d bytes", len(got))
+	}
+}
+
+// The summary of a window is written before the first line of the same event
+// in the next window, even if the event happens while the summary is written.
+func TestSummaryComesBeforeTheFirstLineOfTheNextWindow(t *testing.T) {
+	clock := logtest.NewClock(time.Date(2026, 12, 2, 12, 16, 3, 0, time.UTC))
+	var mu sync.Mutex
+	var written []string
+	record := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		written = append(written, s)
+	}
+	writing := make(chan struct{})
+	release := make(chan struct{})
+	agg := newAggregator(clock, accessWindow,
+		func(k mainKey) mainKey { return k }, func(k mainKey) mainKey { return k },
+		func(k mainKey, n int, overflow bool) {
+			close(writing)
+			<-release
+			record("summary")
+		})
+	defer agg.close()
+	key := mainKey{text: "x"}
+	agg.event(key, func() { record("first") })
+	agg.event(key, func() { t.Error("a second event was written") })
+
+	go clock.Advance(10 * time.Second)
+	<-writing
+	// The window is over, and its summary is being written.
+	next := make(chan struct{})
+	go func() {
+		agg.event(key, func() { record("first of the next window") })
+		close(next)
+	}()
+	select {
+	case <-next:
+		t.Fatal("the event of the next window was written during the summary")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-next:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the event was not written after the summary")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"first", "summary", "first of the next window"}; !slices.Equal(written, want) {
+		t.Errorf("written = %q, want %q", written, want)
+	}
+}
+
+// The length of the frame in a message from HTTP/2 is not part of what tells
+// events apart, so that the messages of one failure that differ in it are one
+// event, in the main log of the agent's link and in the access log.
+func TestGoAwayLinesThatDifferInTheFrameLengthAreOneEvent(t *testing.T) {
+	l, stderr, clock := aggregated(t, accessOn)
+	main := l.MainErrorLog()
+	for _, n := range []int{19, 23, 40, 8} {
+		main.Printf("http2: received GOAWAY [FrameHeader GOAWAY len=%d], starting graceful shutdown", n)
+	}
+	got := lines(stderr)
+	if len(got) != 1 || !strings.Contains(got[0], "[debug] http2: received GOAWAY [FrameHeader GOAWAY len=19], starting graceful shutdown") || strings.Contains(got[0], "route=") {
+		t.Fatalf("main log lines = %q, want the first, in the main log", got)
+	}
+	access := l.ErrorLogFor("(agent)")
+	for _, n := range []int{19, 23, 40, 8} {
+		access.Printf("http2: received GOAWAY [FrameHeader GOAWAY len=%d], starting graceful shutdown", n)
+	}
+	got = lines(stderr)[1:]
+	if len(got) != 1 || !strings.Contains(got[0], "route=(agent) error=\"http2: received GOAWAY [FrameHeader GOAWAY len=19]") {
+		t.Fatalf("access lines = %q, want the first, in the access log", got)
+	}
+	clock.Advance(10 * time.Second)
+	got = lines(stderr)[2:]
+	if len(got) != 2 || !strings.HasSuffix(got[0], "(3 more events happened)") || !strings.HasSuffix(got[1], "(3 more events happened)") {
+		t.Errorf("summaries = %q", got)
 	}
 }

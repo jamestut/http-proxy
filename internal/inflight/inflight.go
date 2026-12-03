@@ -12,6 +12,14 @@ import (
 // requests share it.
 const ShutdownLimit = 5 * time.Second
 
+// AtShutdown is the event that a program passes to WaitIdle when it stops, as
+// opposed to when a connection ended and the program keeps running.
+const AtShutdown = "at shutdown"
+
+// ShutdownEvent says AtShutdown. It is the event of a program that waits for
+// its requests only when it stops.
+func ShutdownEvent() string { return AtShutdown }
+
 // Counter is the number of things that have begun and not ended. The zero
 // value is ready to use.
 type Counter struct {
@@ -41,28 +49,35 @@ func (c *Counter) End() {
 // Wait waits until nothing is running, or until deadline. It returns how many
 // are still running. If the deadline has passed, it only counts.
 func (c *Counter) Wait(deadline time.Time) int {
-	c.mu.Lock()
-	if c.n == 0 {
+	var timer *time.Timer
+	for {
+		c.mu.Lock()
+		if c.n == 0 {
+			c.mu.Unlock()
+			return 0
+		}
+		limit := time.Until(deadline)
+		if limit <= 0 {
+			defer c.mu.Unlock()
+			return c.n
+		}
+		if c.idle == nil {
+			c.idle = make(chan struct{})
+		}
+		idle := c.idle
 		c.mu.Unlock()
-		return 0
+		if timer == nil {
+			timer = time.NewTimer(limit)
+			defer timer.Stop()
+		}
+		select {
+		case <-idle:
+			// Something may have begun since the count dropped to zero, so
+			// look at the count again.
+		case <-timer.C:
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.n
+		}
 	}
-	limit := time.Until(deadline)
-	if limit <= 0 {
-		defer c.mu.Unlock()
-		return c.n
-	}
-	if c.idle == nil {
-		c.idle = make(chan struct{})
-	}
-	idle := c.idle
-	c.mu.Unlock()
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	select {
-	case <-idle:
-	case <-timer.C:
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.n
 }

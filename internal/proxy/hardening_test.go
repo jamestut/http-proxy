@@ -61,13 +61,55 @@ func TestClientDestinationRules(t *testing.T) {
 		{"exa\x00mple.com:80", "", `invalid destination: host name contains a character other than letters, digits, "-", "_", or "."`},
 		{"example.com/x:80", "", `invalid destination: host name contains a character other than letters, digits, "-", "_", or "."`},
 		{"a%41.example:80", "", `invalid destination: host name contains a character other than letters, digits, "-", "_", or "."`},
-		{"[2001:db8::g]:80", "", `invalid destination: host name contains a character other than letters, digits, "-", "_", or "."`},
+		{"[2001:db8::g]:80", "", "invalid destination: invalid authority"},
 		{"[fe80::1%en0]:80", "", "invalid destination: scoped IPv6 destinations are not supported"},
 		{"example.com", "", "invalid destination: invalid authority"},
 		{":80", "", "invalid destination: invalid authority"},
 		{"example.com:0", "", "invalid destination: invalid port"},
 		{"example.com:http", "", "invalid destination: invalid port"},
 		{"a::b", "80", "invalid destination: invalid authority"},
+
+		// Brackets are for IPv6 addresses, and only for them.
+		{"[example.com]:443", "", "invalid destination: invalid authority"},
+		{"[example.com]", "80", "invalid destination: invalid authority"},
+		{"[127.0.0.1]:80", "", "invalid destination: invalid authority"},
+		{"[]:80", "", "invalid destination: invalid authority"},
+		{"[example.com", "80", "invalid destination: invalid authority"},
+		{"example.com]", "80", "invalid destination: invalid authority"},
+		{"]]example.com[[", "80", "invalid destination: invalid authority"},
+		{"[[2001:db8::1]]", "80", "invalid destination: invalid authority"},
+		{"[[2001:db8::1]]:80", "", "invalid destination: invalid authority"},
+		{"[2001:db8::1]x:80", "", "invalid destination: invalid authority"},
+		{"example[.com:80", "", "invalid destination: invalid authority"},
+		{"2001:db8::1:80", "", "invalid destination: invalid authority"},
+		{"[::ffff:127.0.0.1]:80", "", ""},
+		{"[[2001:db8::1]:443", "", "invalid destination: invalid authority"},
+		{"[[::1]", "80", "invalid destination: invalid authority"},
+		{"[foo:bar]:443", "", "invalid destination: invalid authority"},
+		{"[:]:443", "", "invalid destination: invalid authority"},
+		{"[127.0.0.1:80]:443", "", "invalid destination: invalid authority"},
+		{"[a:b]:80", "", "invalid destination: invalid authority"},
+		{"[example.com:80]", "443", "invalid destination: invalid authority"},
+		{"[2001:db8::1]:80]", "", "invalid destination: invalid authority"},
+		{"[fe80::1%en0]", "80", "invalid destination: scoped IPv6 destinations are not supported"},
+		{"[fe80::1%en[0]:80", "", "invalid destination: invalid authority"},
+		{"[fe80::1%[]:80", "", "invalid destination: invalid authority"},
+		{"[2001:db8::1]:80:90", "", "invalid destination: invalid authority"},
+		{"[::1]:80:90", "", "invalid destination: invalid authority"},
+		{"[::1]::80", "", "invalid destination: invalid authority"},
+		{"example.com:80:90", "", "invalid destination: invalid authority"},
+
+		// A port is digits, without a sign or leading zeros.
+		{"example.com:+80", "", "invalid destination: invalid port"},
+		{"example.com:00080", "", "invalid destination: invalid port"},
+		{"example.com:080", "", "invalid destination: invalid port"},
+		{"example.com:-80", "", "invalid destination: invalid port"},
+		{"example.com:8 0", "", "invalid destination: invalid port"},
+		{"example.com:65536", "", "invalid destination: invalid port"},
+		{"example.com:", "", "invalid destination: invalid port"},
+		{"[2001:db8::1]:+80", "", "invalid destination: invalid port"},
+		{"example.com:65535", "", ""},
+		{"example.com:1", "", ""},
 	} {
 		target, err := clientDestination(tc.authority, tc.port)
 		switch {
@@ -140,6 +182,14 @@ func TestInvalidDestinationsAreRejectedWithTheReasonInTheAccessLog(t *testing.T)
 			`invalid destination: host name is longer than 253 bytes`},
 		{"GET http://a..example/ HTTP/1.1\r\nHost: x\r\n\r\n",
 			`invalid destination: host name has an empty label`},
+		{"CONNECT example.com:00080 HTTP/1.1\r\nHost: x\r\n\r\n",
+			`invalid destination: invalid port`},
+		{"GET http://example.com:00080/ HTTP/1.1\r\nHost: x\r\n\r\n",
+			`invalid destination: invalid port`},
+		{"GET /x HTTP/1.1\r\nHost: [example.com\r\n\r\n",
+			`invalid destination: invalid authority`},
+		{"GET /x HTTP/1.1\r\nHost: ]]example.com[[\r\n\r\n",
+			`invalid destination: invalid authority`},
 	} {
 		resp := rawExchange(t, server, tc.request)
 		body, _ := io.ReadAll(resp.Body)
@@ -171,7 +221,7 @@ func TestUsernameThatCannotBeAUsernameIsNotLogged(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	// A name of the right format is logged, and the names that are not are not.
 	// The first failure of each kind in a window has its own line.
-	if len(lines) != 2 || !strings.HasSuffix(lines[0], ` 407 sent=30 received=0 duration=0s route=(undef) error="authentication failed: invalid username"`) {
+	if len(lines) != 2 || !regexp.MustCompile(` 407 sent=30 received=0 duration=\S+ route=\(undef\) error="authentication failed: invalid username"$`).MatchString(lines[0]) {
 		t.Fatalf("log:\n%s", out)
 	}
 	for _, leaked := range []string{"Alice", "al ice", "alice-1", "caf", "evil", "newline", "aaaa"} {
@@ -373,5 +423,26 @@ func TestUpstreamConnectFailureNamesTheStatusStandardText(t *testing.T) {
 	_, err = connectH2(context.Background(), h2cClient(t, address), nil, "example.com:443", time.Now().Add(5*time.Second))
 	if err == nil || err.Error() != "upstream CONNECT failed: 407 Proxy Authentication Required" {
 		t.Errorf("connectH2 error = %v", err)
+	}
+}
+
+// The same rules apply to HTTP/2, where the :authority is not parsed.
+func TestInvalidDestinationsOverHTTP2(t *testing.T) {
+	log, out := accessLogger(t, true)
+	server := httptest.NewUnstartedServer(destinationHandler(t, log))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	for _, tc := range []struct{ authority, error string }{
+		{"[example.com]:443", `invalid destination: invalid authority`},
+		{"[[2001:db8::1]]:443", `invalid destination: invalid authority`},
+		{"]]example.com[[:443", `invalid destination: invalid authority`},
+		{"example.com:00443", `invalid destination: invalid port`},
+		{"example.com:+443", `invalid destination: invalid port`},
+	} {
+		if got := h2ConnectStatus(t, server, tc.authority); got != http.StatusBadRequest {
+			t.Errorf("%q: status = %d, want 400", tc.authority, got)
+		}
+		out.waitFor(t, ` "CONNECT `+regexp.QuoteMeta(tc.authority)+` HTTP/2\.0" 400 .* error="`+tc.error+`"$`)
 	}
 }
