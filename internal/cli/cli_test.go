@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -67,7 +68,7 @@ func TestExecUsage(t *testing.T) {
 		{[]string{"--help"}, exitOK, "Test tool.\n\nUsage:", ""},
 		{[]string{"run", "-h"}, exitOK, "Test tool.\n\nUsage:", ""},
 		{[]string{"reload", "--help"}, exitOK, "Test tool.\n\nUsage:", ""},
-		{[]string{"version"}, exitOK, "version: dev\nbuild date: unknown\n", ""},
+		{[]string{"version"}, exitOK, "version: dev\nbuild date: unknown\ngolang: " + runtime.Version() + "\n", ""},
 		{[]string{"version", "extra"}, exitUsage, "", "tool: version does not accept arguments\nRun 'tool help' for usage.\n"},
 		{[]string{"help", "extra"}, exitUsage, "", "tool: help does not accept arguments\n"},
 		{[]string{"bogus"}, exitUsage, "", "tool: unknown command \"bogus\"\nRun 'tool help' for usage.\n"},

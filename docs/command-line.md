@@ -7,7 +7,7 @@ All three programs use the same commands, options, exit codes, and signals.
 ```text
 <program> run -c <path>     Start the program with a configuration file
 <program> reload -c <path>  Reload the configuration of the instance started with <path>
-<program> version           Show the version and build date
+<program> version           Show the version, build date, and Go version
 <program> help              Show the help
 ```
 
@@ -15,7 +15,7 @@ All three programs use the same commands, options, exit codes, and signals.
 
 `run` stays in the foreground until the program stops. `reload` asks a running program to read its configuration file again. See [Reload](reload.md).
 
-`version` prints the version and the build date. A binary from a release has the version of its release. A binary from a plain `go build` prints `dev`. See [Contributing](../CONTRIBUTING.md).
+`version` prints the version, the build date, and the version of Go that built the binary. A binary from a release has the version of its release. A binary from a plain `go build` prints `dev`. See [Contributing](../CONTRIBUTING.md).
 
 ## Exit codes
 

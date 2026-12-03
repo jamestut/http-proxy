@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 
@@ -79,7 +80,7 @@ func (p Program) Exec(args []string, stdout, stderr io.Writer) int {
 		if len(rest) != 0 {
 			return p.usageError(stderr, errors.New("version does not accept arguments"))
 		}
-		fmt.Fprintf(stdout, "version: %s\nbuild date: %s\n", version, buildDate)
+		fmt.Fprintf(stdout, "version: %s\nbuild date: %s\ngolang: %s\n", version, buildDate, runtime.Version())
 		return exitOK
 	case "run", "reload":
 		path, help, err := parseConfigFlag(command, rest)
@@ -116,7 +117,7 @@ func (p Program) usage() string {
 Usage:
   %[1]s run -c <path>     %[3]s
   %[1]s reload -c <path>  Reload the configuration of the instance started with <path>
-  %[1]s version           Show the version and build date
+  %[1]s version           Show the version, build date, and Go version
   %[1]s help              Show this help
 
 Options:
