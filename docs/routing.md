@@ -43,6 +43,12 @@ The program checks the destination of a request before it looks anything up or r
 - A host name has no empty label, so `a..example` and `.example` are not valid (`host name has an empty label`). A label is at most 63 bytes (`host name has a label longer than 63 bytes`).
 - A host name has only letters, digits, `-`, `_`, and `.` (`host name contains a character other than letters, digits, "-", "_", or "."`).
 
+## Request loops
+
+A plain HTTP request can lead back to the program that forwards it, such as a request to the program's own listen address. To keep it from being forwarded again and again, `http-proxy` and `reverse-proxy` add a `Via` header to each plain HTTP request that they forward, with a random name that changes every few minutes. A request that comes back gets a `508` response, and the [access log](logging.md#access-log) has `error="request loop detected"`. Check that the destination is not the program itself, and that no upstream or other server sends the request back to it.
+
+Destinations see the `Via` header, and some servers respond differently to a request that has it, such as without compression. A service that copies the headers of a request and sends it through the same program again is refused too. To send no `Via` header and accept such requests, set `proxy.loop_detection` to `false`, which the [`http-proxy`](../examples/http-proxy.example.jsonc) and [`reverse-proxy`](../examples/reverse-proxy.example.jsonc) examples show. CONNECT requests are not affected.
+
 ## Upstreams
 
 In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic can go through. Each upstream has these keys:

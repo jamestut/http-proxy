@@ -99,6 +99,11 @@
       ]
     },
 
+    // Mark forwarded plain HTTP requests with a Via header, and refuse a request that comes
+    // back to this program. See docs/routing.md#request-loops.
+    // Optional | Default: true | Reload: applies to new requests
+    "loop_detection": true,
+
     // Named agents, each identified by its auth credentials and referenced by the routing keys below.
     // See docs/routing.md#upstreams, docs/reverse-proxy.md, and docs/reload.md#upstreams-and-their-agents.
     // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (removed/renamed agents exit; auth change disconnects agent)

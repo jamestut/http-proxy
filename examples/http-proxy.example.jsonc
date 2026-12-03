@@ -72,6 +72,11 @@
       ]
     },
 
+    // Mark forwarded plain HTTP requests with a Via header, and refuse a request that comes
+    // back to this program. See docs/routing.md#request-loops.
+    // Optional | Default: true | Reload: applies to new requests
+    "loop_detection": true,
+
     // Named upstream proxies (each must support CONNECT) referenced by the routing keys below.
     // See docs/routing.md#upstreams.
     // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (open tunnels keep running)

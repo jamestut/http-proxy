@@ -37,9 +37,13 @@ const (
 
 // Config is a validated snapshot shared by requests until the next reload.
 type Config struct {
-	Auth        *AuthConfig
-	Upstreams   map[string]*Upstream
-	Certificate *tls.Certificate
+	Auth *AuthConfig
+	// DisableLoopDetection stops plain HTTP requests from being marked with a
+	// Via header and refused when they come back. The zero value stands for
+	// the default, which is to detect loops.
+	DisableLoopDetection bool
+	Upstreams            map[string]*Upstream
+	Certificate          *tls.Certificate
 	// ConnectTimeout is how long a request has to reach its destination by
 	// any route. The programs set it from advanced.targets.connect_timeout;
 	// zero means the default.
@@ -112,12 +116,13 @@ type rawDefaults struct {
 // validation. It is exported so that tests of the programs can list the keys
 // the object accepts.
 type Settings struct {
-	TLS       *TLSSettings            `json:"tls"`
-	Auth      *AuthConfig             `json:"auth"`
-	Upstreams map[string]*rawUpstream `json:"upstreams"`
-	Defaults  rawDefaults             `json:"defaults"`
-	IP        map[string]*string      `json:"ip"`
-	Domain    map[string]*string      `json:"domain"`
+	TLS           *TLSSettings            `json:"tls"`
+	Auth          *AuthConfig             `json:"auth"`
+	LoopDetection *bool                   `json:"loop_detection"`
+	Upstreams     map[string]*rawUpstream `json:"upstreams"`
+	Defaults      rawDefaults             `json:"defaults"`
+	IP            map[string]*string      `json:"ip"`
+	Domain        map[string]*string      `json:"domain"`
 }
 
 // ParseConfig parses the "proxy" object of the configuration file at path.
@@ -143,6 +148,12 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 				return nil, err
 			}
 		}
+	}
+	if raw.LoopDetection != nil {
+		if mode == Agent {
+			return nil, errors.New("proxy.loop_detection: is not supported by the agent, which has no proxy clients")
+		}
+		cfg.DisableLoopDetection = !*raw.LoopDetection
 	}
 	credentials := make(map[Credential]string)
 	for name, up := range raw.Upstreams {
@@ -245,10 +256,16 @@ func ParseTLS(field, path string, raw *TLSSettings) (*tls.Certificate, error) {
 
 // Warnings describes insecure settings that the program should log.
 func (cfg *Config) Warnings() []string {
+	var warnings []string
 	if cfg.Auth != nil && cfg.Certificate == nil {
-		return []string{"proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted"}
+		warnings = append(warnings, "proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted")
 	}
-	return nil
+	// With credentials, a request that comes back has none, and a TLS
+	// listener does not accept the plain request that is forwarded.
+	if cfg.DisableLoopDetection && cfg.Auth == nil && cfg.Certificate == nil {
+		warnings = append(warnings, "proxy.loop_detection is disabled without proxy.auth on a plain HTTP listener, so one request can make the proxy forward to itself repeatedly")
+	}
+	return warnings
 }
 
 // LogWarnings logs the warnings about cfg at the warn level.

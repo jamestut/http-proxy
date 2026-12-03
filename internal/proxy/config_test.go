@@ -254,6 +254,8 @@ func TestAgentModeRejectsListenerSettings(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}}`, "proxy.auth: is not supported by the agent"},
 		{`{"tls":{"cert":"cert.pem","key":"key.pem"}}`, "proxy.tls.cert: is not supported by the agent"},
+		{`{"loop_detection":true}`, "proxy.loop_detection: is not supported by the agent"},
+		{`{"loop_detection":false}`, "proxy.loop_detection: is not supported by the agent"},
 	} {
 		_, err := ParseConfig([]byte(tc.body), "/config.json", Agent)
 		if err == nil || !strings.HasPrefix(err.Error(), tc.want) {

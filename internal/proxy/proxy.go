@@ -43,7 +43,12 @@ type proxyHandler struct {
 	// afterFunc starts the timer that writes the open line of a plain HTTP
 	// request. It is time.AfterFunc unless a test replaces it.
 	afterFunc func(d time.Duration, f func()) (stop func())
-	log       *logging.Logger
+	// now is the clock of the Via tokens. It is time.Now unless a test
+	// replaces it.
+	now func() time.Time
+	// via outlives the configuration, so that a reload keeps the tokens.
+	via viaTokens
+	log *logging.Logger
 	// authLimit limits the failed logins of clients. It may be nil.
 	authLimit *authlimit.Limiter
 	// active counts the requests that ServeHTTP has not finished.
@@ -443,6 +448,15 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 		info.reject(w, "invalid destination", http.StatusBadRequest)
 		return
 	}
+	var viaToken string
+	if !cfg.DisableLoopDetection {
+		current, previous := p.viaTokens()
+		if viaContains(r.Header, current, previous) {
+			info.reject(w, "request loop detected", http.StatusLoopDetected)
+			return
+		}
+		viaToken = current
+	}
 	// How an error of the round trip arose decides what the log says about it,
 	// see peerhttp.TransportError.
 	var (
@@ -471,6 +485,11 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	stripHopHeaders(out.Header)
 	out.Header.Del("Proxy-Authorization")
 	out.Header.Del("Proxy-Authenticate")
+	// This follows stripHopHeaders, so that a client cannot have the entry
+	// removed by naming Via in its Connection header.
+	if viaToken != "" {
+		out.Header.Add("Via", viaEntry(r, viaToken))
+	}
 	out.Close = false
 	if out.Body != nil && out.Body != http.NoBody {
 		out.Body = &failureRecorder{ReadCloser: countingReader{out.Body, &info.body}, failure: &bodyFailure}
