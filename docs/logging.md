@@ -101,7 +101,7 @@ A value that does not fit loses its middle. The start and the end stay, with a m
 2026-11-28T10:15:14.100+07:00 127.0.0.1:53440 - "GET http://example.com/aaaa[...100000 bytes omitted...]aaaa HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="no credentials"
 ```
 
-The access log writes a quoted value with the escapes of the Go language (`\"`, `\n`, `\xNN`, `\uNNNN`), so that it has only printable ASCII. The main log writes a message on one line, with `\n`, `\r`, and `\t` for line breaks and tabs, and `\xNN` for any other control character and for any byte that is not valid UTF-8.
+The access log writes a quoted value with the escapes of the Go language (`\"`, `\n`, `\xNN`, `\uNNNN`), so that it has only printable ASCII. The main log writes a message on one line, with `\n`, `\r`, and `\t` for line breaks and tabs, `\xNN` for any other ASCII control character and for any byte that is not valid UTF-8, and `\uNNNN` for any other control character, for the line and paragraph separators (U+2028 and U+2029), and for the bidirectional controls, such as U+202E. Other text is written as it is.
 
 ### Repeated events
 

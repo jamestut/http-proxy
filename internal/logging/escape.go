@@ -2,6 +2,7 @@ package logging
 
 import (
 	"strconv"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -154,11 +155,17 @@ func quoteUnit(dst []byte, unit string) []byte {
 	return append(dst, q[1:len(q)-1]...)
 }
 
-// textUnit escapes a unit of a main log message. Control characters, which
-// could otherwise forge log lines, and bytes that are not valid UTF-8 are
-// escaped.
+// textUnit escapes a unit of a main log message. Control characters and the
+// line and paragraph separators, which could otherwise forge log lines,
+// bidirectional controls, which could show a line in a misleading order, and
+// bytes that are not valid UTF-8 are escaped.
 func textUnit(dst []byte, unit string) []byte {
 	if len(unit) > 1 {
+		r, _ := utf8.DecodeRuneInString(unit)
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control) {
+			// As \uNNNN, so that it differs from an invalid byte.
+			return quoteUnit(dst, unit)
+		}
 		return append(dst, unit...)
 	}
 	switch c := unit[0]; {

@@ -209,6 +209,39 @@ func TestInvalidUTF8IsEscaped(t *testing.T) {
 	}
 }
 
+func TestMainLogEscapesUnicodeControls(t *testing.T) {
+	for in, want := range map[string]string{
+		// C1 controls, from the first to the last.
+		"\u0080 \u0085 \u009b \u009f": `\u0080 \u0085 \u009b \u009f`,
+		// Line and paragraph separators.
+		"\u2028 \u2029": `\u2028 \u2029`,
+		// Bidirectional controls.
+		"\u061c \u200e \u200f":               `\u061c \u200e \u200f`,
+		"\u202a \u202b \u202c \u202d \u202e": `\u202a \u202b \u202c \u202d \u202e`,
+		"\u2066 \u2067 \u2068 \u2069":        `\u2066 \u2067 \u2068 \u2069`,
+		// An invalid byte is not the control character of the same number.
+		"\x85 \u0085": `\x85 \u0085`,
+		// Other text is unchanged: letters of any script, a no-break space, an
+		// emoji joined by U+200D, and the replacement character itself.
+		"\u00a0 \u00e9 \u4e16 \u05d0 \u0627":       "\u00a0 \u00e9 \u4e16 \u05d0 \u0627",
+		"\U0001f469\u200d\U0001f4bb \ufffd \u2027": "\U0001f469\u200d\U0001f4bb \ufffd \u2027",
+	} {
+		l, stderr := open(t, Config{Level: slog.LevelInfo})
+		l.Infof("%s", "<"+in+">")
+		if got := stderr.String(); !strings.HasSuffix(got, "] <"+want+">\n") {
+			t.Errorf("%+q: output = %+q, want the message %+q", in, got, want)
+		}
+	}
+	// No escape is split where a long message is cut.
+	s := strings.Repeat("\u202e", 2000)
+	got := string(appendCapped(nil, s, 500, textUnit))
+	n := omitted(t, got)
+	kept := strings.Count(got, `\u202e`)
+	if n+kept*len("\u202e") != len(s) || len(got) > 500 || len(got) != kept*len(`\u202e`)+len(marker.FindString(got)) {
+		t.Errorf("cut: %d omitted, %d kept, %d bytes: %q", n, kept, len(got), got)
+	}
+}
+
 func TestOnlyThePrefixOfALineMakesItAPanicOrAcceptError(t *testing.T) {
 	for msg, want := range map[string]string{
 		"http: panic serving 1.2.3.4:5: boom":                                             "[error]",
