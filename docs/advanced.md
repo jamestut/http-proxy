@@ -16,17 +16,17 @@ The object has these groups. A program accepts only the groups that apply to it,
 | `agent_link` | The HTTP/2 link between a reverse proxy and an agent. | no | yes | yes |
 | `tcp` | Every TCP connection that a program accepts or opens. | yes | yes | yes |
 
-In `reverse-proxy`, the `listeners` group applies to the client addresses (`listen`) and to the agent addresses (`agent_listener.listen`) alike.
+In `reverse-proxy`, the `listeners` group applies to the client addresses (`listen`) and to the agent addresses (`agent_listener.listen`) alike, except for the [client buffers](#client-buffers), which apply to clients only.
 
 ## Clients that do not authenticate
 
 A client that connects but never authenticates must not be able to hold a connection open. Three things make sure of it.
 
-- A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` from the agent listener, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body.
+- A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` from the agent listener, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body. On the addresses for clients, if the connection has had no accepted request, the program first discards what the client still sends, until the client closes its end or for up to a second. This lets a client that is still uploading read the reply. One that goes on uploading for longer can get a connection reset.
 - A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program records that in the [access log](logging.md#access-log). Once a connection has had an accepted request, this timer never runs again.
 - A client has `header_timeout` to send the headers of a request, and for HTTP/2 without TLS (h2c) the HTTP/2 preface.
 
-A client without valid credentials can therefore hold a connection for at most `auth_timeout`. The [connection limits](#connection-limits) bound how many connections it can hold at once, and the limit on [failed logins](#failed-logins) slows down guessing passwords.
+A client without valid credentials can therefore hold a connection for at most `auth_timeout`, plus up to a second while the program closes it. The [connection limits](#connection-limits) bound how many connections it can hold at once, and the limit on [failed logins](#failed-logins) slows down guessing passwords. How much the program reads from a client that has not authenticated is limited too, see [Before the first accepted request](#before-the-first-accepted-request).
 
 ## Connection limits
 
@@ -34,6 +34,8 @@ Two limits cap the connections that clients and agents make to the program. The 
 
 - `max_connections` caps the open connections, including the ones that carry tunnels. An HTTP/2 connection counts once, however many requests and tunnels it carries.
 - `max_pending_per_address` caps the connections from one client address that have no accepted request yet, in the sense of [Clients that do not authenticate](#clients-that-do-not-authenticate). It keeps one machine from taking every connection without logging in.
+
+When the program closes a connection from a client that has sent data but had no accepted request, for example after a rejected login, a failed TLS handshake, or `header_timeout`, the connection can count against both limits for up to about a second longer if the client keeps its end open.
 
 A client address is an IPv4 address, or the /64 prefix of an IPv6 address.
 
@@ -74,6 +76,37 @@ The programs read at most 64 KiB of headers from a peer, and the limit has no se
 - The reply of a destination server to a plain HTTP request that the program forwards may have at most 64 KiB of status line and headers as well. A larger reply fails the request with `502` and `error="response headers larger than 64 KiB"` in the [access log](logging.md#access-log). A reply with an invalid status line or invalid headers fails the request with `502` and `error="malformed HTTP response"`. A reply that breaks after its headers were sent to the client, so the status in the log is the one that was sent, has `error="read upstream response: malformed HTTP response"` for a bad chunk length, a malformed trailer, or a connection that closes inside the trailer, and `read upstream response: <error>` for a failure of the connection, such as `read upstream response: unexpected EOF`. When the plain HTTP request goes through an HTTP/2 tunnel, which an agent or an HTTP/2 upstream proxy uses, a failure of the tunnel is logged as the tunnel's error, such as `stream error: stream ID 3; INTERNAL_ERROR`, with the same prefix once the body has started.
 - The logs never contain what a peer sent in a reply. A status is the code with its standard text, not the reason text of the status line, such as `502 Bad Gateway` in `upstream CONNECT failed: 502 Bad Gateway`. An HTTP/2 error has its code but not the text that the peer put in it, such as `stream error: stream ID 3; PROTOCOL_ERROR`, or `debug=""` for a GOAWAY frame. This holds for every error above, and for the HTTP/2 errors of upstream proxies, of the tunnel to an agent, and of the agent's own connection to the reverse proxy. The messages of Go libraries have their quoted text replaced, see [Main log](logging.md#main-log).
 
+## Client buffers
+
+`pending_buffer`, `stream_buffer`, and `connection_buffer` in `listeners` set how much data the program takes in from its clients. All are in KiB. In `reverse-proxy`, they apply to the addresses in `listen` only. The agent addresses have no settings for this, and a connection that sends too much before the agent authenticates is closed. See [Repeated events](logging.md#repeated-events) for the line in the access log.
+
+### Before the first accepted request
+
+`pending_buffer` is how much the program reads from a client connection before its first accepted request, in the sense of [Clients that do not authenticate](#clients-that-do-not-authenticate). Everything counts, including the TLS handshake, the request headers, and a request body. At that amount the program stops reading, and the rest waits with the client.
+
+- Reading goes on once a request is accepted, so the key does not limit the size of an upload by a client that is allowed in.
+- A connection that is never accepted is still closed after `auth_timeout`.
+- A request that is rejected closes the connection, also while the client is still uploading. See [Clients that do not authenticate](#clients-that-do-not-authenticate) for what happens to the rest of the upload.
+
+### HTTP/2 windows
+
+On an HTTP/2 connection from a client, with or without TLS, two flow control windows limit the data that the client has sent and the program has not yet passed on:
+
+- `stream_buffer` is the window of one stream, which carries one request or tunnel.
+- `connection_buffer` is the window of the whole connection, which all its streams share.
+
+HTTP/1.1 does not use these windows, and they do not affect downloads.
+
+`stream_buffer` must not be more than `connection_buffer`, also when you set only one of the two keys and the other has its default. To lower `connection_buffer` below the value of `stream_buffer`, lower `stream_buffer` as well. Otherwise the program rejects the configuration:
+
+```text
+http-proxy: run: config /etc/http-proxy/config.json: advanced.listeners.stream_buffer: must not be more than connection_buffer, but is 1024 KiB and 512 KiB
+```
+
+The windows limit the speed of uploads, including the data that a client sends into a tunnel. The upload speed of one request or tunnel is at most about `stream_buffer` divided by the round trip time between the client and the program, and that of all of them on one connection together at most about `connection_buffer` divided by it. With a window of 1024 KiB and a round trip of 100 ms, that is about 84 Mbit/s. Larger buffers allow faster uploads on a long link, and raise the memory that each connection can hold.
+
+When a destination stops reading, the upload to it can fill its stream window, and that data also takes up the connection window until the destination reads on or the request ends. If the two keys are equal, one such upload can use the whole connection window and stall every other upload on the same connection. A `connection_buffer` larger than `stream_buffer` leaves room for the others. Each further stalled upload can take up to another `stream_buffer`.
+
 ## Idle connections
 
 `idle_timeout` closes a connection that has no request in progress and waits for the next one. It only counts time with no request in progress. A CONNECT tunnel, such as `ssh`, `nc`, or `telnet` through the proxy, is not idle, and neither is a response that streams for a long time, such as server-sent events or a long poll. `idle_timeout` never closes them, however quiet they are.
@@ -85,6 +118,8 @@ On an HTTP/2 connection from a client or an agent, the program sends an HTTP/2 P
 The programs keep a connection open for as long as both ends want it. They do not cut a tunnel or a response for being slow. A client that is alive but stops reading, such as a paused `less`, a terminal after Ctrl-S, or a program stopped in a debugger, keeps its tunnel or response open indefinitely. This is deliberate. A time limit on it would also cut a user who is only away for a while.
 
 A tunnel that is stalled this way holds memory only up to a limit. Through an agent, `agent_link.tunnel_buffer` bounds the data that one stalled tunnel holds, and the other tunnels go on. See [The agent link](#the-agent-link).
+
+The same applies to a destination that stops reading what a client sends. On an HTTP/2 connection from a client, `stream_buffer` bounds the data that such an upload holds, and it can stall other uploads on that connection. See [HTTP/2 windows](#http2-windows).
 
 ## Peers that vanish
 

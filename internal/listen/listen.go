@@ -38,7 +38,8 @@ func ServerProtocols() *http.Protocols {
 }
 
 // NewServer returns an http.Server for the listeners of a program, with the
-// protocols, timeouts, header limit, and error log that every program uses. The
+// protocols, timeouts, HTTP/2 windows, header limit, and error log that every
+// program uses. A window that is zero is the default of net/http. The
 // limit applies to the request line and headers of HTTP/1.1, which are
 // answered with 431 when they are larger, and sets the header list that the
 // HTTP/2 servers accept, which derive it from MaxHeaderBytes. Every program
@@ -51,8 +52,10 @@ func NewServer(handler http.Handler, cfg advanced.ListenersConfig, log *logging.
 		ReadHeaderTimeout: cfg.HeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: cfg.PingIdle,
-			PingTimeout:     cfg.PingTimeout,
+			SendPingTimeout:               cfg.PingIdle,
+			PingTimeout:                   cfg.PingTimeout,
+			MaxReceiveBufferPerStream:     cfg.StreamBuffer << 10,
+			MaxReceiveBufferPerConnection: cfg.ConnectionBuffer << 10,
 		},
 		ErrorLog: log.ErrorLog(),
 	}

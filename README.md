@@ -74,7 +74,7 @@ Client credentials are not encrypted on a plain HTTP listener. [Serve clients ov
 - [Configuration](docs/configuration.md): how the configuration file is read, how to read an error, listen addresses, credentials, and time values.
 - [Routing](docs/routing.md): choose a route per destination, and set up upstreams.
 - [TLS and certificates](docs/tls.md): serve clients over HTTPS, and trust a private CA.
-- [Advanced settings](docs/advanced.md): time limits, connection limits, and TCP settings, and what they protect against.
+- [Advanced settings](docs/advanced.md): time limits, connection limits, buffer sizes, and TCP settings, and what they protect against.
 - [Logging](docs/logging.md): log levels, the access log, and log rotation.
 - [Reload](docs/reload.md): change the configuration of a running program.
 - [Command line](docs/command-line.md): commands, exit codes, signals, and the control socket.

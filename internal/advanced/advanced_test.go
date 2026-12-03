@@ -23,7 +23,7 @@ func parse(t *testing.T, advanced string, accepted Group) (Config, error) {
 }
 
 func TestParseDefaults(t *testing.T) {
-	want := ListenersConfig{AuthTimeout: 10 * time.Second, HeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, MaxConnections: 4096, MaxPendingPerAddress: 64, LimitAuthFailures: true}
+	want := ListenersConfig{AuthTimeout: 10 * time.Second, HeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, MaxConnections: 4096, MaxPendingPerAddress: 64, LimitAuthFailures: true, PendingBuffer: 128, StreamBuffer: 1024, ConnectionBuffer: 1024}
 	for _, raw := range []string{"", `{}`, `{"listeners": {}}`} {
 		cfg, err := parse(t, raw, Listeners)
 		if err != nil || cfg.Listeners != want {
@@ -33,8 +33,8 @@ func TestParseDefaults(t *testing.T) {
 }
 
 func TestParseListeners(t *testing.T) {
-	cfg, err := parse(t, `{"listeners": {"auth_timeout": 1, "header_timeout": 2, "idle_timeout": 3, "ping_idle": 4, "ping_timeout": 5, "max_connections": 6, "max_pending_per_address": 7, "limit_auth_failures": false}}`, Listeners)
-	want := ListenersConfig{AuthTimeout: time.Second, HeaderTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second, MaxConnections: 6, MaxPendingPerAddress: 7}
+	cfg, err := parse(t, `{"listeners": {"auth_timeout": 1, "header_timeout": 2, "idle_timeout": 3, "ping_idle": 4, "ping_timeout": 5, "max_connections": 6, "max_pending_per_address": 7, "limit_auth_failures": false, "pending_buffer": 108, "stream_buffer": 109, "connection_buffer": 110}}`, Listeners)
+	want := ListenersConfig{AuthTimeout: time.Second, HeaderTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second, MaxConnections: 6, MaxPendingPerAddress: 7, PendingBuffer: 108, StreamBuffer: 109, ConnectionBuffer: 110}
 	if err != nil || cfg.Listeners != want {
 		t.Fatalf("%+v, %v; want %+v", cfg.Listeners, err, want)
 	}

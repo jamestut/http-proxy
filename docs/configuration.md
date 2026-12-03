@@ -98,4 +98,4 @@ Every time value in the configuration is a whole number of seconds greater than 
 
 ## Advanced settings
 
-The optional `advanced` object, the last in each file, holds the tuning keys that most configurations never set: time limits, connection limits, and TCP settings. Every group and every key in it is optional. See [Advanced settings](advanced.md).
+The optional `advanced` object, the last in each file, holds the tuning keys that most configurations never set: time limits, connection limits, buffer sizes, and TCP settings. Every group and every key in it is optional. See [Advanced settings](advanced.md).

@@ -20,11 +20,16 @@ type Limits struct {
 	// IPv6 one being its /64 prefix, may be waiting for their first accepted
 	// request, see MarkAccepted.
 	MaxPendingPerAddress int
+	// PendingBuffer is how many bytes are read from a connection before its
+	// first accepted request. Reading then waits until the connection is
+	// accepted or closed. It does not apply to a group with a
+	// PendingReadLimit.
+	PendingBuffer int
 }
 
 // LimitsOf returns the limits that the listener settings set.
 func LimitsOf(cfg advanced.ListenersConfig) Limits {
-	return Limits{MaxConnections: cfg.MaxConnections, MaxPendingPerAddress: cfg.MaxPendingPerAddress}
+	return Limits{MaxConnections: cfg.MaxConnections, MaxPendingPerAddress: cfg.MaxPendingPerAddress, PendingBuffer: cfg.PendingBuffer << 10}
 }
 
 // connCounter counts the connections of a group, across its listeners, and
@@ -44,6 +49,16 @@ func (c *connCounter) setLimits(limits Limits) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.limits = limits
+}
+
+// pendingBuffer returns the PendingBuffer of the limits.
+func (c *connCounter) pendingBuffer() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.limits.PendingBuffer
 }
 
 // admit counts a new, pending connection from client. If a limit refuses the

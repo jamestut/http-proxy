@@ -205,7 +205,22 @@
 
       // Seconds to wait for the reply to an HTTP/2 PING frame before closing the connection.
       // Optional | Default: 15 | Reload: requires restart (reload rejected)
-      "ping_timeout": 15
+      "ping_timeout": 15,
+
+      // KiB read from a client connection until a request on it is accepted; at that amount reading
+      // waits. From 96 to 2097151. See docs/advanced.md#client-buffers.
+      // Optional | Default: 128 | Reload: next connection (logs warning)
+      "pending_buffer": 128,
+
+      // HTTP/2 window of one request or tunnel of a client, in KiB, from 64 to 2097151 and not
+      // more than connection_buffer. See docs/advanced.md#client-buffers.
+      // Optional | Default: 1024 | Reload: requires restart (reload rejected)
+      "stream_buffer": 1024,
+
+      // HTTP/2 window of a client connection, in KiB (64 to 2097151), at least stream_buffer: to go
+      // below 1024 here, lower stream_buffer too. See docs/advanced.md#client-buffers.
+      // Optional | Default: 1024 | Reload: requires restart (reload rejected)
+      "connection_buffer": 1024
     },
 
     // Limits for reaching the destination of a request.

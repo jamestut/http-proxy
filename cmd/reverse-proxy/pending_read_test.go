@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,10 +22,12 @@ func TestOnlyTheAgentListenerLimitsPendingReads(t *testing.T) {
 
 	// Frames of an unknown type, which an HTTP/2 server ignores, make no
 	// request.
+	// The client listener stops reading such a connection, so that writing to
+	// it may time out, but it keeps it open.
 	flood := func(address string) (open bool) {
 		t.Helper()
 		conn := dialClient(t, address)
-		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 		if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
 			t.Fatal(err)
 		}
@@ -33,6 +37,10 @@ func TestOnlyTheAgentListenerLimitsPendingReads(t *testing.T) {
 		}
 		for range 64 {
 			if err := framer.WriteRawFrame(0xff, 0, 0, make([]byte, 16<<10)); err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					break
+				}
 				return false
 			}
 		}
@@ -49,6 +57,9 @@ func TestOnlyTheAgentListenerLimitsPendingReads(t *testing.T) {
 	for range 300 {
 		data, _ := os.ReadFile(filepath.Join(e.dir, "access.log"))
 		if logged = string(data); strings.Contains(logged, want) {
+			if n := strings.Count(logged, "without an accepted request"); n != 1 {
+				t.Errorf("%d connections closed over a read limit, want the one of the agent listener:\n%s", n, logged)
+			}
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

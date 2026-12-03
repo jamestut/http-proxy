@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -106,6 +107,10 @@ func (l *trackedListener) track(conn net.Conn, client netip.Prefix) (net.Conn, e
 		return nil, net.ErrClosed
 	}
 	c := &trackedConn{Conn: conn, owner: l, client: client, prefaceTimeout: l.prefaceTimeout}
+	// A listener that closes a connection over a read limit never waits.
+	if l.pendingReadLimit == 0 {
+		c.pauseAt = l.counter.pendingBuffer()
+	}
 	l.conns[c] = struct{}{}
 	if l.authTimeout != nil {
 		if d := time.Duration(l.authTimeout.Load()); d > 0 {
@@ -113,15 +118,15 @@ func (l *trackedListener) track(conn net.Conn, client netip.Prefix) (net.Conn, e
 				if l.beforeAuthTimeout != nil {
 					l.beforeAuthTimeout(c)
 				}
-				// Only a connection that is still waiting times out. Being
-				// accepted, closing, and timing out exclude each other.
-				if !c.leavePending(connClosed) {
+				// Only a connection that is still waiting times out, not one
+				// that was accepted, closed, or left to drain.
+				if !c.expire() {
 					return
 				}
 				if l.onAuthTimeout != nil {
 					l.onAuthTimeout(c, d)
 				}
-				_ = c.Close()
+				_ = c.closeNow()
 			}))
 		}
 	}
@@ -146,9 +151,9 @@ func (l *trackedListener) closeAll() int {
 	l.mu.Unlock()
 	_ = l.Close()
 	for c := range conns {
-		// Close stops the auth timer, so a reload that closes the connection
+		// Closing stops the auth timer, so a reload that closes the connection
 		// is not followed by a log line about the auth timeout.
-		_ = c.Close()
+		_ = c.closeNow()
 	}
 	return len(conns)
 }
@@ -171,6 +176,21 @@ type trackedConn struct {
 	// pendingRead counts the bytes read while the connection was pending, if
 	// they are limited.
 	pendingRead atomic.Int64
+	// pauseAt is how many bytes are read while the connection is pending
+	// before reading waits for it to leave that state. Zero means reading
+	// never waits. It does not change once the connection is tracked.
+	pauseAt int
+	// mu guards the fields below, which a waiting read and the closing of the
+	// connection use, and the moves of state away from connPending. It is held
+	// while a read deadline is set on the underlying connection, so that none
+	// replaces the one of a drain.
+	mu sync.Mutex
+	// changed is closed, and set to nil, when a waiting read must look again.
+	// It is nil while no read waits.
+	changed      chan struct{}
+	readDeadline time.Time
+	// draining is set once Close has left the connection to drain.
+	draining bool
 	// state is connPending until the connection is accepted or closed, and
 	// then never changes. The auth timer closes the connection only if it is
 	// the one that moves it from connPending to connClosed.
@@ -189,11 +209,26 @@ const (
 // leavePending moves a pending connection to state, and reports whether it was
 // pending. Only the call that moves it ends its count as pending.
 func (c *trackedConn) leavePending(state int32) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.leavePendingLocked(state)
+}
+
+func (c *trackedConn) leavePendingLocked(state int32) bool {
 	if !c.state.CompareAndSwap(connPending, state) {
 		return false
 	}
 	c.owner.counter.endPending(c.client)
+	c.wakeReadLocked()
 	return true
+}
+
+// expire moves a pending connection that is not draining to connClosed, for the
+// auth timer, and reports whether it did.
+func (c *trackedConn) expire() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.draining && c.leavePendingLocked(connClosed)
 }
 
 // accept stops the authentication timer for good. If the timer's callback has
@@ -214,10 +249,15 @@ func (c *trackedConn) stopAuthTimer() {
 // over its limit.
 var errPendingReadLimit = errors.New("too much data without an accepted request")
 
-// Read reads from the connection, and closes it if it is pending and has sent
-// more than the limit. The data of the read that goes over is dropped, so the
-// server never holds more than the limit for such a connection.
+// Read reads from the connection. While the connection is pending, it reads no
+// more than pauseAt bytes in total and then waits, which leaves the rest with
+// the sender. It also closes a pending connection that has sent more than the
+// read limit of its listener. The data of the read that goes over is dropped,
+// so the server never holds more than the limit for such a connection.
 func (c *trackedConn) Read(p []byte) (int, error) {
+	if c.pauseAt > 0 {
+		return c.readPausing(p)
+	}
 	n, err := c.readPreface(p)
 	if n > 0 && c.readLimited() {
 		limit := c.owner.pendingReadLimit
@@ -234,9 +274,103 @@ func (c *trackedConn) Read(p []byte) (int, error) {
 }
 
 // readLimited reports whether what is read from the connection now counts
-// against a limit.
+// against a limit or the pause.
 func (c *trackedConn) readLimited() bool {
-	return c.owner != nil && c.owner.pendingReadLimit > 0 && c.state.Load() == connPending
+	return c.owner != nil && (c.owner.pendingReadLimit > 0 || c.pauseAt > 0) && c.state.Load() == connPending
+}
+
+// readPausing is Read for a connection with a pauseAt.
+func (c *trackedConn) readPausing(p []byte) (int, error) {
+	room, err := c.waitForRoom()
+	if err != nil {
+		return 0, err
+	}
+	if room > 0 && len(p) > room {
+		p = p[:room]
+	}
+	n, err := c.readPreface(p)
+	if room > 0 {
+		c.pendingRead.Add(int64(n))
+	}
+	return n, err
+}
+
+// waitForRoom returns how many bytes may be read, or zero if there is no bound.
+// While a pending connection has none left, it waits until the connection is
+// accepted, which lifts the bound, or is closing, or the read deadline passes.
+func (c *trackedConn) waitForRoom() (int, error) {
+	for {
+		c.mu.Lock()
+		if c.draining {
+			c.mu.Unlock()
+			return 0, c.readError(net.ErrClosed)
+		}
+		state := c.state.Load()
+		if state == connAccepted {
+			c.mu.Unlock()
+			return 0, nil
+		}
+		if room := c.pauseAt - int(c.pendingRead.Load()); room > 0 {
+			c.mu.Unlock()
+			return room, nil
+		}
+		if state == connClosed {
+			c.mu.Unlock()
+			return 0, c.readError(net.ErrClosed)
+		}
+		var expired <-chan time.Time
+		var timer *time.Timer
+		if !c.readDeadline.IsZero() {
+			left := time.Until(c.readDeadline)
+			if left <= 0 {
+				c.mu.Unlock()
+				return 0, c.readError(os.ErrDeadlineExceeded)
+			}
+			timer = time.NewTimer(left)
+			expired = timer.C
+		}
+		if c.changed == nil {
+			c.changed = make(chan struct{})
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-changed:
+		case <-expired:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+}
+
+// readError is the error of a read that waitForRoom ends, in the shape of the
+// errors of the underlying connection.
+func (c *trackedConn) readError(err error) error {
+	return &net.OpError{Op: "read", Net: "tcp", Source: c.LocalAddr(), Addr: c.RemoteAddr(), Err: err}
+}
+
+// wakeReadLocked makes a waiting read look again, with mu held.
+func (c *trackedConn) wakeReadLocked() {
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
+}
+
+// setDeadline records the read deadline for a waiting read, and sets it with
+// set on the underlying connection. It fails if the connection is draining,
+// which has a deadline of its own.
+func (c *trackedConn) setDeadline(t time.Time, set func(time.Time) error) error {
+	c.prefaceDone.Store(true)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.draining {
+		return net.ErrClosed
+	}
+	c.readDeadline = t
+	c.wakeReadLocked()
+	return set(t)
 }
 
 // readPreface reads from the connection, with the time limit for the HTTP/2
@@ -247,7 +381,7 @@ func (c *trackedConn) readPreface(p []byte) (int, error) {
 	}
 	if !c.prefaceArmed {
 		c.prefaceArmed = true
-		_ = c.Conn.SetReadDeadline(time.Now().Add(c.prefaceTimeout))
+		c.setPrefaceDeadline(time.Now().Add(c.prefaceTimeout))
 	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
@@ -255,7 +389,7 @@ func (c *trackedConn) readPreface(p []byte) (int, error) {
 		c.prefaceLen += copied
 		if (c.prefaceLen >= 14 && string(c.prefaceBuf[:14]) != h2Preface[:14]) || c.prefaceLen == len(c.prefaceBuf) {
 			if c.prefaceDone.CompareAndSwap(false, true) {
-				_ = c.Conn.SetReadDeadline(time.Time{})
+				c.setPrefaceDeadline(time.Time{})
 			}
 		}
 	}
@@ -264,23 +398,69 @@ func (c *trackedConn) readPreface(p []byte) (int, error) {
 		if errors.As(err, &ne) && ne.Timeout() {
 			_ = c.Close()
 		} else {
-			_ = c.Conn.SetReadDeadline(time.Time{})
+			c.setPrefaceDeadline(time.Time{})
 		}
 	}
 	return n, err
 }
 
+// setPrefaceDeadline sets the read deadline of the HTTP/2 preface on the
+// underlying connection, unless the connection is draining.
+func (c *trackedConn) setPrefaceDeadline(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.draining {
+		_ = c.Conn.SetReadDeadline(t)
+	}
+}
+
 func (c *trackedConn) SetDeadline(t time.Time) error {
-	c.prefaceDone.Store(true)
-	return c.Conn.SetDeadline(t)
+	return c.setDeadline(t, c.Conn.SetDeadline)
 }
 
 func (c *trackedConn) SetReadDeadline(t time.Time) error {
-	c.prefaceDone.Store(true)
-	return c.Conn.SetReadDeadline(t)
+	return c.setDeadline(t, c.Conn.SetReadDeadline)
 }
 
+// Close closes the connection. A pending connection with a pauseAt that has
+// sent something is drained first, in the background: closing a socket with
+// unread data resets the connection, and the peer could lose the reply that
+// says why it was rejected. It stays counted until it is closed.
 func (c *trackedConn) Close() error {
+	c.mu.Lock()
+	if c.draining {
+		c.mu.Unlock()
+		return nil
+	}
+	cw, canDrain := c.Conn.(interface{ CloseWrite() error })
+	if !canDrain || c.pauseAt == 0 || c.state.Load() != connPending || c.pendingRead.Load() == 0 {
+		c.mu.Unlock()
+		return c.closeNow()
+	}
+	c.draining = true
+	c.wakeReadLocked()
+	c.mu.Unlock()
+	c.stopAuthTimer()
+	// An error does not stop the drain: some systems report one when the write
+	// side is closed already, and on a broken connection the drain ends at
+	// once.
+	_ = cw.CloseWrite()
+	go c.drain()
+	return nil
+}
+
+// drain discards what the peer still sends, until it closes its side or for
+// drainGrace, and closes the connection. closeNow ends it early.
+func (c *trackedConn) drain() {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(drainGrace)); err == nil {
+		// The error is the end of the drain: the connection is closed anyway.
+		_, _ = io.Copy(io.Discard, struct{ io.Reader }{c.Conn})
+	}
+	_ = c.closeNow()
+}
+
+// closeNow closes the connection without draining it.
+func (c *trackedConn) closeNow() error {
 	c.once.Do(func() {
 		c.leavePending(connClosed)
 		c.stopAuthTimer()
