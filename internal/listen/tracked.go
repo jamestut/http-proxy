@@ -4,9 +4,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"http-proxy/internal/logging"
 )
 
 // h2Preface is the 24-byte HTTP/2 client connection preface. net/http peeks
@@ -38,6 +41,11 @@ type trackedListener struct {
 	// onAuthTimeout runs when a connection is closed for not being accepted
 	// in time.
 	onAuthTimeout func(*trackedConn, time.Duration)
+	// counter counts the connections, shared by the listeners of a group, and
+	// refuses the ones over its limits. It may be nil.
+	counter *connCounter
+	// onRefused runs when a connection is closed for being over a limit.
+	onRefused func(net.Conn, *logging.Event)
 	// beforeAuthTimeout runs first in the auth timer's callback. Tests use
 	// it to make the timer race with acceptance and closing.
 	beforeAuthTimeout func(*trackedConn)
@@ -53,11 +61,28 @@ func (l *trackedListener) setPrefaceTimeout(d time.Duration) {
 	l.mu.Unlock()
 }
 
+// Accept returns the next connection that is within the limits. It closes the
+// others and goes on, because net/http would stop serving on an error.
 func (l *trackedListener) Accept() (net.Conn, error) {
-	conn, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		client := clientOf(conn)
+		if refusal := l.counter.admit(client); refusal != nil {
+			if l.onRefused != nil {
+				l.onRefused(conn, refusal)
+			}
+			_ = conn.Close()
+			continue
+		}
+		return l.track(conn, client)
 	}
+}
+
+// track sets up a connection that was admitted.
+func (l *trackedListener) track(conn net.Conn, client netip.Prefix) (net.Conn, error) {
 	if l.tcp != nil {
 		if st := l.tcp.Load(); st != nil {
 			if err := st.cfg.Apply(conn); err != nil && l.onTCPError != nil {
@@ -68,10 +93,12 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
+		l.counter.endPending(client)
+		l.counter.release()
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	c := &trackedConn{Conn: conn, owner: l, prefaceTimeout: l.prefaceTimeout}
+	c := &trackedConn{Conn: conn, owner: l, client: client, prefaceTimeout: l.prefaceTimeout}
 	l.conns[c] = struct{}{}
 	if l.authTimeout != nil {
 		if d := time.Duration(l.authTimeout.Load()); d > 0 {
@@ -81,7 +108,7 @@ func (l *trackedListener) Accept() (net.Conn, error) {
 				}
 				// Only a connection that is still waiting times out. Being
 				// accepted, closing, and timing out exclude each other.
-				if !c.state.CompareAndSwap(connPending, connClosed) {
+				if !c.leavePending(connClosed) {
 					return
 				}
 				if l.onAuthTimeout != nil {
@@ -121,7 +148,9 @@ func (l *trackedListener) closeAll() int {
 
 type trackedConn struct {
 	net.Conn
-	owner          *trackedListener
+	owner *trackedListener
+	// client is what the limits count the connection under.
+	client         netip.Prefix
 	once           sync.Once
 	prefaceTimeout time.Duration
 	prefaceBuf     [len(h2Preface)]byte
@@ -147,11 +176,21 @@ const (
 	connClosed
 )
 
+// leavePending moves a pending connection to state, and reports whether it was
+// pending. Only the call that moves it ends its count as pending.
+func (c *trackedConn) leavePending(state int32) bool {
+	if !c.state.CompareAndSwap(connPending, state) {
+		return false
+	}
+	c.owner.counter.endPending(c.client)
+	return true
+}
+
 // accept stops the authentication timer for good. If the timer's callback has
 // already started, accepting still wins as long as the callback has not
 // closed the connection yet.
 func (c *trackedConn) accept() {
-	c.state.CompareAndSwap(connPending, connAccepted)
+	c.leavePending(connAccepted)
 	c.stopAuthTimer()
 }
 
@@ -202,11 +241,12 @@ func (c *trackedConn) SetReadDeadline(t time.Time) error {
 
 func (c *trackedConn) Close() error {
 	c.once.Do(func() {
-		c.state.CompareAndSwap(connPending, connClosed)
+		c.leavePending(connClosed)
 		c.stopAuthTimer()
 		c.owner.mu.Lock()
 		delete(c.owner.conns, c)
 		c.owner.mu.Unlock()
+		c.owner.counter.release()
 	})
 	return c.Conn.Close()
 }

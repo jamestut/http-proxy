@@ -23,7 +23,7 @@ func parse(t *testing.T, advanced string, accepted Group) (Config, error) {
 }
 
 func TestParseDefaults(t *testing.T) {
-	want := ListenersConfig{AuthTimeout: 10 * time.Second, HeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second}
+	want := ListenersConfig{AuthTimeout: 10 * time.Second, HeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, MaxConnections: 4096, MaxPendingPerAddress: 64, LimitAuthFailures: true}
 	for _, raw := range []string{"", `{}`, `{"listeners": {}}`} {
 		cfg, err := parse(t, raw, Listeners)
 		if err != nil || cfg.Listeners != want {
@@ -33,8 +33,8 @@ func TestParseDefaults(t *testing.T) {
 }
 
 func TestParseListeners(t *testing.T) {
-	cfg, err := parse(t, `{"listeners": {"auth_timeout": 1, "header_timeout": 2, "idle_timeout": 3, "ping_idle": 4, "ping_timeout": 5}}`, Listeners)
-	want := ListenersConfig{AuthTimeout: time.Second, HeaderTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second}
+	cfg, err := parse(t, `{"listeners": {"auth_timeout": 1, "header_timeout": 2, "idle_timeout": 3, "ping_idle": 4, "ping_timeout": 5, "max_connections": 6, "max_pending_per_address": 7, "limit_auth_failures": false}}`, Listeners)
+	want := ListenersConfig{AuthTimeout: time.Second, HeaderTimeout: 2 * time.Second, IdleTimeout: 3 * time.Second, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second, MaxConnections: 6, MaxPendingPerAddress: 7}
 	if err != nil || cfg.Listeners != want {
 		t.Fatalf("%+v, %v; want %+v", cfg.Listeners, err, want)
 	}
@@ -94,6 +94,9 @@ func TestParseErrors(t *testing.T) {
 		{"negative", `{"listeners": {"header_timeout": -1}}`, Listeners, "advanced.listeners.header_timeout: must be a number of seconds greater than 0, not -1"},
 		{"ping_idle", `{"listeners": {"ping_idle": 0}}`, Listeners, "advanced.listeners.ping_idle: must be a number of seconds greater than 0, not 0"},
 		{"ping_timeout", `{"listeners": {"ping_timeout": 0}}`, Listeners, "advanced.listeners.ping_timeout: must be a number of seconds greater than 0, not 0"},
+		{"max_connections", `{"listeners": {"max_connections": 0}}`, Listeners, "advanced.listeners.max_connections: must be a number greater than 0, not 0"},
+		{"max_pending_per_address", `{"listeners": {"max_pending_per_address": -1}}`, Listeners, "advanced.listeners.max_pending_per_address: must be a number greater than 0, not -1"},
+		{"limit_auth_failures", `{"listeners": {"limit_auth_failures": 1}}`, Listeners, "advanced.listeners.limit_auth_failures: must be a boolean, not a number"},
 		{"too large", `{"listeners": {"idle_timeout": 9223372036854775807}}`, Listeners, "advanced.listeners.idle_timeout: is too large"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,6 +131,11 @@ func TestCheckReload(t *testing.T) {
 	if err := CheckReload(old, changed); err != nil {
 		t.Errorf("auth_timeout is reloadable: %v", err)
 	}
+	changed = old
+	changed.Listeners.MaxConnections, changed.Listeners.MaxPendingPerAddress, changed.Listeners.LimitAuthFailures = 1, 1, false
+	if err := CheckReload(old, changed); err != nil {
+		t.Errorf("the limits are reloadable: %v", err)
+	}
 	for key, change := range map[string]func(*ListenersConfig){
 		"header_timeout": func(l *ListenersConfig) { l.HeaderTimeout *= 2 },
 		"idle_timeout":   func(l *ListenersConfig) { l.IdleTimeout *= 2 },
@@ -158,5 +166,17 @@ func TestWarnReload(t *testing.T) {
 	data, _ := os.ReadFile(file)
 	if lines := strings.Split(strings.TrimSpace(string(data)), "\n"); len(lines) != 1 || !strings.HasSuffix(lines[0], " [warn] advanced.listeners.auth_timeout changed; the new value applies to connections accepted afterwards") {
 		t.Errorf("log = %q", data)
+	}
+	// limit_auth_failures applies to new requests, so it has no warning.
+	changed = old
+	changed.Listeners.MaxConnections, changed.Listeners.MaxPendingPerAddress, changed.Listeners.LimitAuthFailures = 1, 1, false
+	before := len(data)
+	WarnReload(log, old, changed)
+	data, _ = os.ReadFile(file)
+	lines := strings.Split(strings.TrimSpace(string(data[before:])), "\n")
+	if len(lines) != 2 ||
+		!strings.HasSuffix(lines[0], " [warn] advanced.listeners.max_connections changed; the new value applies to connections accepted afterwards") ||
+		!strings.HasSuffix(lines[1], " [warn] advanced.listeners.max_pending_per_address changed; the new value applies to connections accepted afterwards") {
+		t.Errorf("log = %q", data[before:])
 	}
 }

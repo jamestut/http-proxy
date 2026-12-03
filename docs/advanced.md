@@ -26,7 +26,44 @@ A client that connects but never authenticates must not be able to hold a connec
 - A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program records that in the [access log](logging.md#access-log). Once a connection has had an accepted request, this timer never runs again.
 - A client has `header_timeout` to send the headers of a request, and for HTTP/2 without TLS (h2c) the HTTP/2 preface.
 
-A client without valid credentials can therefore hold a connection for at most `auth_timeout`.
+A client without valid credentials can therefore hold a connection for at most `auth_timeout`. The [connection limits](#connection-limits) bound how many connections it can hold at once, and the limit on [failed logins](#failed-logins) slows down guessing passwords.
+
+## Connection limits
+
+Two limits cap the connections that clients and agents make to the program. The addresses of one `listen` setting share their counts. In `reverse-proxy`, `listen` and `agent_listener.listen` are counted separately.
+
+- `max_connections` caps the open connections, including the ones that carry tunnels. An HTTP/2 connection counts once, however many requests and tunnels it carries.
+- `max_pending_per_address` caps the connections from one client address that have no accepted request yet, in the sense of [Clients that do not authenticate](#clients-that-do-not-authenticate). It keeps one machine from taking every connection without logging in.
+
+A client address is an IPv4 address, or the /64 prefix of an IPv6 address.
+
+A connection over a limit is closed at once, without a reply. The program records that in the [access log](logging.md#access-log), which [summarizes the repeats](logging.md#repeated-events):
+
+```text
+2026-11-28T10:15:09.551+07:00 203.0.113.9:51234 - - - sent=0 received=0 duration=0s route=(undef) error="closed: over the limit of 64 pending connections from one address (advanced.listeners.max_pending_per_address)"
+2026-11-28T10:15:20.000+07:00 203.0.113.9 - - - route=(undef) error="closed: over the limit of 64 pending connections from one address (advanced.listeners.max_pending_per_address)" (212 more events happened)
+2026-11-28T10:17:41.020+07:00 198.51.100.7:40112 - - - sent=0 received=0 duration=0s route=(undef) error="closed: over the limit of 4096 open connections (advanced.listeners.max_connections)"
+```
+
+A connection is pending from the moment it opens, so also during the TLS handshake, and while a client that opened it ahead of time has not used it yet. A client that opens many connections at the same moment can therefore reach `max_pending_per_address` even with correct credentials. Raise it if many clients share one address, such as behind NAT or a TCP forwarder, or if many programs use the proxy from one machine.
+
+A reload that lowers a limit closes nothing. New connections are refused until the count is below the limit again.
+
+## Failed logins
+
+`limit_auth_failures` slows down guessing passwords. It covers the logins of clients, when `proxy.auth` is set, and the logins of agents, which are counted separately.
+
+- A [client address](#connection-limits) may fail 10 logins in a row, and then regains one every 6 seconds. These numbers have no setting.
+- A failed login is a request with `Basic` credentials that are wrong or malformed. A request without credentials does not count, because many clients send one before they log in.
+- While an address has no failure left, every login from it is refused with `429 Too Many Requests` and a `Retry-After` header, even with correct credentials, because the answer would otherwise still tell a guess apart. Like other rejections, this closes the connection. Tunnels that are already open stay open. A refused login does not count, so waiting is enough to get in again.
+
+Clients that share an address, such as behind NAT or a TCP forwarder, share its failures, so one client with a wrong password can get the others refused for a short time.
+
+The program remembers up to 10,000 addresses that failed lately. While there are that many, the failures of further addresses are not limited.
+
+A refused login is in the [access log](logging.md#access-log) with `error="too many failed logins"`, which [summarizes the repeats](logging.md#repeated-events).
+
+Setting `limit_auth_failures` to `false` and reloading also forgets the failures that were counted.
 
 ## Header size
 

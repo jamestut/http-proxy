@@ -20,6 +20,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/advanced"
+	"http-proxy/internal/authlimit"
 	"http-proxy/internal/deadline"
 	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
@@ -55,6 +56,8 @@ type Server struct {
 	// connectTimeout is how long Dial may take to open a tunnel.
 	connectTimeout time.Duration
 	log            *logging.Logger
+	// authLimit limits the failed logins of agents. It may be nil.
+	authLimit *authlimit.Limiter
 }
 type session struct {
 	cc     *http2.ClientConn
@@ -75,6 +78,12 @@ func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Du
 		shutdownTimeout = 5 * time.Second
 	}
 	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log}
+}
+
+// SetAuthLimiter limits the failed logins of agents by limiter. It is called
+// before the server serves requests.
+func (s *Server) SetAuthLimiter(limiter *authlimit.Limiter) {
+	s.authLimit = limiter
 }
 
 // SetShutdownTimeout configures the time allowed for subsequent terminations.
@@ -127,6 +136,12 @@ func rejectAccess(log *logging.Logger, w http.ResponseWriter, r *http.Request, r
 	})
 }
 
+// rejectBlocked refuses the login of an agent whose address failed too often.
+func (s *Server) rejectBlocked(w http.ResponseWriter, r *http.Request, wait time.Duration) {
+	authlimit.SetRetryAfter(w.Header(), wait)
+	rejectAccess(s.log, w, r, agentRoute, authlimit.Message, http.StatusTooManyRequests, true, authlimit.ErrBlocked)
+}
+
 // WaitIdle waits until every request of an agent that the handler has served
 // has returned, or until deadline, which a program that stops calls once its
 // listener for agents has closed its connections. The HTTP/2 server does not
@@ -155,13 +170,25 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		err = proxy.ErrNoCredentials
 	}
 	if err != nil {
+		if !errors.Is(err, proxy.ErrNoCredentials) {
+			if wait, blocked := s.authLimit.Attempt(r.RemoteAddr, true); blocked {
+				s.rejectBlocked(w, r, wait)
+				return
+			}
+		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, err)
 		return
 	}
 	s.replace.Lock()
 	name, ok := s.auth(user, pass)
-	if !ok || name == "" {
+	failed := !ok || name == ""
+	if wait, blocked := s.authLimit.Attempt(r.RemoteAddr, failed); blocked {
+		s.replace.Unlock()
+		s.rejectBlocked(w, r, wait)
+		return
+	}
+	if failed {
 		s.replace.Unlock()
 		w.Header().Set("WWW-Authenticate", `Basic realm="reverse"`)
 		rejectAccess(s.log, w, r, agentRoute, "unauthorized", http.StatusUnauthorized, true, proxy.AuthFailed(user))

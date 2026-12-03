@@ -52,7 +52,7 @@ If the program stops with an error while the main log is a file, the error is al
 
 ## Access log
 
-The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), connections closed for not authenticating within `auth_timeout`, and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), logins refused after too many [failed logins](advanced.md#failed-logins) (`429`), connections closed for not authenticating within `auth_timeout`, connections closed for being over a [connection limit](advanced.md#connection-limits), and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
@@ -67,7 +67,7 @@ The fields are:
 
 - The client address.
 - The authenticated proxy user.
-- The request line, in quotes (or `-` for connection-level errors before a request, such as TLS handshake errors or `auth_timeout`).
+- The request line, in quotes (or `-` for connection-level errors before a request, such as TLS handshake errors, `auth_timeout`, or a connection limit).
 - The response status.
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
@@ -77,6 +77,7 @@ The fields are:
   - `invalid credentials`, when that header is not valid Basic credentials.
   - `authentication failed as "<user>"`, when the user name has the [format of a username](configuration.md#credentials) but no credential matches.
   - `authentication failed: invalid username`, when the user name does not have that format. The log does not contain such a name, which a client can make as long or as odd as it likes. Passwords are never logged.
+  - `too many failed logins`, the `429` of a login that is refused whatever its credentials are. See [Failed logins](advanced.md#failed-logins).
 
   The header is `Proxy-Authorization` on the listeners for clients and `Authorization` on the agent listener, and both read it in the same way.
 
@@ -114,11 +115,13 @@ A client without credentials can make a program log a line for each request. For
 These failures are aggregated. A request that passed authentication is never aggregated.
 
 - `no credentials`, `invalid credentials`, `authentication failed: invalid username`, and `authentication failed as "<user>"`, for the `407` of a proxy listener and the `401` of the agent listener.
+- `too many failed logins`, the `429` of a [refused login](advanced.md#failed-logins).
 - `closed: no accepted request within <time>`, for a connection that did not make an accepted request within `auth_timeout`.
+- `closed: over the limit of <number> open connections (advanced.listeners.max_connections)` and `closed: over the limit of <number> pending connections from one address (advanced.listeners.max_pending_per_address)`, for a connection over a [connection limit](advanced.md#connection-limits).
 - The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, and `timeout waiting for SETTINGS frames`.
 - `HTTP/2 POST required`, the `505` of the agent listener.
 
-Events are the same when their client, route, kind of failure, status, and detail are the same. The client is its IPv4 address without the port, or the /64 prefix of an IPv6 address, which a summary shows as `2001:db8:1:2::/64`. The detail is the user name of `authentication failed as "<user>"` and the time of `closed: no accepted request within <time>`. Other kinds have none, so the summary of a TLS handshake error does not give the reason, and only the first line has it. A client that sends `no credentials` and `authentication failed as "alice"` has two events, each with its own first line and summary.
+Events are the same when their client, route, kind of failure, status, and detail are the same. The client is its IPv4 address without the port, or the /64 prefix of an IPv6 address, which a summary shows as `2001:db8:1:2::/64`. The detail is the user name of `authentication failed as "<user>"`, the time of `closed: no accepted request within <time>`, and the number of a connection limit. Other kinds have none, so the summary of a TLS handshake error does not give the reason, and only the first line has it. A client that sends `no credentials` and `authentication failed as "alice"` has two events, each with its own first line and summary.
 
 The windows start at multiples of 10 seconds on the clock, such as `10:15:10`, whatever time the first event comes. An event that does not repeat in its window has no summary. A summary has no request, `sent=`, `received=`, or `duration=`, and has `-` for a client that the event did not have, or for a status that it did not have.
 

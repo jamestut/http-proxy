@@ -207,6 +207,15 @@ const (
 	// KindHTTP2Required is a request to the agent listener that is not an
 	// HTTP/2 POST.
 	KindHTTP2Required
+	// KindAuthBlocked is a login that was refused because its address failed
+	// too often.
+	KindAuthBlocked
+	// KindMaxConnections is a connection that was closed because too many are
+	// open. The detail is the limit.
+	KindMaxConnections
+	// KindMaxPending is a connection that was closed because too many from its
+	// address have no accepted request. The detail is the limit.
+	KindMaxPending
 )
 
 // text is what a summary says about events of a kind. The detail is empty in
@@ -241,6 +250,18 @@ func (k Kind) text(detail string) string {
 		return "timeout waiting for SETTINGS frames"
 	case KindHTTP2Required:
 		return "HTTP/2 POST required"
+	case KindAuthBlocked:
+		return "too many failed logins"
+	case KindMaxConnections:
+		if detail == "" {
+			return "closed: over advanced.listeners.max_connections"
+		}
+		return "closed: over the limit of " + detail + " open connections (advanced.listeners.max_connections)"
+	case KindMaxPending:
+		if detail == "" {
+			return "closed: over advanced.listeners.max_pending_per_address"
+		}
+		return "closed: over the limit of " + detail + " pending connections from one address (advanced.listeners.max_pending_per_address)"
 	}
 	return ""
 }
@@ -293,11 +314,11 @@ func cloneMainKey(k mainKey) mainKey {
 	return k
 }
 
-// clientPrefix returns the prefix that identifies the client of an address
+// ClientPrefix returns the prefix that identifies the client of an address
 // such as "203.0.113.9:51234": the address of an IPv4 client, or the /64 prefix
 // of an IPv6 client. It returns the zero value for an address that cannot be
 // parsed.
-func clientPrefix(client string) netip.Prefix {
+func ClientPrefix(client string) netip.Prefix {
 	var addr netip.Addr
 	if ap, err := netip.ParseAddrPort(client); err == nil {
 		addr = ap.Addr()

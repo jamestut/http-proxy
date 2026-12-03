@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"http-proxy/internal/authlimit"
 	"http-proxy/internal/deadline"
 	"http-proxy/internal/inflight"
 	"http-proxy/internal/listen"
@@ -43,6 +44,8 @@ type proxyHandler struct {
 	// request. It is time.AfterFunc unless a test replaces it.
 	afterFunc func(d time.Duration, f func()) (stop func())
 	log       *logging.Logger
+	// authLimit limits the failed logins of clients. It may be nil.
+	authLimit *authlimit.Limiter
 	// active counts the requests that ServeHTTP has not finished.
 	active inflight.Counter
 	// reportedLost is set when a warning has said that requests are lost.
@@ -61,6 +64,9 @@ const openDelay = 5 * time.Second
 // running write their access log lines before the log is closed.
 type Handler interface {
 	http.Handler
+	// SetAuthLimiter limits the failed logins of clients by limiter. It is
+	// called before the handler serves requests.
+	SetAuthLimiter(limiter *authlimit.Limiter)
 	// WaitIdle waits until every request that ServeHTTP started has
 	// returned, or until deadline. If requests are still running then, it
 	// logs one warning and returns anyway. A deadline that has passed, such
@@ -111,6 +117,17 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user, err := proxyAuthorized(r, cfg.Auth)
+	// A request without credentials is not a login, and many clients send one
+	// before they log in.
+	if cfg.Auth != nil && !errors.Is(err, ErrNoCredentials) {
+		if wait, blocked := p.authLimit.Attempt(r.RemoteAddr, err != nil); blocked {
+			listen.CloseAfterReply(w)
+			authlimit.SetRetryAfter(w.Header(), wait)
+			info.note(authlimit.ErrBlocked)
+			info.reject(w, authlimit.Message, http.StatusTooManyRequests)
+			return
+		}
+	}
 	if err != nil {
 		listen.CloseAfterReply(w)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="http-proxy", charset="UTF-8"`)
@@ -172,6 +189,11 @@ func (p *proxyHandler) announceLater(info *requestInfo) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
 	info.stopOpen = stop
+}
+
+// SetAuthLimiter implements Handler.
+func (p *proxyHandler) SetAuthLimiter(limiter *authlimit.Limiter) {
+	p.authLimit = limiter
 }
 
 // WaitIdle implements Handler.

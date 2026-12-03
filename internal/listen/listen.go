@@ -207,6 +207,9 @@ type Options struct {
 	// TCP is applied to every connection the listeners accept.
 	// SetTCP changes it for later connections.
 	TCP advanced.TCPConfig
+	// Limits caps the connections. SetLimits changes it for later
+	// connections.
+	Limits Limits
 }
 
 // Group is the listeners of one "listen" setting. Its addresses change when
@@ -219,6 +222,9 @@ type Group struct {
 
 	authTimeout atomic.Int64
 	tcp         atomic.Pointer[tcpState]
+	// conLimits counts the connections that the listeners accepted, and
+	// refuses the ones over the limits.
+	conLimits connCounter
 	// conns counts the connections of the server that are not closed or
 	// hijacked. shutdownLimit is how long they have at shutdown, from the
 	// moment it starts. It is inflight.ShutdownLimit unless a test replaces
@@ -270,6 +276,7 @@ func open(opts Options, cfg configfile.Listen, log *logging.Logger, listen func(
 	g := &Group{opts: opts, log: log, listen: listen, listeners: map[netip.AddrPort]*listener{}, stop: make(chan struct{})}
 	g.authTimeout.Store(int64(opts.AuthTimeout))
 	g.SetTCP(opts.TCP)
+	g.SetLimits(opts.Limits)
 	if err := g.open(cfg); err != nil {
 		g.Close()
 		return nil, err
@@ -328,6 +335,8 @@ func (g *Group) add(addr netip.AddrPort) error {
 	l.onAuthTimeout = g.logAuthTimeout
 	l.tcp = &g.tcp
 	l.onTCPError = g.logTCPError
+	l.counter = &g.conLimits
+	l.onRefused = g.logRefused
 	g.listeners[addr] = l
 	if g.serving {
 		g.start(l)

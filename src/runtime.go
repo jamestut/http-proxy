@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"http-proxy/internal/advanced"
+	"http-proxy/internal/authlimit"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/inflight"
@@ -23,6 +24,7 @@ type service struct {
 	current     atomic.Pointer[config]
 	proxyConfig atomic.Pointer[proxy.Config]
 	listeners   *listen.Group
+	authLimit   *authlimit.Limiter
 	http        *http.Server
 	handler     proxy.Handler
 	log         *logging.Logger
@@ -51,11 +53,13 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy), AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.listen, s.log)
+	s.listeners, err = listen.Open(listen.Options{Field: "listen", Scheme: scheme(cfg.proxy), AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
 	s.handler = proxy.NewProxyHandler(&s.proxyConfig, s.log)
+	s.authLimit = authlimit.New(s.log, "client", cfg.advanced.Listeners.LimitAuthFailures)
+	s.handler.SetAuthLimiter(s.authLimit)
 	s.http = listen.NewServer(s.handler, cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.http.TLSConfig = &tls.Config{
@@ -103,6 +107,8 @@ func (s *service) Reload() error {
 	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
 	s.listeners.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
 	s.listeners.SetTCP(cfg.advanced.TCP)
+	s.listeners.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
+	s.authLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
 	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.

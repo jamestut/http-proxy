@@ -169,6 +169,21 @@
       // Optional | Default: 10 | Reload: next connection (logs warning)
       "auth_timeout": 10,
 
+      // Connections that may be open at once on the addresses of one listen setting, tunnels
+      // included. See docs/advanced.md#connection-limits.
+      // Optional | Default: 4096 | Reload: next connection (logs warning)
+      "max_connections": 4096,
+
+      // Connections from one client address that may be waiting for their first accepted
+      // request. See docs/advanced.md#connection-limits.
+      // Optional | Default: 64 | Reload: next connection (logs warning)
+      "max_pending_per_address": 64,
+
+      // Refuse the logins of a client address for a short time after it fails too often.
+      // See docs/advanced.md#failed-logins.
+      // Optional | Default: true | Reload: applies to new requests
+      "limit_auth_failures": true,
+
       // Seconds a client has to send the request headers (and, for h2c, the HTTP/2 preface).
       // Optional | Default: 10 | Reload: requires restart (reload rejected)
       "header_timeout": 10,

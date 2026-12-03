@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"http-proxy/internal/advanced"
+	"http-proxy/internal/authlimit"
 	"http-proxy/internal/cli"
 	"http-proxy/internal/configfile"
 	"http-proxy/internal/inflight"
@@ -41,6 +42,8 @@ type service struct {
 	agentHTTP      *http.Server
 	clientListener *listen.Group
 	agentListener  *listen.Group
+	clientLimit    *authlimit.Limiter
+	agentLimit     *authlimit.Limiter
 	log            *logging.Logger
 	mu             sync.Mutex
 }
@@ -71,7 +74,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.proxy.Certificate != nil {
 		clientScheme = "HTTPS"
 	}
-	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.listen, s.log)
+	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +87,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.certificate != nil {
 		agentScheme = "HTTPS"
 	}
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP}, cfg.agentListen, s.log)
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.agentListen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -97,6 +100,10 @@ func newService(path string) (_ *service, err error) {
 	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.clientHandler = proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log)
+	s.clientLimit = authlimit.New(s.log, "client", cfg.advanced.Listeners.LimitAuthFailures)
+	s.clientHandler.SetAuthLimiter(s.clientLimit)
+	s.agentLimit = authlimit.New(s.log, "agent", cfg.advanced.Listeners.LimitAuthFailures)
+	s.reverse.SetAuthLimiter(s.agentLimit)
 	s.clientHTTP = listen.NewServer(s.clientHandler, cfg.advanced.Listeners, s.log)
 	if cfg.proxy.Certificate != nil {
 		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
@@ -164,6 +171,10 @@ func (s *service) Reload() error {
 	s.agentListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
 	s.clientListener.SetTCP(cfg.advanced.TCP)
 	s.agentListener.SetTCP(cfg.advanced.TCP)
+	s.clientListener.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
+	s.agentListener.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
+	s.clientLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
+	s.agentLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
 	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)

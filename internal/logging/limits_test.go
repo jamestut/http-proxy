@@ -766,8 +766,8 @@ func TestClientPrefix(t *testing.T) {
 		"unix-socket":                "invalid Prefix",
 		"example.com:80":             "invalid Prefix",
 	} {
-		if got := clientPrefix(client).String(); got != want {
-			t.Errorf("clientPrefix(%q) = %s, want %s", client, got, want)
+		if got := ClientPrefix(client).String(); got != want {
+			t.Errorf("ClientPrefix(%q) = %s, want %s", client, got, want)
 		}
 	}
 }

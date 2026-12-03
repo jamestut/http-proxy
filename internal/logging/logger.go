@@ -453,7 +453,7 @@ func (l *Logger) Access(r AccessRecord) {
 	}
 	var ev *Event
 	if r.Err != nil && errors.As(r.Err, &ev) && ev.Kind != kindNone {
-		key := accessKey{client: clientPrefix(r.Client), route: r.Route, kind: ev.Kind, status: r.Status, detail: ev.Detail}
+		key := accessKey{client: ClientPrefix(r.Client), route: r.Route, kind: ev.Kind, status: r.Status, detail: ev.Detail}
 		l.accessAgg.event(key, func() { l.writeAccess(r) })
 		return
 	}
