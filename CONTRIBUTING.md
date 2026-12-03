@@ -22,7 +22,7 @@ A binary from a plain `go build` reports the version `dev` and an unknown build 
 ./build.sh
 ```
 
-Add `--archive` to compress each binary with `xz`. This produces the `.xz` files that users download from the releases page. It needs the `xz` command.
+Add `--archive` to package each binary as a `.tar.xz` archive. This produces the `.tar.xz` files that users download from the releases page. It needs the `tar` and `xz` commands.
 
 The script builds without cgo, so the binaries do not depend on system libraries. It stamps each binary with the build time in UTC and a version:
 
@@ -35,9 +35,9 @@ The script builds without cgo, so the binaries do not depend on system libraries
 
 1. Check that the working tree is clean and that the checks below pass.
 2. Tag the commit, such as `git tag v0.1.2`, and push the tag.
-3. Remove `dist/`, so that no file from an earlier build is left. `xz` refuses to overwrite an existing `.xz` file, so the build stops if one is left, and an old file could be uploaded with the new ones.
+3. Remove `dist/`, so that no file from an earlier build is left. `xz` refuses to overwrite an existing `.tar.xz` file, so the build stops if one is left, and an old file could be uploaded with the new ones.
 4. On a clean tree at that commit, run `./build.sh --archive`. The version in the binaries is the tag only if the tree is clean.
-5. Create a release on GitHub for the tag, and upload the files `dist/*.xz` to it.
+5. Create a release on GitHub for the tag, and upload the files `dist/*.tar.xz` to it.
 
 ## Checks
 

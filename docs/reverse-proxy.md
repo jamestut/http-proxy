@@ -8,10 +8,10 @@ Clients send requests to the reverse proxy, which applies its routing rules. For
 
 ### 1. Download
 
-Download both programs from the [releases page](https://github.com/jamestut/http-proxy/releases), each for the platform that runs it. The asset names are `reverse-proxy-<os>-<arch>.xz` and `agent-<os>-<arch>.xz`, with the same `<os>-<arch>` names as in [Get started](../README.md#1-download). Unpack and prepare them in the same way:
+Download both programs from the [releases page](https://github.com/jamestut/http-proxy/releases), each for the platform that runs it. The asset names are `reverse-proxy-<os>-<arch>.tar.xz` and `agent-<os>-<arch>.tar.xz`, with the same `<os>-<arch>` names as in [Get started](../README.md#1-download). Unpack and prepare them in the same way:
 
 ```sh
-xz -d reverse-proxy-linux-x64.xz
+tar -xf reverse-proxy-linux-x64.tar.xz
 chmod +x reverse-proxy-linux-x64
 mv reverse-proxy-linux-x64 reverse-proxy
 ```

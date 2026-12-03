@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/zsh
 set -eu
 
 cd "$(dirname "$0")"
@@ -33,14 +33,33 @@ fi
 ldflags="-X http-proxy/internal/cli.version=${version} -X http-proxy/internal/cli.buildDate=${build_date}"
 mkdir -p dist
 
+cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || printf 1)
+
+pids=()
+
+archive_target() {
+  local name="$1"
+  local output="dist/$name"
+  COPYFILE_DISABLE=1 tar -C dist -cf "$output.tar" "$name"
+  rm -f "$output"
+  xz -8 -T1 "$output.tar"
+  printf 'built %s.tar.xz\n' "$output"
+}
+
 build() {
-  output="dist/$1-$3-$5"
+  local name="$1-$3-$5"
+  local output="dist/$name"
   CGO_ENABLED=0 GOOS="$3" GOARCH="$4" go build -ldflags "$ldflags" -o "$output" "$2"
-  if [ "$archive" -eq 1 ]; then
-    xz -8 -T0 "$output"
-    output="$output.xz"
+  if (( archive )); then
+    if (( ${#pids} >= cpus )); then
+      wait "${pids[1]}"
+      pids=("${pids[@]:1}")
+    fi
+    archive_target "$name" &
+    pids+=("$!")
+  else
+    printf 'built %s\n' "$output"
   fi
-  printf 'built %s\n' "$output"
 }
 
 for program in http-proxy reverse-proxy agent; do
@@ -52,4 +71,8 @@ for program in http-proxy reverse-proxy agent; do
   build "$program" "$source" darwin arm64 arm64
   build "$program" "$source" linux arm64 arm64
   build "$program" "$source" linux amd64 x64
+done
+
+for pid in "${pids[@]}"; do
+  wait "$pid"
 done

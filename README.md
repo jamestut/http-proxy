@@ -18,7 +18,7 @@ These steps set up `http-proxy` on macOS or Linux. The other two programs work t
 
 ### 1. Download
 
-Download `http-proxy-<os>-<arch>.xz` from the [releases page](https://github.com/jamestut/http-proxy/releases). The `<os>-<arch>` part is one of:
+Download `http-proxy-<os>-<arch>.tar.xz` from the [releases page](https://github.com/jamestut/http-proxy/releases). The `<os>-<arch>` part is one of:
 
 | Platform | Name |
 | --- | --- |
@@ -29,7 +29,7 @@ Download `http-proxy-<os>-<arch>.xz` from the [releases page](https://github.com
 Unpack the file, make it executable, and optionally give it a shorter name:
 
 ```sh
-xz -d http-proxy-linux-x64.xz
+tar -xf http-proxy-linux-x64.tar.xz
 chmod +x http-proxy-linux-x64
 mv http-proxy-linux-x64 http-proxy
 ```
