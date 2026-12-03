@@ -216,6 +216,9 @@ const (
 	// KindMaxPending is a connection that was closed because too many from its
 	// address have no accepted request. The detail is the limit.
 	KindMaxPending
+	// KindPendingRead is a connection that was closed for sending too much
+	// without an accepted request. The detail is the limit with its unit.
+	KindPendingRead
 )
 
 // text is what a summary says about events of a kind. The detail is empty in
@@ -262,6 +265,11 @@ func (k Kind) text(detail string) string {
 			return "closed: over advanced.listeners.max_pending_per_address"
 		}
 		return "closed: over the limit of " + detail + " pending connections from one address (advanced.listeners.max_pending_per_address)"
+	case KindPendingRead:
+		if detail == "" {
+			return "closed: sent too much without an accepted request"
+		}
+		return "closed: sent more than " + detail + " without an accepted request"
 	}
 	return ""
 }

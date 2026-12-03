@@ -46,6 +46,13 @@ type trackedListener struct {
 	counter *connCounter
 	// onRefused runs when a connection is closed for being over a limit.
 	onRefused func(net.Conn, *logging.Event)
+	// pendingReadLimit is how many bytes may be read from a connection that
+	// has made no accepted request. Zero means no limit. It does not change
+	// once the listener serves.
+	pendingReadLimit int
+	// onPendingReadLimit runs when a connection is closed for being over
+	// pendingReadLimit.
+	onPendingReadLimit func(*trackedConn, int)
 	// beforeAuthTimeout runs first in the auth timer's callback. Tests use
 	// it to make the timer race with acceptance and closing.
 	beforeAuthTimeout func(*trackedConn)
@@ -161,6 +168,9 @@ type trackedConn struct {
 	// nil if there is no such limit, and stopped once the connection is
 	// accepted.
 	authTimer atomic.Pointer[time.Timer]
+	// pendingRead counts the bytes read while the connection was pending, if
+	// they are limited.
+	pendingRead atomic.Int64
 	// state is connPending until the connection is accepted or closed, and
 	// then never changes. The auth timer closes the connection only if it is
 	// the one that moves it from connPending to connClosed.
@@ -200,7 +210,38 @@ func (c *trackedConn) stopAuthTimer() {
 	}
 }
 
+// errPendingReadLimit is the error of the read that took a pending connection
+// over its limit.
+var errPendingReadLimit = errors.New("too much data without an accepted request")
+
+// Read reads from the connection, and closes it if it is pending and has sent
+// more than the limit. The data of the read that goes over is dropped, so the
+// server never holds more than the limit for such a connection.
 func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.readPreface(p)
+	if n > 0 && c.readLimited() {
+		limit := c.owner.pendingReadLimit
+		// leavePending fails if the connection was accepted or closed since.
+		if c.pendingRead.Add(int64(n)) > int64(limit) && c.leavePending(connClosed) {
+			if c.owner.onPendingReadLimit != nil {
+				c.owner.onPendingReadLimit(c, limit)
+			}
+			_ = c.Close()
+			return 0, errPendingReadLimit
+		}
+	}
+	return n, err
+}
+
+// readLimited reports whether what is read from the connection now counts
+// against a limit.
+func (c *trackedConn) readLimited() bool {
+	return c.owner != nil && c.owner.pendingReadLimit > 0 && c.state.Load() == connPending
+}
+
+// readPreface reads from the connection, with the time limit for the HTTP/2
+// preface while that is still to come.
+func (c *trackedConn) readPreface(p []byte) (int, error) {
 	if c.prefaceTimeout == 0 || c.prefaceDone.Load() {
 		return c.Conn.Read(p)
 	}
@@ -270,6 +311,10 @@ func (c *trackedConn) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (c *trackedConn) WriteTo(w io.Writer) (int64, error) {
+	// A limited connection is copied through Read, which counts the bytes.
+	if c.readLimited() {
+		return io.Copy(w, struct{ io.Reader }{c})
+	}
 	if wt, ok := c.Conn.(io.WriterTo); ok {
 		return wt.WriteTo(w)
 	}

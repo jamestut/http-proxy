@@ -87,7 +87,7 @@ func newService(path string) (_ *service, err error) {
 	if cfg.certificate != nil {
 		agentScheme = "HTTPS"
 	}
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.agentListen, s.log)
+	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners), PendingReadLimit: reverse.AgentPendingReadLimit}, cfg.agentListen, s.log)
 	if err != nil {
 		return nil, err
 	}

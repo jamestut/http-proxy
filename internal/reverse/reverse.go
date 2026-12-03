@@ -884,27 +884,38 @@ func linkTransport(conf *http.HTTP2Config) (*http2.Transport, error) {
 	return tr, nil
 }
 
-// TuneAgentServer sets the HTTP/2 receive windows of the server that agents
-// connect to, which must be the server of Server.Handler.
+// AgentPendingReadLimit is how many bytes the listener for agents reads from a
+// connection before its agent has logged in, see listen.Options. An agent sends
+// only the start of an HTTP/2 connection and the headers of its registration,
+// which are at most peerhttp.MaxHeaderBytes, until it has the reply.
+const AgentPendingReadLimit = 128 << 10
+
+// TuneAgentServer sets the HTTP/2 receive windows and stream limit of the
+// server that agents connect to, which must be the server of Server.Handler.
 //
 // An agent's registration is one HTTP/2 request whose body carries every
 // frame from the agent to the reverse proxy and whose reply carries every frame
 // back. This outer stream must not throttle the inner link: with net/http's
 // default window of 1 MiB per connection, the traffic of all tunnels together
 // could not exceed one window per round trip. So the windows of the outer
-// stream and connection are as large as HTTP/2 allows. This is safe, because
-// the inner link reads the outer stream continuously, so the outer buffers stay
-// nearly empty, and the inner windows, which agent_link.tunnel_buffer and
-// max_tunnels set, bound how much data waits in memory for a tunnel that does
-// not read. A client that is not an agent is rejected at once and its
-// connection closed, so the windows give it no room to park data. The path for
-// bad credentials takes s.replace, which Remove and Revalidate also hold, so
-// contention there can widen the window in which an unauthenticated stream
-// pushes data before it is rejected.
+// stream and connection are as large as HTTP/2 allows. This is safe for an
+// agent, because the inner link reads the outer stream continuously, so the
+// outer buffers stay nearly empty, and the inner windows, which
+// agent_link.tunnel_buffer and max_tunnels set, bound how much data waits in
+// memory for a tunnel that does not read.
+//
+// The windows also apply to a peer that has not logged in, and rejecting its
+// request does not keep it from filling them: it can leave the reply unread,
+// and net/http answers some requests without calling the handler. So the
+// listener of this server must limit what it reads from such a connection to
+// AgentPendingReadLimit. A connection carries one registration, so it is
+// allowed one stream at a time, which also limits what the headers of many
+// requests can take up.
 func TuneAgentServer(srv *http.Server) {
 	if srv.HTTP2 == nil {
 		srv.HTTP2 = &http.HTTP2Config{}
 	}
+	srv.HTTP2.MaxConcurrentStreams = 1
 	srv.HTTP2.MaxReceiveBufferPerStream = maxWindow
 	srv.HTTP2.MaxReceiveBufferPerConnection = maxWindow
 }

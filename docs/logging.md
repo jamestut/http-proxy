@@ -118,6 +118,7 @@ These failures are aggregated. A request that passed authentication is never agg
 - `too many failed logins`, the `429` of a [refused login](advanced.md#failed-logins).
 - `closed: no accepted request within <time>`, for a connection that did not make an accepted request within `auth_timeout`.
 - `closed: over the limit of <number> open connections (advanced.listeners.max_connections)` and `closed: over the limit of <number> pending connections from one address (advanced.listeners.max_pending_per_address)`, for a connection over a [connection limit](advanced.md#connection-limits).
+- `closed: sent more than 128 KiB without an accepted request`, for a connection to the agent listener that sent too much before authenticating.
 - The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, and `timeout waiting for SETTINGS frames`.
 - `HTTP/2 POST required`, the `505` of the agent listener.
 
