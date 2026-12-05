@@ -32,7 +32,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 fi
 
-ldflags="-X http-proxy/internal/cli.version=${version} -X http-proxy/internal/cli.buildDate=${build_date}"
+ldflags="-s -w -X http-proxy/internal/cli.version=${version} -X http-proxy/internal/cli.buildDate=${build_date}"
 mkdir -p dist
 
 cpus=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || printf 1)
