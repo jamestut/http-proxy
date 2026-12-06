@@ -124,7 +124,6 @@ Options:
   -c, --config <path>  JSON configuration file (comments allowed)
 
 Signals:
-  SIGHUP               Reload the configuration
   SIGINT, SIGTERM      Stop
 `, p.Name, p.Description, p.RunSummary)
 }
@@ -178,28 +177,19 @@ func (p Program) run(path string) error {
 	go instance.Serve(func() error { return reload("reload command") })
 
 	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(signals)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- service.Serve(ctx) }()
 	var serveErr error
-loop:
-	for {
-		select {
-		case serveErr = <-done:
-			break loop
-		case sig := <-signals:
-			if sig == syscall.SIGHUP {
-				go reload("SIGHUP")
-				continue
-			}
-			logger.Infof("received %s; shutting down", signalName(sig))
-			cancel()
-			serveErr = <-done
-			break loop
-		}
+	select {
+	case serveErr = <-done:
+	case sig := <-signals:
+		logger.Infof("received %s; shutting down", signalName(sig))
+		cancel()
+		serveErr = <-done
 	}
 	if serveErr != nil && logger.MainIsFile() {
 		// Exec prints the error on stderr, which nobody may be reading.
@@ -214,8 +204,6 @@ func signalName(sig os.Signal) string {
 		return "SIGINT"
 	case syscall.SIGTERM:
 		return "SIGTERM"
-	case syscall.SIGHUP:
-		return "SIGHUP"
 	default:
 		return sig.String()
 	}

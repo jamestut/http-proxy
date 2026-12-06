@@ -139,17 +139,6 @@ func TestRunReloadAndSignals(t *testing.T) {
 	}
 	service.fail.Store(false)
 
-	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for service.reloads.Load() != 3 {
-		if time.Now().After(deadline) {
-			t.Fatalf("SIGHUP did not reload: %d reloads", service.reloads.Load())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +162,6 @@ func TestRunReloadAndSignals(t *testing.T) {
 	for _, want := range []string{
 		" [info] configuration reloaded (reload command)\n",
 		" [error] configuration reload failed (reload command): config /x: proxy: is required\n",
-		" [info] configuration reloaded (SIGHUP)\n",
 		" [info] received SIGTERM; shutting down\n",
 	} {
 		if !strings.Contains(string(data), want) {

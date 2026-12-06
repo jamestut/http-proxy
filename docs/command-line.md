@@ -1,6 +1,6 @@
 # Command line
 
-All three programs use the same commands, options, exit codes, and signals.
+All three programs use the same commands, options, and exit codes.
 
 ## Commands
 
@@ -26,13 +26,6 @@ All three programs use the same commands, options, exit codes, and signals.
 | `2` | Invalid usage, such as a missing `--config`, an unknown command, or an unexpected argument. |
 
 An `agent` that another agent replaces, or that the reverse proxy no longer has an upstream for, exits with `0`. See [Agent connections](reverse-proxy.md#agent-connections).
-
-## Signals
-
-| Signal | Effect |
-| --- | --- |
-| `SIGINT`, `SIGTERM` | Stop the program. Ctrl+C sends `SIGINT`. The program logs `received SIGTERM; shutting down` and exits. See [Shutdown](logging.md#shutdown) for what it does with open connections. |
-| `SIGHUP` | Reload the configuration. A failed reload is logged and the program keeps running. |
 
 ## One instance per configuration file
 

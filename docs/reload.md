@@ -10,7 +10,7 @@ Edit the configuration file, then run `reload` with the same file that you start
 ./http-proxy reload -c config.json
 ```
 
-The command prints `configuration reloaded` when the program applied the new configuration. Sending `SIGHUP` to the program does the same, but the `reload` command also tells you if the reload failed. `reverse-proxy` and `agent` reload the same way. Under a service manager, see [Run under a service manager](reverse-proxy.md#run-under-a-service-manager). The [command line](command-line.md#control-socket) page explains how `reload` finds the running program.
+The command prints `configuration reloaded` when the program applied the new configuration. `reverse-proxy` and `agent` reload the same way. Under a service manager, see [Run under a service manager](reverse-proxy.md#run-under-a-service-manager). The [command line](command-line.md#control-socket) page explains how `reload` finds the running program.
 
 The program logs each reload at the `info` level, and each failed reload at the `error` level.
 

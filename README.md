@@ -77,7 +77,7 @@ Client credentials are not encrypted on a plain HTTP listener. [Serve clients ov
 - [Advanced settings](docs/advanced.md): time limits, connection limits, buffer sizes, and TCP settings, and what they protect against.
 - [Logging](docs/logging.md): log levels, the access log, and log rotation.
 - [Reload](docs/reload.md): change the configuration of a running program.
-- [Command line](docs/command-line.md): commands, exit codes, signals, and the control socket.
+- [Command line](docs/command-line.md): commands, exit codes, and the control socket.
 - [Contributing](CONTRIBUTING.md): build from source, run the checks, and make a release.
 
 The three files in [`examples/`](examples) list every key that each program accepts.
