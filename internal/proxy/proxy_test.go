@@ -149,7 +149,7 @@ func TestUpstreamHTTP1ConnectAuthenticationAndFailure(t *testing.T) {
 	defer up.Close()
 	u, _ := url.Parse(up.URL)
 	name := "proxy"
-	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass:word"}}}, policy: policy{defaults: rawDefaults{Domain: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass:word"}}}, policy: policy{defaults: rawDefaults{Domain: UpstreamRoute(name)}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current, nil).(*proxyHandler)
@@ -171,7 +171,7 @@ func TestUpstreamHTTP1ConnectAuthenticationAndFailure(t *testing.T) {
 	failure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "refused", 403) }))
 	defer failure.Close()
 	badURL, _ := url.Parse(failure.URL)
-	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: badURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: badURL}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	if c, err := p.dialTarget(ctx, bad, "127.0.0.1:1", nil); err == nil {
 		c.Close()
 		t.Fatal("upstream failure unexpectedly succeeded")
@@ -201,7 +201,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(up.Certificate())
 	name := "proxy"
-	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current, nil).(*proxyHandler)
@@ -233,7 +233,7 @@ func TestUpstreamH2MultiplexAndSnapshotTrust(t *testing.T) {
 	if connections.Load() != 1 || streams.Load() != 2 {
 		t.Fatalf("connections=%d streams=%d", connections.Load(), streams.Load())
 	}
-	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: x509.NewCertPool()}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	bad := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: x509.NewCertPool()}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	current.Store(bad)
 	conn, err := p.dialTarget(ctx, bad, "127.0.0.1:1234", nil)
 	if err == nil {
@@ -276,7 +276,7 @@ func TestUpstreamVerifiesCertificate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			u, _ := url.Parse(tc.url)
 			name := "proxy"
-			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "user", Password: "secret"}, Roots: tc.roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "user", Password: "secret"}, Roots: tc.roots}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 			var current atomic.Pointer[Config]
 			current.Store(cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -442,7 +442,7 @@ func TestUpstreamHTTPSFallbackAndSuccess2xx(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(up.Certificate())
 	name := "proxy"
-	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: u, Roots: roots}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current, nil).(*proxyHandler)
@@ -539,7 +539,7 @@ func TestStalledUpstreamDoesNotBlockNewSnapshot(t *testing.T) {
 	}()
 	name := "proxy"
 	slowURL, _ := url.Parse("https://" + stalled.Addr().String())
-	old := &Config{Upstreams: map[string]*Upstream{name: {URL: slowURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	old := &Config{Upstreams: map[string]*Upstream{name: {URL: slowURL}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	var current atomic.Pointer[Config]
 	current.Store(old)
 	p := NewProxyHandler(&current, nil).(*proxyHandler)
@@ -563,7 +563,7 @@ func TestStalledUpstreamDoesNotBlockNewSnapshot(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "test", 403) }))
 	defer up.Close()
 	fastURL, _ := url.Parse(up.URL)
-	newConfig := &Config{Upstreams: map[string]*Upstream{name: {URL: fastURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+	newConfig := &Config{Upstreams: map[string]*Upstream{name: {URL: fastURL}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	current.Store(newConfig)
 	fastDone := make(chan error, 1)
 	go func() {
@@ -649,7 +649,7 @@ func TestUpstreamH2CMultiplexAuthAndReload(t *testing.T) {
 	name := "proxy"
 	cfg := &Config{
 		Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass1"}, H2C: true}},
-		policy:    policy{defaults: rawDefaults{IP: &name}},
+		policy:    policy{defaults: rawDefaults{IP: UpstreamRoute(name)}},
 	}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
@@ -706,7 +706,7 @@ func TestUpstreamH2CMultiplexAuthAndReload(t *testing.T) {
 	expectedAuth.Store("Basic " + base64.StdEncoding.EncodeToString([]byte("proxy:pass2")))
 	reloaded := &Config{
 		Upstreams: map[string]*Upstream{name: {URL: u, Auth: &Credential{Username: "proxy", Password: "pass2"}, H2C: true}},
-		policy:    policy{defaults: rawDefaults{IP: &name}},
+		policy:    policy{defaults: rawDefaults{IP: UpstreamRoute(name)}},
 	}
 	current.Store(reloaded)
 	c2, err := p.dialTarget(ctx, reloaded, echoAddr, nil)
@@ -751,7 +751,7 @@ func TestUpstreamHTTPWithoutH2CUsesHTTP1(t *testing.T) {
 	name := "proxy"
 	cfg := &Config{
 		Upstreams: map[string]*Upstream{name: {URL: u, H2C: false}},
-		policy:    policy{defaults: rawDefaults{IP: &name}},
+		policy:    policy{defaults: rawDefaults{IP: UpstreamRoute(name)}},
 	}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)

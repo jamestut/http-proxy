@@ -10,13 +10,13 @@ import (
 
 type ipRule struct {
 	prefix netip.Prefix
-	route  *string
+	route  Route
 }
 
 type domainRule struct {
 	suffix   string
 	wildcard bool
-	route    *string
+	route    Route
 }
 
 type policy struct {
@@ -27,18 +27,17 @@ type policy struct {
 
 func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error) {
 	p := policy{defaults: raw.Defaults}
-	check := func(field string, route *string) error {
-		if route == nil {
-			return nil
-		}
-		if _, ok := upstreams[*route]; !ok {
-			return fmt.Errorf("%s: unknown upstream %q", field, *route)
+	check := func(field string, route Route) error {
+		if name, ok := route.Upstream(); ok {
+			if _, ok := upstreams[name]; !ok {
+				return fmt.Errorf("%s: unknown upstream %q", field, name)
+			}
 		}
 		return nil
 	}
 	for _, d := range []struct {
 		field string
-		route *string
+		route Route
 	}{
 		{"proxy.defaults.ip", raw.Defaults.IP},
 		{"proxy.defaults.domain", raw.Defaults.Domain},
@@ -49,7 +48,7 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 		}
 	}
 	prefixes := make(map[netip.Prefix]string)
-	routes := make(map[netip.Prefix]*string)
+	routes := make(map[netip.Prefix]Route)
 	for input, route := range raw.IP {
 		field := configfile.Key("proxy.ip", input)
 		if err := check(field, route); err != nil {
@@ -61,7 +60,7 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 		}
 		prefix = prefix.Masked()
 		if other, ok := prefixes[prefix]; ok {
-			if !sameRoute(routes[prefix], route) {
+			if routes[prefix] != route {
 				return policy{}, fmt.Errorf("%s: conflicts with rule %q for the same prefix %s", field, other, prefix)
 			}
 			continue
@@ -71,7 +70,7 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 		p.ips = append(p.ips, ipRule{prefix, route})
 	}
 	patterns := make(map[string]string)
-	domainRoutes := make(map[string]*string)
+	domainRoutes := make(map[string]Route)
 	for input, route := range raw.Domain {
 		field := configfile.Key("proxy.domain", input)
 		if err := check(field, route); err != nil {
@@ -87,7 +86,7 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 			return policy{}, fmt.Errorf("%s: must be a domain name or *.domain pattern: %w", field, err)
 		}
 		if other, ok := patterns[pattern]; ok {
-			if !sameRoute(domainRoutes[pattern], route) {
+			if domainRoutes[pattern] != route {
 				return policy{}, fmt.Errorf("%s: conflicts with rule %q for the same name %s", field, other, pattern)
 			}
 			continue
@@ -99,11 +98,7 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 	return p, nil
 }
 
-func sameRoute(a, b *string) bool {
-	return a == nil && b == nil || a != nil && b != nil && *a == *b
-}
-
-func (cfg *Config) RouteIP(addr netip.Addr) *string {
+func (cfg *Config) RouteIP(addr netip.Addr) Route {
 	addr = addr.Unmap()
 	best := -1
 	route := cfg.policy.defaults.IP
@@ -116,7 +111,7 @@ func (cfg *Config) RouteIP(addr netip.Addr) *string {
 	return route
 }
 
-func (cfg *Config) RouteDomain(host string) *string {
+func (cfg *Config) RouteDomain(host string) Route {
 	host = canonicalDomain(host)
 	route := cfg.policy.defaults.Domain
 	if !strings.Contains(host, ".") {

@@ -62,7 +62,7 @@ func TestAccessLogHasNothingAnH2UpstreamSent(t *testing.T) {
 					t.Fatal(err)
 				}
 				name := "up"
-				cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL, H2C: true}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+				cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL, H2C: true}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 				log, out := accessLogger(t, true)
 				server := loggedProxy(t, cfg, log)
 				request := "GET http://192.0.2.1/ HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n"

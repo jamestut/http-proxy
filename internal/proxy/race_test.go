@@ -459,7 +459,7 @@ func TestRaceConnectTimeoutIsTheTotalForAProxyRoutedAddress(t *testing.T) {
 		cfg := &Config{
 			Upstreams:      map[string]*Upstream{name: {URL: u}},
 			ConnectTimeout: limit,
-			policy:         policy{ips: []ipRule{{prefix: netip.MustParsePrefix("10.0.0.0/8"), route: &name}}},
+			policy:         policy{ips: []ipRule{{prefix: netip.MustParsePrefix("10.0.0.0/8"), route: UpstreamRoute(name)}}},
 		}
 		f := newRaceFixtureConfig(t, cfg, []string{"192.0.2.1", "10.0.0.1"}, map[string]string{"192.0.2.1:80": "slow refused", "192.0.2.50:3128": "silent"})
 		check(t, f)

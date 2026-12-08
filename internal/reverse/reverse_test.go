@@ -24,6 +24,7 @@ import (
 
 	"http-proxy/internal/deadline"
 	"http-proxy/internal/logging/logtest"
+	"http-proxy/internal/proxy"
 )
 
 func TestRegistrationStreamsReplacementAndRemoval(t *testing.T) {
@@ -858,5 +859,51 @@ func TestInvalidAddressSchemeRejected(t *testing.T) {
 		if connected || stopped || err == nil || err.Error() != wantErr {
 			t.Errorf("runOnce(%q) = (%v, %v, %v), want (false, false, %q)", address, connected, stopped, err, wantErr)
 		}
+	}
+}
+
+func TestDialReportsABlockedDestinationOnlyFor403(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		blocked bool
+		text    string
+	}{
+		{http.StatusForbidden, true, `reverse agent "agent": blocked by routing rule`},
+		{http.StatusBadGateway, false, "reverse CONNECT: 502 Bad Gateway"},
+		{http.StatusUnauthorized, false, "reverse CONNECT: 401 Unauthorized"},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
+			defer s.Close()
+			address := startH2CServer(t, s.Handler())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go Run(ctx, func() ClientOptions {
+				return ClientOptions{
+					Address:    address,
+					Username:   "agent",
+					Password:   "secret",
+					RetryDelay: 10 * time.Millisecond,
+					// waitConnected probes with example.com:80.
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Host == "example.com:80" {
+							echoConnectHandler(t).ServeHTTP(w, r)
+							return
+						}
+						w.WriteHeader(tc.status)
+					}),
+				}
+			})
+			waitConnected(t, s)
+			dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer dialCancel()
+			_, err := s.Dial(dialCtx, "agent", "refused.example:80")
+			if err == nil || err.Error() != tc.text {
+				t.Fatalf("err = %v, want %q", err, tc.text)
+			}
+			if got := errors.Is(err, proxy.ErrBlocked); got != tc.blocked {
+				t.Fatalf("errors.Is(err, proxy.ErrBlocked) = %v, want %v", got, tc.blocked)
+			}
+		})
 	}
 }

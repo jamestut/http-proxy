@@ -107,9 +107,9 @@ type TLSSettings struct {
 }
 
 type rawDefaults struct {
-	IP                *string `json:"ip"`
-	Domain            *string `json:"domain"`
-	UnqualifiedDomain *string `json:"unqualified_domain"`
+	IP                Route `json:"ip"`
+	Domain            Route `json:"domain"`
+	UnqualifiedDomain Route `json:"unqualified_domain"`
 }
 
 // Settings is the "proxy" object of the configuration file as written, before
@@ -121,8 +121,8 @@ type Settings struct {
 	LoopDetection *bool                   `json:"loop_detection"`
 	Upstreams     map[string]*rawUpstream `json:"upstreams"`
 	Defaults      rawDefaults             `json:"defaults"`
-	IP            map[string]*string      `json:"ip"`
-	Domain        map[string]*string      `json:"domain"`
+	IP            map[string]Route        `json:"ip"`
+	Domain        map[string]Route        `json:"domain"`
 }
 
 // ParseConfig parses the "proxy" object of the configuration file at path.

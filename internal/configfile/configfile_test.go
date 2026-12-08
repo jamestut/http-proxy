@@ -2,6 +2,7 @@ package configfile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -114,6 +115,58 @@ func TestDecodeSecondsType(t *testing.T) {
 		if err := Decode([]byte(tc.data), "", &s); err == nil || err.Error() != tc.want {
 			t.Errorf("%s: error = %v, want %q", tc.data, err, tc.want)
 		}
+	}
+}
+
+// flag decodes itself: only "on" and "off" are valid.
+type flag bool
+
+func (f *flag) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case `"on"`:
+		*f = true
+	case `"off"`, `null`:
+		*f = false
+	default:
+		return errors.New("must be on or off")
+	}
+	return nil
+}
+
+func TestDecodeLocatesTheErrorOfATypeThatDecodesItself(t *testing.T) {
+	type root struct {
+		Mode  flag            `json:"mode"`
+		Named map[string]flag `json:"named"`
+		Items []*flag         `json:"items"`
+	}
+	for _, tc := range []struct{ data, want string }{
+		{`{"mode":true}`, "proxy.mode: must be on or off"},
+		{`{"mode":"on","named":{"a":"off","my office":1}}`, `proxy.named["my office"]: must be on or off`},
+		{`{"items":["on",{}]}`, "proxy.items[1]: must be on or off"},
+		{`{"mode":"on","named":{"a":null},"items":[null,"off"],"extra":1}`, `proxy: unknown field "extra"`},
+	} {
+		var r root
+		if err := Decode([]byte(tc.data), "proxy", &r); err == nil || err.Error() != tc.want {
+			t.Errorf("%s: error = %v, want %q", tc.data, err, tc.want)
+		}
+	}
+	var r root
+	if err := Decode([]byte(`{"mode":"on","named":{"a":"off","b":null},"items":["on"]}`), "proxy", &r); err != nil || !bool(r.Mode) || !bool(*r.Items[0]) {
+		t.Fatalf("valid values: %+v, %v", r, err)
+	}
+}
+
+func TestDecodeSkipsInterfaceTypesThatEmbedUnmarshaler(t *testing.T) {
+	type root struct {
+		Any  json.Unmarshaler `json:"any"`
+		Mode flag             `json:"mode"`
+	}
+	var r root
+	// The interface holds no value, so decoding into it fails, and the error
+	// must be that of decoding, not a panic while locating it.
+	err := Decode([]byte(`{"any":1,"mode":true}`), "proxy", &r)
+	if err == nil {
+		t.Fatal("decoded into a nil interface")
 	}
 }
 

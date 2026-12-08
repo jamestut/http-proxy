@@ -52,7 +52,7 @@ If the program stops with an error while the main log is a file, the error is al
 
 ## Access log
 
-The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), logins refused after too many [failed logins](advanced.md#failed-logins) (`429`), connections closed for not authenticating within `auth_timeout`, connections closed for being over a [connection limit](advanced.md#connection-limits), and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), requests refused by a [routing rule](routing.md#blocked-destinations) (`403`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), logins refused after too many [failed logins](advanced.md#failed-logins) (`429`), connections closed for not authenticating within `auth_timeout`, connections closed for being over a [connection limit](advanced.md#connection-limits), and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
@@ -71,7 +71,7 @@ The fields are:
 - The response status.
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
-- `route=`, which is `(direct)`, `(agent)` (on the `reverse-proxy` agent listener), `(undef)` (when no route was selected), or the name of the upstream.
+- `route=`, which is `(direct)`, `(blocked)` (a routing rule blocks the destination), `(agent)` (on the `reverse-proxy` agent listener), `(undef)` (when no route was selected), or the name of the upstream.
 - `error=`, only if the request or connection failed. It names the reason. The reasons of a rejected login are:
   - `no credentials`, when the request has no header with the `Basic` scheme.
   - `invalid credentials`, when that header is not valid Basic credentials.

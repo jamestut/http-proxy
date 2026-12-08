@@ -12,11 +12,12 @@ Routing decides, for each request, whether the program connects to the destinati
 | `defaults.domain` | Domain names with no matching rule. |
 | `defaults.unqualified_domain` | Names without a dot, such as `localhost`, with no matching rule. |
 
-Each value is an upstream name or `null`.
+Each value is an upstream name, `null`, or `false`.
 
 - For an IP address, `null` means connect directly.
 - For a domain name, `null` means resolve the name locally, then route the resulting addresses by the IP rules.
 - A domain routed to an upstream is passed to it without local resolution.
+- `false` blocks the destination. See [Blocked destinations](#blocked-destinations).
 
 `example.com` matches only that name. `*.example.com` matches its subdomains, however deep, but not `example.com`. If several patterns match a name, an exact name wins over a pattern, and a longer pattern wins over a shorter one. Matching ignores case and a trailing dot.
 
@@ -26,9 +27,19 @@ The program looks at the host in the request, which is a CONNECT target or the h
 
 1. If the host is an IP address, the `ip` rules choose the route, and `defaults.ip` applies when no rule matches. An IPv4 address written in IPv6 form, such as `::ffff:10.0.0.1`, is treated as the IPv4 address.
 2. Otherwise the host is a name. The `domain` rules choose the route. When no rule matches, `defaults.unqualified_domain` applies to a name without a dot, such as `localhost`, and `defaults.domain` applies to any other name. `defaults.unqualified_domain` does not fall back to `defaults.domain`: if it is `null`, the name is resolved locally.
-3. If the route of a name is `null`, the program resolves the name itself and routes each address by the `ip` rules. The addresses are tried in the resolver's order, alternating between IPv6 and IPv4. Addresses that are routed directly are tried together, a few at a time, and the first connection wins. If an address is routed to an upstream and that fails, the request fails, and it never falls back to a direct connection. See [Names with several addresses](advanced.md#names-with-several-addresses). A request has one time limit for reaching its destination by any route, which covers all of these attempts. See [Reaching a destination](advanced.md#reaching-a-destination).
+3. If the route of a name is `null`, the program resolves the name itself and routes each address by the `ip` rules. The addresses are tried in the resolver's order, alternating between IPv6 and IPv4. Addresses that are routed directly are tried together, a few at a time, and the first connection wins. If an address is routed to an upstream and that fails, the request fails, and it never falls back to a direct connection. An address that is blocked ends the attempts in the same way, and the addresses after it are never tried. See [Blocked destinations](#blocked-destinations) and [Names with several addresses](advanced.md#names-with-several-addresses). A request has one time limit for reaching its destination by any route, which covers all of these attempts. See [Reaching a destination](advanced.md#reaching-a-destination).
 
 The Linux release binaries use Go's own DNS resolver instead of the system resolver, because [`build.sh`](../build.sh) builds them without cgo. It can behave differently from the system resolver on some networks. This matters on Linux for every name with a `null` route, because the program resolves those names itself. When traffic goes through an agent, the agent routes it with its own rules, so the agent resolves the names that its own rules route locally.
+
+## Blocked destinations
+
+A rule with the value `false` blocks the destination. The program refuses a blocked request before it looks anything up or connects. The client gets a `403` response with the body `blocked by routing rule`, and the [access log](logging.md#access-log) has `route=(blocked)` and `error="blocked by routing rule"`. This holds for a CONNECT and for a plain HTTP request.
+
+A block is matched like any other value, so the most specific rule wins. A rule with a longer prefix or a more specific domain and another value is an exception to the block. To allow only what the rules name, set all three `defaults` to `false`.
+
+When a name has a `null` route and one of its addresses is blocked, the request fails when the attempts reach that address. If that address is the first one tried, the client gets `403`. If direct attempts before it failed, the client gets `502`, and the access log has `route=(blocked)` and the error of the first attempt followed by the block, such as `dial 192.0.2.1:443: refused (then blocked by routing rule)`.
+
+When the traffic goes through an agent, the agent applies its own rules. If they block the destination, the reverse proxy answers its client with `403`, and its access log has the agent name as the route and `error="reverse agent \"remote\": blocked by routing rule"`. Any other failure of an agent is a `502`, and so is a block by the agent that follows failed direct attempts of the reverse proxy.
 
 ## Destination rules
 
@@ -60,9 +71,9 @@ In `http-proxy` and `agent`, `proxy.upstreams` names the proxies that traffic ca
 
 The upstream must support CONNECT, because the program uses it for every request, including plain HTTP requests. If the upstream fails, the request fails with `502`. It never falls back to a direct connection.
 
-A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`. Upstream names are 1 to 127 characters and may contain only lowercase ASCII letters, digits, and hyphens.
+A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`. Any other value than a name, `null`, or `false`, such as `true` or a number, is rejected with `must be an upstream name, null, or false`. Upstream names are 1 to 127 characters and may contain only lowercase ASCII letters, digits, and hyphens.
 
-In `reverse-proxy`, an upstream is an agent. It has only `auth`, which identifies the agent. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent.
+In `reverse-proxy`, an upstream is an agent. It has only `auth`, which identifies the agent. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent. If the rules of the agent block the destination, the client gets a `403`. See [Blocked destinations](#blocked-destinations).
 
 ## Worked examples
 
@@ -97,6 +108,35 @@ Split by domain. The names of two networks go to their own upstreams, with one e
     "*.office.example.com": "office",
     "*.lab.example.com": "lab",
     "www.lab.example.com": null
+  }
+}
+```
+
+Block a range, except one part of it. The destinations in `10.0.0.0/8` are refused, but `10.1.0.0/16` connects directly:
+
+```json
+"proxy": {
+  "ip": {
+    "10.0.0.0/8": false,
+    "10.1.0.0/16": null
+  }
+}
+```
+
+Allow only the names of one domain, through an upstream. Every other destination is blocked:
+
+```json
+"proxy": {
+  "upstreams": {
+    "office": {"host": "http://proxy.example.net:3128"}
+  },
+  "defaults": {
+    "ip": false,
+    "domain": false,
+    "unqualified_domain": false
+  },
+  "domain": {
+    "*.example.com": "office"
   }
 }
 ```

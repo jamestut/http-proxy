@@ -64,7 +64,7 @@ Send a request through the proxy, using your own username and password:
 curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-password -I https://example.com/
 ```
 
-Point other clients at the same address and credentials. A `407` response means the client credentials are wrong or missing. A `502` response means the proxy could not connect to the destination or the upstream. The reason is in the `error=` field of the request's line in the [access log](docs/logging.md#access-log), which is off by default. Set `log.access.enabled` to `true` to write it. See [Logging](docs/logging.md).
+Point other clients at the same address and credentials. A `407` response means the client credentials are wrong or missing. A `403` response means a [routing rule](docs/routing.md#blocked-destinations) blocks the destination. A `502` response means the proxy could not connect to the destination or the upstream. The reason is in the `error=` field of the request's line in the [access log](docs/logging.md#access-log), which is off by default. Set `log.access.enabled` to `true` to write it. See [Logging](docs/logging.md).
 
 Client credentials are not encrypted on a plain HTTP listener. [Serve clients over HTTPS](docs/tls.md#serving-clients-over-https) if they connect over an untrusted network.
 

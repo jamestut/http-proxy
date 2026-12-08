@@ -261,18 +261,25 @@ func (i *requestInfo) reject(w http.ResponseWriter, message string, status int) 
 	i.sent += listen.WriteError(w, message, status)
 }
 
-// setRoute records where the request was sent: "(direct)" or an upstream name.
-func (i *requestInfo) setRoute(route *string) {
+// rejectDial answers a request whose destination could not be reached: with
+// 403 if a routing rule blocks the destination, and 502 for any other reason.
+func (i *requestInfo) rejectDial(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrBlocked) {
+		i.reject(w, ErrBlocked.Error(), http.StatusForbidden)
+		return
+	}
+	i.reject(w, "proxy connection failed", http.StatusBadGateway)
+}
+
+// setRoute records where the request was sent: "(direct)", "(blocked)", or an
+// upstream name.
+func (i *requestInfo) setRoute(route Route) {
 	if i == nil {
 		return
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if route == nil {
-		i.route = "(direct)"
-	} else {
-		i.route = *route
-	}
+	i.route = route.String()
 }
 
 // note records why the request failed in the access log, keeping the first
@@ -496,8 +503,9 @@ func (p *proxyHandler) serveHTTP(w http.ResponseWriter, r *http.Request, cfg *Co
 	}
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
-		info.note(roundTripError(err, dialFailure.Load(), bodyFailure.Load(), conn.Load()))
-		info.reject(w, "proxy connection failed", http.StatusBadGateway)
+		err = roundTripError(err, dialFailure.Load(), bodyFailure.Load(), conn.Load())
+		info.note(err)
+		info.rejectDial(w, err)
 		return
 	}
 	defer resp.Body.Close()
@@ -566,7 +574,7 @@ func (p *proxyHandler) serveConnect(w http.ResponseWriter, r *http.Request, cfg 
 	upstream, err := p.dialTarget(r.Context(), cfg, target, info)
 	if err != nil {
 		info.note(err)
-		info.reject(w, "proxy connection failed", http.StatusBadGateway)
+		info.rejectDial(w, err)
 		return
 	}
 	defer upstream.Close()
@@ -781,7 +789,7 @@ func (p *proxyHandler) dialTarget(ctx context.Context, cfg *Config, target strin
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return p.dialRoute(ctx, cfg, cfg.RouteIP(addr), target, info)
 	}
-	if route := cfg.RouteDomain(host); route != nil {
+	if route := cfg.RouteDomain(host); !route.IsDirect() {
 		return p.dialRoute(ctx, cfg, route, target, info)
 	}
 	return p.dialHost(ctx, cfg, host, port, info)
@@ -803,19 +811,25 @@ func (p *proxyHandler) rawDial(ctx context.Context, cfg *Config, address string)
 	return cfg.TCP.Dialer().DialContext(ctx, "tcp", address)
 }
 
-func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route *string, target string, info *requestInfo) (net.Conn, error) {
+// dialRoute connects to target by route, which is not looked up again. A
+// blocked route fails with ErrBlocked before anything is dialed.
+func (p *proxyHandler) dialRoute(ctx context.Context, cfg *Config, route Route, target string, info *requestInfo) (net.Conn, error) {
 	info.setRoute(route)
-	if route == nil {
+	if route.IsBlocked() {
+		return nil, ErrBlocked
+	}
+	name, ok := route.Upstream()
+	if !ok {
 		return p.dialTCP(ctx, cfg, target)
 	}
-	up := cfg.Upstreams[*route]
+	up := cfg.Upstreams[name]
 	if up == nil {
 		return nil, errors.New("unknown upstream")
 	}
 	if p.dial != nil {
-		return p.dial(ctx, *route, target)
+		return p.dial(ctx, name, target)
 	}
-	return p.dialUpstream(ctx, cfg, *route, up, target)
+	return p.dialUpstream(ctx, cfg, name, up, target)
 }
 
 func setUpstreamAuth(h http.Header, auth *Credential) {

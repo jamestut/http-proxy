@@ -14,7 +14,9 @@ import (
 // without map keys or array indexes. locate walks data alongside the type
 // it decodes into and returns the first unknown field or type mismatch, in
 // document order, with its full path. An empty path is the decoded object
-// itself. It returns nil if it finds neither.
+// itself. A value whose type decodes itself, with an UnmarshalJSON method, is
+// located by the error of that method. It returns nil if it finds none of
+// these.
 func locate(data []byte, t reflect.Type) *memberError {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
@@ -27,6 +29,25 @@ var unmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 // locateValue consumes one JSON value. The error is set when the value
 // cannot be read, which ends the walk without a result.
 func locateValue(decoder *json.Decoder, t reflect.Type, path string) (*memberError, error) {
+	for t.Kind() == reflect.Pointer && !t.Implements(unmarshalerType) {
+		t = t.Elem()
+	}
+	// An interface type that embeds json.Unmarshaler has no value to call it
+	// on, and is skipped like any other interface below.
+	if t.Kind() != reflect.Interface && (t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType)) {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, err
+		}
+		value := reflect.New(t)
+		if t.Kind() == reflect.Pointer {
+			value = reflect.New(t.Elem())
+		}
+		if err := value.Interface().(json.Unmarshaler).UnmarshalJSON(raw); err != nil {
+			return &memberError{path: path, err: err}, nil
+		}
+		return nil, nil
+	}
 	token, err := decoder.Token()
 	if err != nil {
 		return nil, err
@@ -34,10 +55,7 @@ func locateValue(decoder *json.Decoder, t reflect.Type, path string) (*memberErr
 	if token == nil {
 		return nil, nil
 	}
-	for t.Kind() == reflect.Pointer && !t.Implements(unmarshalerType) {
-		t = t.Elem()
-	}
-	if t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType) || t.Kind() == reflect.Interface {
+	if t.Kind() == reflect.Interface {
 		return nil, skipValue(decoder, token)
 	}
 	mismatch := func() (*memberError, error) {

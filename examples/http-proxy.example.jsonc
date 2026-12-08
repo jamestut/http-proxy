@@ -122,35 +122,38 @@
       }
     },
 
-    // Fallback routes when no rule in ip or domain matches. Each value is an upstream name or
-    // null. See docs/routing.md#routing-keys.
+    // Fallback routes when no rule in ip or domain matches. Each value is an upstream name, null,
+    // or false (blocks the destination). See docs/routing.md#routing-keys.
     // Optional | Default: all three null | Reload: applies to new requests
     "defaults": {
-      // Fallback route for IP addresses (null connects directly).
+      // Fallback route for IP addresses (null connects directly, false blocks).
       // Optional | Default: null | Reload: applies to new requests
       "ip": null,
 
-      // Fallback route for domain names containing a dot (null resolves locally and applies ip rules).
+      // Fallback route for domain names containing a dot (null resolves locally and applies ip
+      // rules, false blocks).
       // Optional | Default: null | Reload: applies to new requests
       "domain": "office",
 
       // Fallback route for names without a dot, such as localhost (null resolves locally and
-      // applies ip rules, even if domain is set).
+      // applies ip rules, even if domain is set; false blocks).
       // Optional | Default: null | Reload: applies to new requests
       "unqualified_domain": null
     },
 
     // Routes by destination IPv4/IPv6 CIDR prefix (longest prefix wins). Values are an upstream
-    // name or null (direct).
+    // name, null (direct), or false (blocks). See docs/routing.md#routing-keys.
     // Optional | Default: none (uses defaults.ip) | Reload: applies to new requests
     "ip": {
       "10.0.0.0/8": null,
       "172.16.0.0/12": "local",
-      "fd00::/8": null
+      "fd00::/8": null,
+      // Blocks the link-local range, which includes cloud instance metadata addresses.
+      "169.254.0.0/16": false
     },
 
     // Routes by destination domain or *.domain pattern (most specific wins). Values are an
-    // upstream name or null. See docs/routing.md#routing-keys.
+    // upstream name, null, or false (blocks). See docs/routing.md#routing-keys.
     // Optional | Default: none (uses defaults.domain / defaults.unqualified_domain) | Reload: applies to new requests
     "domain": {
       "*.example.com": "office",

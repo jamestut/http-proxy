@@ -62,14 +62,92 @@ func TestRoutingDecisions(t *testing.T) {
 	}
 }
 
-func checkRoute(t *testing.T, actual *string, want string) {
+// checkRoute compares a route to want, where "" is the direct route and
+// "(blocked)" the blocked one.
+func checkRoute(t *testing.T, actual Route, want string) {
 	t.Helper()
 	if want == "" {
-		if actual != nil {
-			t.Fatalf("got route %q, want nil", *actual)
+		want = "(direct)"
+	}
+	if actual.String() != want {
+		t.Fatalf("got route %q, want %q", actual, want)
+	}
+}
+
+func TestBlockedRoutingDecisions(t *testing.T) {
+	cfg, err := loadTestConfig(t, `{
+		"upstreams":{"a":{"host":"http://proxy"}},
+		"defaults":{"ip":false,"domain":false,"unqualified_domain":false},
+		"ip":{"10.0.0.0/8":false,"10.1.0.0/16":null,"10.1.2.0/24":false,"10.9.0.0/16":"a","2001:db8::/32":false,"2001:db8:1::/48":null},
+		"domain":{"*.example.com":false,"*.ok.example.com":null,"www.ok.example.com":false,"example.com":"a","local":null,"*.corp":"a","host.corp":false}
+	}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ addr, want string }{
+		{"8.8.8.8", "(blocked)"}, {"10.0.0.1", "(blocked)"}, {"10.1.1.1", ""}, {"10.1.2.3", "(blocked)"},
+		{"10.9.1.1", "a"}, {"::ffff:10.0.0.1", "(blocked)"}, {"::ffff:10.1.1.1", ""},
+		{"2001:db8:2::1", "(blocked)"}, {"2001:db8:1::1", ""},
+	} {
+		t.Run(tc.addr, func(t *testing.T) { checkRoute(t, cfg.RouteIP(netip.MustParseAddr(tc.addr)), tc.want) })
+	}
+	for _, tc := range []struct{ host, want string }{
+		// The exact name beats the wildcard, and a longer wildcard beats a shorter one.
+		{"example.com", "a"}, {"one.example.com", "(blocked)"}, {"deep.ONE.example.com.", "(blocked)"},
+		{"x.ok.example.com", ""}, {"ok.example.com", "(blocked)"}, {"www.ok.example.com", "(blocked)"},
+		{"local", ""}, {"printer", "(blocked)"}, {"other.net", "(blocked)"},
+		{"x.corp", "a"}, {"host.corp", "(blocked)"},
+	} {
+		t.Run(tc.host, func(t *testing.T) { checkRoute(t, cfg.RouteDomain(tc.host), tc.want) })
+	}
+	// A default that is not set is null, not blocked.
+	cfg, err = loadTestConfig(t, `{"ip":{"10.0.0.0/8":false},"domain":{"blocked.example":false}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRoute(t, cfg.RouteIP(netip.MustParseAddr("8.8.8.8")), "")
+	checkRoute(t, cfg.RouteDomain("example.com"), "")
+	checkRoute(t, cfg.RouteDomain("printer"), "")
+}
+
+func TestBlockedRouteConfig(t *testing.T) {
+	for _, body := range []string{
+		`{"defaults":{"ip":false}}`,
+		`{"defaults":{"domain":false}}`,
+		`{"defaults":{"unqualified_domain":false}}`,
+		`{"ip":{"10.0.0.0/8":false}}`,
+		`{"domain":{"example.com":false}}`,
+		`{"domain":{"*.example.com":false}}`,
+		// The same rule written twice agrees with itself.
+		`{"ip":{"10.1.0.0/8":false,"10.0.0.0/8":false}}`,
+		`{"domain":{"EXAMPLE.COM":false,"example.com.":false}}`,
+		// A blocked route needs no upstreams.
+		`{"upstreams":{},"ip":{"::/0":false}}`,
+	} {
+		for _, mode := range []Mode{Standalone, Reverse, Agent} {
+			if _, err := ParseConfig([]byte(body), "/config.json", mode); err != nil {
+				t.Errorf("mode %v %s: %v", mode, body, err)
+			}
 		}
-	} else if actual == nil || *actual != want {
-		t.Fatalf("got route %v, want %q", actual, want)
+	}
+	const upstream = `"upstreams":{"a":{"host":"http://proxy"}}`
+	for _, tc := range []struct{ body, want string }{
+		{`{` + upstream + `,"ip":{"10.1.0.0/8":false,"10.0.0.0/8":null}}`, "conflicts with rule"},
+		{`{` + upstream + `,"ip":{"10.1.0.0/8":null,"10.0.0.0/8":false}}`, "conflicts with rule"},
+		{`{` + upstream + `,"ip":{"10.1.0.0/8":false,"10.0.0.0/8":"a"}}`, "conflicts with rule"},
+		{`{` + upstream + `,"domain":{"EXAMPLE.COM":false,"example.com.":"a"}}`, "conflicts with rule"},
+		{`{"domain":{"EXAMPLE.COM":false,"example.com.":null}}`, "conflicts with rule"},
+		{`{"domain":{"*.example.com":null,"*.EXAMPLE.com":false}}`, "conflicts with rule"},
+		// The string that names the route is not the boolean.
+		{`{"defaults":{"ip":"false"}}`, `proxy.defaults.ip: unknown upstream "false"`},
+		{`{"ip":{"10.0.0.0/8":"(blocked)"}}`, `proxy.ip["10.0.0.0/8"]: unknown upstream "(blocked)"`},
+		{`{"ip":{"10.0.0.0/33":false}}`, `proxy.ip["10.0.0.0/33"]: must be an IPv4 or IPv6 CIDR prefix`},
+		{`{"domain":{"a*.example.com":false}}`, `proxy.domain["a*.example.com"]: must be a domain name or *.domain pattern`},
+	} {
+		_, err := ParseConfig([]byte(tc.body), "/config.json", Standalone)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: error = %v, want %q", tc.body, err, tc.want)
+		}
 	}
 }
 
@@ -238,7 +316,15 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","extra":1}}}}`, `proxy.upstreams.a.auth: unknown field "extra"`},
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":"b","extra":1}]}}`, `proxy.auth.credentials[1]: unknown field "extra"`},
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":1}]}}`, "proxy.auth.credentials[1].username: must be a string, not a number"},
-		{`{"ip":{"10.0.0.0/8":1}}`, `proxy.ip["10.0.0.0/8"]: must be a string, not a number`},
+		{`{"ip":{"10.0.0.0/8":1}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
+		{`{"ip":{"10.0.0.0/8":true}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
+		{`{"ip":{"10.0.0.0/8":{}}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
+		{`{"ip":{"10.0.0.0/8":["a"]}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
+		{`{"domain":{"example.com":true}}`, `proxy.domain["example.com"]: must be an upstream name, null, or false`},
+		{`{"domain":{"*.example.com":1.5}}`, `proxy.domain["*.example.com"]: must be an upstream name, null, or false`},
+		{`{"defaults":{"ip":true}}`, `proxy.defaults.ip: must be an upstream name, null, or false`},
+		{`{"defaults":{"domain":true}}`, `proxy.defaults.domain: must be an upstream name, null, or false`},
+		{`{"defaults":{"unqualified_domain":0}}`, `proxy.defaults.unqualified_domain: must be an upstream name, null, or false`},
 		{`{"defaults":{"extra":null}}`, `proxy.defaults: unknown field "extra"`},
 		{`{"auth":{"type":1}}`, "proxy.auth.type: must be a string, not a number"},
 		{`{"mystery":1}`, `proxy: unknown field "mystery"`},

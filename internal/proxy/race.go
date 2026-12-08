@@ -22,7 +22,10 @@ const raceStagger = 250 * time.Millisecond
 // has to take less than the connect timeout of cfg. A run of addresses that
 // are routed directly is raced (see race). An address routed through an
 // upstream proxy is tried alone, in order after the addresses before it, and
-// the connection never falls back to a direct one when it fails.
+// the connection never falls back to a direct one when it fails. An address
+// that is blocked ends the walk in the same way, without a connection: the
+// addresses after it are never tried, and the error is ErrBlocked unless
+// direct attempts failed before it, which then lead.
 func (p *proxyHandler) dialHost(ctx context.Context, cfg *Config, host, port string, info *requestInfo) (net.Conn, error) {
 	// The limit ends with this function, but a connection that it returns
 	// does not depend on it.
@@ -41,22 +44,30 @@ func (p *proxyHandler) dialHost(ctx context.Context, cfg *Config, host, port str
 	addrs = alternateFamilies(addrs)
 	var first error
 	for i := 0; i < len(addrs); {
-		if route := cfg.RouteIP(addrs[i]); route != nil {
+		if route := cfg.RouteIP(addrs[i]); !route.IsDirect() {
 			// A selected proxy failure must never become an implicit direct fallback.
 			conn, err := p.dialRoute(routed, cfg, route, net.JoinHostPort(addrs[i].String(), port), info)
 			if err != nil && first != nil {
-				// The first attempt leads, and the proxy's error says why
-				// the last resort failed.
-				err = fmt.Errorf("%w (then through upstream %q: %w)", first, *route, err)
+				// The first attempt leads, and the last resort's error says
+				// why it failed. A block that follows failures is not the
+				// error of the request, so ErrBlocked, which makes the
+				// reply a 403, is kept out of the chain.
+				if name, ok := route.Upstream(); !ok {
+					err = fmt.Errorf("%w (then %s)", first, err)
+				} else if errors.Is(err, ErrBlocked) {
+					err = fmt.Errorf("%w (then through upstream %q: %s)", first, name, err)
+				} else {
+					err = fmt.Errorf("%w (then through upstream %q: %w)", first, name, err)
+				}
 			}
 			return conn, err
 		}
 		end := i
 		var targets []string
-		for ; end < len(addrs) && cfg.RouteIP(addrs[end]) == nil; end++ {
+		for ; end < len(addrs) && cfg.RouteIP(addrs[end]).IsDirect(); end++ {
 			targets = append(targets, net.JoinHostPort(addrs[end].String(), port))
 		}
-		info.setRoute(nil)
+		info.setRoute(Route{})
 		conn, err := p.race(limited, cfg, targets)
 		if err == nil {
 			return conn, nil

@@ -485,6 +485,11 @@ func (s *Server) Dial(ctx context.Context, name, target string) (net.Conn, error
 		if resp.Header.Get(limitHeader) == limitMaxTunnels {
 			return nil, fmt.Errorf("reverse agent %q refused the tunnel: it has reached the limit of its advanced.agent_link.max_tunnels", name)
 		}
+		// The agent answers 403 only when its own routing rules block the
+		// destination.
+		if resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("reverse agent %q: %w", name, proxy.ErrBlocked)
+		}
 		return nil, fmt.Errorf("reverse CONNECT: %s", peerhttp.Status(resp.StatusCode))
 	}
 	return &streamConn{reader: resp.Body, writer: pw, cancel: cancel, release: release}, nil

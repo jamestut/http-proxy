@@ -54,7 +54,7 @@ func newUpstreamFixture(t *testing.T, address string, h2c bool, timeout time.Dur
 	}
 	name := "up"
 	up := &Upstream{URL: u, H2C: h2c}
-	cfg := &Config{Upstreams: map[string]*Upstream{name: up}, ConnectTimeout: timeout, policy: policy{defaults: rawDefaults{IP: &name}}}
+	cfg := &Config{Upstreams: map[string]*Upstream{name: up}, ConnectTimeout: timeout, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
 	p := NewProxyHandler(&current, nil).(*proxyHandler)

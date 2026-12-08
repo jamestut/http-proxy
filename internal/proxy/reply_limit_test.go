@@ -171,7 +171,7 @@ func TestPlainHTTPThroughUpstreamKeepsTheTextOfAFailedConnect(t *testing.T) {
 				t.Fatal(err)
 			}
 			name := "office"
-			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 			log, out := accessLogger(t, true)
 			server := loggedProxy(t, cfg, log)
 			proxyURL, _ := url.Parse(server.URL)
@@ -382,7 +382,7 @@ func TestPlainHTTPThroughH2CUpstreamThatResetsTheStream(t *testing.T) {
 				t.Fatal(err)
 			}
 			name := "up"
-			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL, H2C: true}}, policy: policy{defaults: rawDefaults{IP: &name}}}
+			cfg := &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL, H2C: true}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}
 			logger, out := accessLogger(t, true)
 			server := loggedProxy(t, cfg, logger)
 			proxyURL, _ := url.Parse(server.URL)

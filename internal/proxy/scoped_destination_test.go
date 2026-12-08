@@ -48,7 +48,7 @@ func TestScopedClientRequests(t *testing.T) {
 	name := "agent"
 	cfg := &Config{
 		Upstreams: map[string]*Upstream{name: {}},
-		policy:    policy{defaults: rawDefaults{IP: &name}},
+		policy:    policy{defaults: rawDefaults{IP: UpstreamRoute(name)}},
 	}
 	var current atomic.Pointer[Config]
 	current.Store(cfg)
@@ -113,7 +113,7 @@ func TestScopedClientRequestsDoNotReachRoutes(t *testing.T) {
 		cfg  *Config
 	}{
 		{"direct", &Config{}},
-		{"upstream", &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL}}, policy: policy{defaults: rawDefaults{IP: &name}}}},
+		{"upstream", &Config{Upstreams: map[string]*Upstream{name: {URL: upstreamURL}}, policy: policy{defaults: rawDefaults{IP: UpstreamRoute(name)}}}},
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodConnect} {
 			for _, authority := range []string{"[fe80::1%en0]:80", "[fe80::1%25en0]:80"} {

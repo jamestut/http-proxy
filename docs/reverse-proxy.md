@@ -69,7 +69,7 @@ On the reverse proxy machine, send a test request:
 curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I https://example.com/
 ```
 
-A `407` response means the client credentials are wrong or missing. A `502` response means the request failed after routing. If the `error=` field of the request's line in the [access log](logging.md#access-log) says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels` or `reverse agent "remote" refused the tunnel`, the reverse proxy or the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
+A `407` response means the client credentials are wrong or missing. A `403` response means a routing rule blocks the destination, in the reverse proxy or in the agent. See [Blocked destinations](routing.md#blocked-destinations). A `502` response means the request failed after routing. If the `error=` field of the request's line in the [access log](logging.md#access-log) says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels` or `reverse agent "remote" refused the tunnel`, the reverse proxy or the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
 
 ## Agent connections
 
