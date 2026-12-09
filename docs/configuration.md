@@ -88,7 +88,7 @@ Find the program that uses the port, or choose another port. A running program c
 
 Every `auth` object uses `"type": "basic"`. Usernames are 1 to 63 characters and may contain only lowercase ASCII letters and digits. Passwords must not be empty or contain control characters. Some clients and proxies do not support non-ASCII passwords.
 
-Credentials always go in an `auth` object and never in a URL. A URL with a user name or password is rejected.
+Each username in `proxy.auth.credentials` may appear only once. Credentials always go in an `auth` object and never in a URL. A URL with a user name or password is rejected.
 
 The programs never log passwords.
 

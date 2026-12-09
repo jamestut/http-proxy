@@ -78,3 +78,20 @@ func (r *Route) UnmarshalJSON(data []byte) error {
 	}
 	return nil
 }
+
+// optionalRoute is a route that a route set may leave out, to inherit the one
+// of the rules it extends. The JSON null is a route, the direct one, and not an
+// absent value.
+type optionalRoute struct {
+	route Route
+	set   bool
+}
+
+// UnmarshalJSON accepts what Route does, and records that a value was given.
+func (o *optionalRoute) UnmarshalJSON(data []byte) error {
+	if err := o.route.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	o.set = true
+	return nil
+}

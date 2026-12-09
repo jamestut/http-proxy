@@ -46,7 +46,7 @@ Edit these keys:
 - `proxy.auth` lists the users allowed to use the proxy. Replace the example password, or remove the section to allow anyone who can connect.
 - `proxy.upstreams` names the proxies that traffic can go through. Replace the example address and credentials.
 
-To connect to every destination directly, remove `upstreams`, `defaults`, `ip`, and `domain` from the `proxy` object. See [Routing](docs/routing.md) to choose a route per destination.
+To connect to every destination directly, remove `upstreams`, `defaults`, `ip`, and `domain` from the `proxy` object. See [Routing](docs/routing.md) to choose a route per destination, and [Route sets](docs/routing.md#route-sets) to choose it per user.
 
 ### 3. Run
 
@@ -72,7 +72,7 @@ Client credentials are not encrypted on a plain HTTP listener. [Serve clients ov
 
 - [Reverse proxy and agent](docs/reverse-proxy.md): set up `reverse-proxy` and `agent`, how agents connect, and how to run them under a service manager.
 - [Configuration](docs/configuration.md): how the configuration file is read, how to read an error, listen addresses, credentials, and time values.
-- [Routing](docs/routing.md): choose a route per destination, and set up upstreams.
+- [Routing](docs/routing.md): choose a route per destination or per user, and set up upstreams.
 - [TLS and certificates](docs/tls.md): serve clients over HTTPS, and trust a private CA.
 - [Advanced settings](docs/advanced.md): time limits, connection limits, buffer sizes, and TCP settings, and what they protect against.
 - [Logging](docs/logging.md): log levels, the access log, and log rotation.

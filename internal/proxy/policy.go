@@ -26,11 +26,17 @@ type policy struct {
 }
 
 func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error) {
-	p := policy{defaults: raw.Defaults}
-	check := func(field string, route Route) error {
+	return compileRules("proxy", raw.Defaults, raw.IP, raw.Domain, upstreams)
+}
+
+// compileRules validates and compiles routing rules that are written under
+// field, which is "proxy" or a route set of it.
+func compileRules(field string, defaults rawDefaults, ipRules, domainRules map[string]Route, upstreams map[string]*Upstream) (policy, error) {
+	p := policy{defaults: defaults}
+	check := func(at string, route Route) error {
 		if name, ok := route.Upstream(); ok {
 			if _, ok := upstreams[name]; !ok {
-				return fmt.Errorf("%s: unknown upstream %q", field, name)
+				return fmt.Errorf("%s: unknown upstream %q", at, name)
 			}
 		}
 		return nil
@@ -39,9 +45,9 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 		field string
 		route Route
 	}{
-		{"proxy.defaults.ip", raw.Defaults.IP},
-		{"proxy.defaults.domain", raw.Defaults.Domain},
-		{"proxy.defaults.unqualified_domain", raw.Defaults.UnqualifiedDomain},
+		{field + ".defaults.ip", defaults.IP},
+		{field + ".defaults.domain", defaults.Domain},
+		{field + ".defaults.unqualified_domain", defaults.UnqualifiedDomain},
 	} {
 		if err := check(d.field, d.route); err != nil {
 			return policy{}, err
@@ -49,8 +55,8 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 	}
 	prefixes := make(map[netip.Prefix]string)
 	routes := make(map[netip.Prefix]Route)
-	for input, route := range raw.IP {
-		field := configfile.Key("proxy.ip", input)
+	for input, route := range ipRules {
+		field := configfile.Key(field+".ip", input)
 		if err := check(field, route); err != nil {
 			return policy{}, err
 		}
@@ -71,8 +77,8 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 	}
 	patterns := make(map[string]string)
 	domainRoutes := make(map[string]Route)
-	for input, route := range raw.Domain {
-		field := configfile.Key("proxy.domain", input)
+	for input, route := range domainRules {
+		field := configfile.Key(field+".domain", input)
 		if err := check(field, route); err != nil {
 			return policy{}, err
 		}
@@ -96,6 +102,57 @@ func compilePolicy(raw Settings, upstreams map[string]*Upstream) (policy, error)
 		p.domains = append(p.domains, domainRule{suffix, wildcard, route})
 	}
 	return p, nil
+}
+
+// compileRouteSet compiles a route set that extends base. Each default that the
+// set gives replaces the one of base. The rules of the set are added to those
+// of base, and a rule for the same prefix or domain pattern replaces the one of
+// base, so that the most specific rule of the two wins as it does within one
+// set of rules. field is where the set is written.
+func compileRouteSet(field string, base policy, set *rawRouteSet, upstreams map[string]*Upstream) (policy, error) {
+	defaults := base.defaults
+	for _, d := range []struct {
+		dst *Route
+		src optionalRoute
+	}{
+		{&defaults.IP, set.Defaults.IP},
+		{&defaults.Domain, set.Defaults.Domain},
+		{&defaults.UnqualifiedDomain, set.Defaults.UnqualifiedDomain},
+	} {
+		if d.src.set {
+			*d.dst = d.src.route
+		}
+	}
+	own, err := compileRules(field, defaults, set.IP, set.Domain, upstreams)
+	if err != nil {
+		return policy{}, err
+	}
+	merged := policy{defaults: defaults}
+	ownIPs := make(map[netip.Prefix]bool, len(own.ips))
+	for _, rule := range own.ips {
+		ownIPs[rule.prefix] = true
+	}
+	for _, rule := range base.ips {
+		if !ownIPs[rule.prefix] {
+			merged.ips = append(merged.ips, rule)
+		}
+	}
+	merged.ips = append(merged.ips, own.ips...)
+	type domainKey struct {
+		suffix   string
+		wildcard bool
+	}
+	ownDomains := make(map[domainKey]bool, len(own.domains))
+	for _, rule := range own.domains {
+		ownDomains[domainKey{rule.suffix, rule.wildcard}] = true
+	}
+	for _, rule := range base.domains {
+		if !ownDomains[domainKey{rule.suffix, rule.wildcard}] {
+			merged.domains = append(merged.domains, rule)
+		}
+	}
+	merged.domains = append(merged.domains, own.domains...)
+	return merged, nil
 }
 
 func (cfg *Config) RouteIP(addr netip.Addr) Route {

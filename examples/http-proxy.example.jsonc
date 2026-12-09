@@ -68,7 +68,11 @@
       "credentials": [
         // username is 1-63 lowercase ASCII letters and digits; password is non-empty with no control characters.
         // Required | Reload: applies to new requests
-        {"username": "alice", "password": "example-password"}
+        {"username": "alice", "password": "example-password"},
+
+        // routes names an entry of route_sets that routes this user. See docs/routing.md#route-sets.
+        // Optional | Default: none (the user follows the rules in this object) | Reload: applies to new requests
+        {"username": "bob", "password": "example-password-bob", "routes": "guest"}
       ]
     },
 
@@ -158,6 +162,48 @@
     "domain": {
       "*.example.com": "office",
       "internal.example.com": null
+    },
+
+    // Named rule sets that a credential in auth selects with routes. A set extends the rules above:
+    // it adds its ip and domain rules to theirs, and a rule for the same prefix or domain replaces
+    // the one above. See docs/routing.md#route-sets.
+    // Optional | Default: none (every user follows the rules above) | Reload: applies to new requests
+    "route_sets": {
+      // User-chosen route set name (1-127 lowercase ASCII letters, digits, and hyphens).
+      "guest": {
+        // Fallback routes of this set. A key left out keeps its value from defaults above, and
+        // null is a value like any other. See docs/routing.md#route-sets.
+        // Optional | Default: all three as in defaults above | Reload: applies to new requests
+        "defaults": {
+          // Fallback route for IP addresses (null connects directly, false blocks).
+          // Optional | Default: defaults.ip above | Reload: applies to new requests
+          "ip": false,
+
+          // Fallback route for domain names containing a dot (null resolves locally and applies ip
+          // rules, false blocks).
+          // Optional | Default: defaults.domain above | Reload: applies to new requests
+          "domain": false,
+
+          // Fallback route for names without a dot, such as localhost (null resolves locally and
+          // applies ip rules, even if domain is set; false blocks).
+          // Optional | Default: defaults.unqualified_domain above | Reload: applies to new requests
+          "unqualified_domain": false
+        },
+
+        // Routes by destination IPv4/IPv6 CIDR prefix, added to ip above (longest prefix wins).
+        // Values are an upstream name, null (direct), or false (blocks).
+        // Optional | Default: none (uses ip above) | Reload: applies to new requests
+        "ip": {
+          "10.0.0.0/8": false
+        },
+
+        // Routes by destination domain or *.domain pattern, added to domain above (most specific
+        // wins). Values are an upstream name, null, or false (blocks).
+        // Optional | Default: none (uses domain above) | Reload: applies to new requests
+        "domain": {
+          "docs.example.com": "office"
+        }
+      }
     }
   },
 

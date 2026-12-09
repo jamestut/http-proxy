@@ -25,6 +25,15 @@ func TestExampleHasEveryKey(t *testing.T) {
 			"proxy.auth.credentials":            "is not supported by the agent",
 			"proxy.auth.credentials[].username": "is not supported by the agent",
 			"proxy.auth.credentials[].password": "is not supported by the agent",
+			"proxy.auth.credentials[].routes":   "is not supported by the agent",
+			// Route sets are chosen by the credentials of proxy clients.
+			"proxy.route_sets":                               "is not supported by the agent",
+			"proxy.route_sets.*.defaults":                    "is not supported by the agent",
+			"proxy.route_sets.*.defaults.ip":                 "is not supported by the agent",
+			"proxy.route_sets.*.defaults.domain":             "is not supported by the agent",
+			"proxy.route_sets.*.defaults.unqualified_domain": "is not supported by the agent",
+			"proxy.route_sets.*.ip":                          "is not supported by the agent",
+			"proxy.route_sets.*.domain":                      "is not supported by the agent",
 			// The agent has no proxy listener to serve TLS on. Only an
 			// empty "tls" object passes validation, and it does nothing.
 			"proxy.tls":      "is not supported by the agent",

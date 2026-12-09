@@ -121,7 +121,7 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		info.reject(w, "proxy unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	user, err := proxyAuthorized(r, cfg.Auth)
+	user, routes, err := proxyAuthorized(r, cfg.Auth)
 	// A request without credentials is not a login, and many clients send one
 	// before they log in.
 	if cfg.Auth != nil && !errors.Is(err, ErrNoCredentials) {
@@ -142,6 +142,7 @@ func (p *proxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	listen.MarkAccepted(r.Context())
 	info.user = user
+	cfg = cfg.withRoutes(routes)
 	if r.Method == http.MethodConnect {
 		p.serveConnect(w, r, cfg, info)
 		return
@@ -370,24 +371,29 @@ func (r *trackingReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// proxyAuthorized reports the authenticated user, or why authentication failed.
-// The user is empty if no authentication is required.
-func proxyAuthorized(r *http.Request, auth *AuthConfig) (string, error) {
+// proxyAuthorized reports the authenticated user and the route set of their
+// credential, or why authentication failed. Both are empty if no authentication
+// is required, and the route set is empty if the credential names none.
+func proxyAuthorized(r *http.Request, auth *AuthConfig) (user, routes string, err error) {
 	if auth == nil {
-		return "", nil
+		return "", "", nil
 	}
 	username, password, err := ParseBasic(r.Header.Get("Proxy-Authorization"))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	valid := 0
 	for _, cred := range auth.Credentials {
-		valid |= subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username)) & subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password))
+		match := subtle.ConstantTimeCompare([]byte(username), []byte(cred.Username)) & subtle.ConstantTimeCompare([]byte(password), []byte(cred.Password))
+		if match == 1 && cred.Routes != nil {
+			routes = *cred.Routes
+		}
+		valid |= match
 	}
 	if valid != 1 {
-		return "", AuthFailed(username)
+		return "", "", AuthFailed(username)
 	}
-	return username, nil
+	return username, routes, nil
 }
 
 // ParseBasic parses the value of a Proxy-Authorization or Authorization header

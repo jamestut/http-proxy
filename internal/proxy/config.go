@@ -56,6 +56,13 @@ type Config struct {
 	// defaults.
 	UpstreamPing advanced.UpstreamsConfig
 	policy       policy
+	// routeSets are the rules of each route set, by name. A user whose
+	// credential names one is routed by it instead of by policy.
+	routeSets map[string]policy
+	// base is the configuration that this one was made from by withRoutes, and
+	// nil otherwise. State that belongs to one configuration, such as the
+	// connections to upstreams, is kept for base.
+	base *Config
 }
 
 // connectTimeout returns the time limit for reaching a destination.
@@ -69,6 +76,9 @@ func (c *Config) connectTimeout() time.Duration {
 type Credential struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// Routes names the route set of a proxy client. Only the credentials in
+	// proxy.auth have it, and nil means the rules of the proxy object.
+	Routes *string `json:"routes"`
 }
 
 type AuthConfig struct {
@@ -112,6 +122,22 @@ type rawDefaults struct {
 	UnqualifiedDomain Route `json:"unqualified_domain"`
 }
 
+// rawRouteSet is a route set as written. It has the routing keys of the proxy
+// object and extends them.
+type rawRouteSet struct {
+	Defaults rawSetDefaults   `json:"defaults"`
+	IP       map[string]Route `json:"ip"`
+	Domain   map[string]Route `json:"domain"`
+}
+
+// rawSetDefaults are the defaults of a route set, each of which may be left out
+// to keep the one of the proxy object.
+type rawSetDefaults struct {
+	IP                optionalRoute `json:"ip"`
+	Domain            optionalRoute `json:"domain"`
+	UnqualifiedDomain optionalRoute `json:"unqualified_domain"`
+}
+
 // Settings is the "proxy" object of the configuration file as written, before
 // validation. It is exported so that tests of the programs can list the keys
 // the object accepts.
@@ -123,6 +149,7 @@ type Settings struct {
 	Defaults      rawDefaults             `json:"defaults"`
 	IP            map[string]Route        `json:"ip"`
 	Domain        map[string]Route        `json:"domain"`
+	RouteSets     map[string]*rawRouteSet `json:"route_sets"`
 }
 
 // ParseConfig parses the "proxy" object of the configuration file at path.
@@ -143,10 +170,15 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		if len(raw.Auth.Credentials) == 0 {
 			return nil, errors.New("proxy.auth.credentials: must not be empty")
 		}
+		usernames := make(map[string]int)
 		for i, cred := range raw.Auth.Credentials {
 			if err := ValidateCredential(fmt.Sprintf("proxy.auth.credentials[%d]", i), cred); err != nil {
 				return nil, err
 			}
+			if first, ok := usernames[cred.Username]; ok {
+				return nil, fmt.Errorf("proxy.auth.credentials[%d].username: is already used by proxy.auth.credentials[%d]", i, first)
+			}
+			usernames[cred.Username] = i
 		}
 	}
 	if raw.LoopDetection != nil {
@@ -213,6 +245,9 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		}
 		cfg.Upstreams[name] = compiled
 	}
+	if raw.RouteSets != nil && mode == Agent {
+		return nil, errors.New("proxy.route_sets: is not supported by the agent, which has no proxy clients")
+	}
 	if raw.TLS != nil && mode == Agent {
 		if (raw.TLS.Cert == "") != (raw.TLS.Key == "") {
 			return nil, errors.New("proxy.tls: cert and key must be set together")
@@ -232,7 +267,75 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		return nil, err
 	}
 	cfg.policy = p
+	if err := cfg.compileRouteSets(raw); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+// compileRouteSets compiles the route sets of raw, and checks the route set that
+// each credential names.
+func (cfg *Config) compileRouteSets(raw Settings) error {
+	if len(raw.RouteSets) > 0 && raw.Auth == nil {
+		return errors.New("proxy.route_sets: requires proxy.auth, whose credentials choose the route set of each user")
+	}
+	cfg.routeSets = make(map[string]policy, len(raw.RouteSets))
+	for name, set := range raw.RouteSets {
+		field := configfile.Key("proxy.route_sets", name)
+		if err := validateRouteSetName(field, name); err != nil {
+			return err
+		}
+		if set == nil {
+			return fmt.Errorf("%s: must be an object", field)
+		}
+		p, err := compileRouteSet(field, cfg.policy, set, cfg.Upstreams)
+		if err != nil {
+			return err
+		}
+		cfg.routeSets[name] = p
+	}
+	if raw.Auth == nil {
+		return nil
+	}
+	for i, cred := range raw.Auth.Credentials {
+		if cred.Routes == nil {
+			continue
+		}
+		field := fmt.Sprintf("proxy.auth.credentials[%d].routes", i)
+		if *cred.Routes == "" {
+			return fmt.Errorf("%s: must not be empty", field)
+		}
+		if _, ok := cfg.routeSets[*cred.Routes]; !ok {
+			return fmt.Errorf("%s: unknown route set %q", field, *cred.Routes)
+		}
+	}
+	return nil
+}
+
+// withRoutes returns cfg as it applies to a client whose credential names the
+// route set called name: the same configuration, with the rules of the set. An
+// empty name is a client without a route set.
+func (cfg *Config) withRoutes(name string) *Config {
+	if name == "" {
+		return cfg
+	}
+	p, ok := cfg.routeSets[name]
+	if !ok {
+		return cfg
+	}
+	routed := *cfg
+	routed.policy = p
+	routed.base = cfg.snapshot()
+	return &routed
+}
+
+// snapshot returns the configuration that a reload replaces, which is cfg
+// itself unless withRoutes made cfg.
+func (cfg *Config) snapshot() *Config {
+	if cfg.base != nil {
+		return cfg.base
+	}
+	return cfg
 }
 
 // ParseTLS validates and loads a TLS certificate and private key pair from
@@ -386,6 +489,12 @@ func validateIdentifier(field, value, allowedDesc string, maxLen int, allow func
 // requires of a username.
 func ValidUsername(name string) bool {
 	return validateIdentifier("", name, "", maxUsernameLength, isLowerAlnum) == nil
+}
+
+func validateRouteSetName(field, name string) error {
+	return validateIdentifier(field, name, "lowercase ASCII letters, digits, and hyphens", maxUpstreamNameLength, func(c rune) bool {
+		return isLowerAlnum(c) || c == '-'
+	})
 }
 
 func validateUpstreamName(field, name string) error {

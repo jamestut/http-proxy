@@ -51,9 +51,13 @@ type upstreamAttempt struct {
 	usedCC, ccKept bool
 }
 
+// pool returns the shared connections to the upstream called name for the
+// configuration of cfg, which stay with the configuration that a reload
+// replaces and are the same for every route set of it.
 func (p *proxyHandler) pool(cfg *Config, name string) *upstreamPool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	cfg = cfg.snapshot()
 	if p.current.Load() != cfg {
 		return &upstreamPool{}
 	}
