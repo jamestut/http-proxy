@@ -15,7 +15,7 @@ func newBufferEnv(t *testing.T, useTLS bool) *logTestEnv {
 	t.Helper()
 	e := newLogTestEnv(t)
 	if useTLS {
-		e.proxy = map[string]any{"tls": map[string]any{"cert": e.cert, "key": e.key}}
+		e.proxy = map[string]any{"tls": []any{map[string]any{"cert": e.cert, "key": e.key}}}
 	} else {
 		e.cert, e.key = "", ""
 	}

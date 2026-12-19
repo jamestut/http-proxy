@@ -29,12 +29,14 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
 
 For an IP address, use `subjectAltName=IP:<address>`. Keep the key on the reverse proxy machine, and copy only the certificate to the agent machine.
 
+If agents reach the reverse proxy by several host names, one certificate can have all the names, or each name can have its own certificate. See [Several certificates](tls.md#several-certificates).
+
 ### 3. Configure the reverse proxy
 
 Copy [`examples/reverse-proxy.example.jsonc`](../examples/reverse-proxy.example.jsonc) to `reverse-proxy.json`, and edit these keys:
 
 - `listen` is the list of addresses for proxy clients.
-- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and optionally `agent_listener.tls` to serve agents over HTTPS. Uncomment `agent_listener.tls` if agents connect with an `https://` address. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
+- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and optionally `agent_listener.tls` to serve agents over HTTPS. Uncomment `agent_listener.tls` if agents connect with an `https://` address, and keep one entry for each certificate that you have. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
 - `proxy.auth` lists the client users.
 - Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
 - `proxy.defaults` and the routing rules decide which destinations go to which agent.

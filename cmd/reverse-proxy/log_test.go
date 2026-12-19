@@ -62,7 +62,7 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	}
 	listener := map[string]any{"listen": listenObject(e.t, agentAddrs...)}
 	if e.cert != "" || e.key != "" {
-		listener["tls"] = map[string]any{"cert": e.cert, "key": e.key}
+		listener["tls"] = []any{map[string]any{"cert": e.cert, "key": e.key}}
 	}
 	// The keys of advanced.agent_link go in that group, so that the tests
 	// can pass them with the settings of the agent listener.
@@ -207,7 +207,7 @@ func TestReloadWarnsAboutAgentListenerSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cert, key, _ := testCertificate(t, otherDir)
-	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "tls": map[string]any{"cert": cert, "key": key}}, logCfg)
+	e.write(map[string]any{"ping_idle": 10, "ping_timeout": 5, "shutdown_timeout": 2, "tls": []any{map[string]any{"cert": cert, "key": key}}}, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
@@ -228,12 +228,12 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientCert, clientKey, _ := testCertificate(t, clientDir)
-	e.proxy = map[string]any{"tls": map[string]any{"cert": clientCert, "key": clientKey}}
+	e.proxy = map[string]any{"tls": []any{map[string]any{"cert": clientCert, "key": clientKey}}}
 	e.write(nil, logCfg)
 	s := e.start()
 	const (
-		clientWarning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
-		agentWarning  = " [warn] agent_listener.tls changed; the new certificate applies to agents that connect afterwards, and connections already open keep the old one\n"
+		clientWarning = " [warn] proxy.tls changed; the new certificates apply to clients that connect afterwards, and connections already open keep the one they have\n"
+		agentWarning  = " [warn] agent_listener.tls changed; the new certificates apply to agents that connect afterwards, and connections already open keep the one they have\n"
 	)
 	reload := func() {
 		t.Helper()
@@ -254,7 +254,7 @@ func TestReloadWarnsAboutNewCertificates(t *testing.T) {
 		t.Fatal(err)
 	}
 	agentCert, agentKey, _ := testCertificate(t, agentDir)
-	e.write(map[string]any{"tls": map[string]any{"cert": agentCert, "key": agentKey}}, logCfg)
+	e.write(map[string]any{"tls": []any{map[string]any{"cert": agentCert, "key": agentKey}}}, logCfg)
 	reload()
 	if count(agentWarning) != 1 || count("[warn]") != 1 {
 		t.Fatalf("new agent certificate:\n%s", e.log())
@@ -593,7 +593,7 @@ func TestReloadRejectsAgentListenerModeSwitch(t *testing.T) {
 	if err := s.Reload(); err == nil || err.Error() != "config "+e.path+": "+wantErr {
 		t.Fatalf("removing agent_listener.tls: error = %v", err)
 	}
-	if s.current.Load().certificate == nil {
+	if s.current.Load().certificates == nil {
 		t.Error("rejected reload cleared agent certificate")
 	}
 	if strings.Contains(e.log(), "[warn]") {
@@ -607,11 +607,11 @@ func TestReloadRejectsAgentListenerModeSwitch(t *testing.T) {
 	e2.cert, e2.key = "", ""
 	e2.write(nil, logCfg2)
 	s2 := e2.start()
-	e2.write(map[string]any{"tls": map[string]any{"cert": cert, "key": key}}, logCfg2)
+	e2.write(map[string]any{"tls": []any{map[string]any{"cert": cert, "key": key}}}, logCfg2)
 	if err := s2.Reload(); err == nil || err.Error() != "config "+e2.path+": "+wantErr {
 		t.Fatalf("adding agent_listener.tls: error = %v", err)
 	}
-	if s2.current.Load().certificate != nil {
+	if s2.current.Load().certificates != nil {
 		t.Error("rejected reload set agent certificate")
 	}
 	if count := strings.Count(e2.log(), "[warn]"); count != 1 {

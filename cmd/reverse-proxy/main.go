@@ -71,7 +71,7 @@ func newService(path string) (_ *service, err error) {
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
 	clientScheme := "HTTP"
-	if cfg.proxy.Certificate != nil {
+	if len(cfg.proxy.Certificates) > 0 {
 		clientScheme = "HTTPS"
 	}
 	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.listen, s.log)
@@ -84,7 +84,7 @@ func newService(path string) (_ *service, err error) {
 		}
 	}()
 	agentScheme := "HTTP"
-	if cfg.certificate != nil {
+	if len(cfg.certificates) > 0 {
 		agentScheme = "HTTPS"
 	}
 	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners), PendingReadLimit: reverse.AgentPendingReadLimit}, cfg.agentListen, s.log)
@@ -105,13 +105,13 @@ func newService(path string) (_ *service, err error) {
 	s.agentLimit = authlimit.New(s.log, "agent", cfg.advanced.Listeners.LimitAuthFailures)
 	s.reverse.SetAuthLimiter(s.agentLimit)
 	s.clientHTTP = listen.NewServer(s.clientHandler, cfg.advanced.Listeners, s.log)
-	if cfg.proxy.Certificate != nil {
-		s.clientHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.proxyConfig.Load().Certificate, nil }}
+	if len(cfg.proxy.Certificates) > 0 {
+		s.clientHTTP.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.proxyConfig.Load().Certificates })
 	}
 	s.agentHTTP = listen.NewServer(s.reverse.Handler(), cfg.advanced.Listeners, s.log)
 	reverse.TuneAgentServer(s.agentHTTP)
-	if cfg.certificate != nil {
-		s.agentHTTP.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.current.Load().certificate, nil }}
+	if len(cfg.certificates) > 0 {
+		s.agentHTTP.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.current.Load().certificates })
 	}
 	s.clientListener.LogListening()
 	s.agentListener.LogListening()
@@ -139,10 +139,10 @@ func (s *service) Reload() error {
 		return err
 	}
 	old := s.current.Load()
-	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
+	if (len(cfg.proxy.Certificates) == 0) != (len(old.proxy.Certificates) == 0) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
-	if (cfg.certificate == nil) != (old.certificate == nil) {
+	if (len(cfg.certificates) == 0) != (len(old.certificates) == 0) {
 		return configfile.Wrap(s.path, errors.New("agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart"))
 	}
 	if err := advanced.CheckReload(old.advanced, cfg.advanced); err != nil {
@@ -178,7 +178,7 @@ func (s *service) Reload() error {
 	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
-	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
+	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificates, cfg.proxy.Certificates)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
 	listen.ReloadGroups(
@@ -197,7 +197,7 @@ func (s *service) warnAgentListenerChanges(old, cfg *config) {
 	for _, field := range advanced.AgentLinkChanges(old.advanced.AgentLink, cfg.advanced.AgentLink, false) {
 		s.log.Warnf("%s changed; %s", field, afterwards)
 	}
-	proxy.WarnCertificateChange(s.log, "agent_listener.tls", "agents", old.certificate, cfg.certificate)
+	proxy.WarnCertificateChange(s.log, "agent_listener.tls", "agents", old.certificates, cfg.certificates)
 }
 
 func (s *service) Serve(ctx context.Context) error {
@@ -206,10 +206,10 @@ func (s *service) Serve(ctx context.Context) error {
 	defer cancel()
 	errs := make(chan error, 2)
 	go func() {
-		errs <- s.clientListener.Serve(ctx, s.clientHTTP, s.proxyConfig.Load().Certificate != nil)
+		errs <- s.clientListener.Serve(ctx, s.clientHTTP, len(s.proxyConfig.Load().Certificates) > 0)
 	}()
 	go func() {
-		errs <- s.agentListener.Serve(ctx, s.agentHTTP, s.current.Load().certificate != nil)
+		errs <- s.agentListener.Serve(ctx, s.agentHTTP, len(s.current.Load().certificates) > 0)
 	}()
 	var err error
 	stopped := 0

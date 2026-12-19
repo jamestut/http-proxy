@@ -79,7 +79,7 @@ func TestJSONCConfigAndReload(t *testing.T) {
      file */
   "log": {"level": %q, "file": "main.log",},
   "proxy": {
-    // "tls": {"cert": "server.crt", "key": "server.key"},
+    // "tls": [{"cert": "server.crt", "key": "server.key"}],
     "ip": {"10.0.0.0/8": null,},
   },
 }
@@ -91,7 +91,7 @@ func TestJSONCConfigAndReload(t *testing.T) {
   "listen": [{"host": %s, "port": %s},], // where clients connect
   "agent_listener": {
     "listen": [{"host": %s, "port": %s}, /* agents */],
-    "tls": {"cert": %q, "key": %q,}, // both, or neither
+    "tls": [{"cert": %q, "key": %q,}], // one or more
   },
   "log": {"level": %q, "file": "main.log",},
   "proxy": {"ip": {"10.0.0.0/8": null,},},

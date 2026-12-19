@@ -50,10 +50,15 @@
   // Client credentials, TLS, and routing. See docs/routing.md.
   // Required (may be empty) | Reload: see keys inside
   "proxy": {
-    // PEM certificate and key for serving clients over HTTPS (HTTP/1.1 and HTTP/2). Both keys
-    // are required. See docs/tls.md#serving-clients-over-https and docs/reload.md#certificates.
-    // Optional | Default: plain HTTP (HTTP/1.1 and h2c) | Reload: requires restart to add/remove (reload rejected); cert/key change uses next connection
-    // "tls": {"cert": "server.crt", "key": "server.key"},
+    // Certificates for serving clients over HTTPS (HTTP/1.1 and HTTP/2), chosen by the host name in the
+    // client's proxy URL. List must not be empty. See docs/tls.md#several-certificates and docs/reload.md#certificates.
+    // Optional | Default: plain HTTP (HTTP/1.1 and h2c) | Reload: requires restart to add/remove (reload rejected); certificate changes use next connection (logs warning)
+    // "tls": [
+    //   // cert and key are the paths of PEM files. The first entry also serves names that no entry matches.
+    //   // Required | Reload: next connection (logs warning)
+    //   {"cert": "server.crt", "key": "server.key"},
+    //   {"cert": "server-2.crt", "key": "server-2.key"}
+    // ],
 
     // Client credentials allowed to use the proxy. Omit to allow unauthenticated clients.
     // See docs/configuration.md#credentials.

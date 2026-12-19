@@ -15,7 +15,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	cert, key, _ := testCertificate(t, dir)
 	path := filepath.Join(dir, "config.json")
-	tls := map[string]any{"cert": cert, "key": key}
+	tls := []any{map[string]any{"cert": cert, "key": key}}
 	base := map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}
 	write := func(value any) {
 		t.Helper()
@@ -32,8 +32,8 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.certificate == nil {
-		t.Fatal("certificate is nil with agent_listener.tls set")
+	if len(cfg.certificates) != 1 {
+		t.Fatal("no certificate with agent_listener.tls set")
 	}
 	if got := strings.Join(cfg.listen.Strings(), " "); got != "127.0.0.1:8080 [::1]:8080" || !cfg.listen.Default {
 		t.Fatalf("client listen defaults = %s", got)
@@ -46,15 +46,15 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	}
 	for _, value := range []any{
 		map[string]any{"agent_listener": map[string]any{}, "proxy": map[string]any{}},
-		map[string]any{"agent_listener": map[string]any{"tls": map[string]any{}}, "proxy": map[string]any{}},
+		map[string]any{"agent_listener": map[string]any{"tls": nil}, "proxy": map[string]any{}},
 	} {
 		write(value)
 		plain, err := loadConfig(path)
 		if err != nil {
 			t.Fatalf("plain agent_listener %v: %v", value, err)
 		}
-		if plain.certificate != nil {
-			t.Fatalf("plain agent_listener %v: certificate is non-nil", value)
+		if plain.certificates != nil {
+			t.Fatalf("plain agent_listener %v: serves a certificate", value)
 		}
 	}
 	for _, value := range []any{
@@ -75,15 +75,18 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 func TestConfigErrorMessages(t *testing.T) {
 	dir := t.TempDir()
 	cert, key, _ := testCertificate(t, dir)
-	tls := map[string]any{"cert": cert, "key": key}
+	tls := []any{map[string]any{"cert": cert, "key": key}}
 	path := filepath.Join(dir, "config.json")
 	for _, tc := range []struct {
 		value any
 		want  string
 	}{
 		{map[string]any{"proxy": map[string]any{}}, "agent_listener: is required"},
-		{map[string]any{"agent_listener": map[string]any{"tls": map[string]any{"key": key}}, "proxy": map[string]any{}}, "agent_listener.tls: cert and key must be set together"},
-		{map[string]any{"agent_listener": map[string]any{"tls": map[string]any{"cert": cert}}, "proxy": map[string]any{}}, "agent_listener.tls: cert and key must be set together"},
+		{map[string]any{"agent_listener": map[string]any{"tls": []any{map[string]any{"key": key}}}, "proxy": map[string]any{}}, "agent_listener.tls[0].cert: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": []any{map[string]any{"cert": cert}}}, "proxy": map[string]any{}}, "agent_listener.tls[0].key: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": []any{tls[0], map[string]any{"cert": cert, "key": ""}}}, "proxy": map[string]any{}}, "agent_listener.tls[1].key: must not be empty"},
+		{map[string]any{"agent_listener": map[string]any{"tls": []any{}}, "proxy": map[string]any{}}, "agent_listener.tls: must not be empty"},
+		{map[string]any{"agent_listener": map[string]any{"tls": map[string]any{"cert": cert, "key": key}}, "proxy": map[string]any{}}, "agent_listener.tls: must be an array, not an object"},
 		{map[string]any{"agent_listener": map[string]any{"cert": cert}, "proxy": map[string]any{}}, `agent_listener: unknown field "cert"`},
 		{map[string]any{"agent_listener": map[string]any{"key": key}, "proxy": map[string]any{}}, `agent_listener: unknown field "key"`},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_idle": 30}, "proxy": map[string]any{}}, `agent_listener: unknown field "ping_idle"`},

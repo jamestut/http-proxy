@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"bytes"
-	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -43,7 +42,9 @@ type Config struct {
 	// the default, which is to detect loops.
 	DisableLoopDetection bool
 	Upstreams            map[string]*Upstream
-	Certificate          *tls.Certificate
+	// Certificates are those that the client listener serves over HTTPS. None
+	// means plain HTTP.
+	Certificates []tls.Certificate
 	// ConnectTimeout is how long a request has to reach its destination by
 	// any route. The programs set it from advanced.targets.connect_timeout;
 	// zero means the default.
@@ -110,12 +111,6 @@ type rawUpstream struct {
 	H2C  *bool      `json:"h2c"`
 }
 
-// TLSSettings is a "tls" object holding PEM certificate and private key paths.
-type TLSSettings struct {
-	Cert string `json:"cert"`
-	Key  string `json:"key"`
-}
-
 type rawDefaults struct {
 	IP                Route `json:"ip"`
 	Domain            Route `json:"domain"`
@@ -142,7 +137,7 @@ type rawSetDefaults struct {
 // validation. It is exported so that tests of the programs can list the keys
 // the object accepts.
 type Settings struct {
-	TLS           *TLSSettings            `json:"tls"`
+	TLS           []*TLSSettings          `json:"tls"`
 	Auth          *AuthConfig             `json:"auth"`
 	LoopDetection *bool                   `json:"loop_detection"`
 	Upstreams     map[string]*rawUpstream `json:"upstreams"`
@@ -249,18 +244,11 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		return nil, errors.New("proxy.route_sets: is not supported by the agent, which has no proxy clients")
 	}
 	if raw.TLS != nil && mode == Agent {
-		if (raw.TLS.Cert == "") != (raw.TLS.Key == "") {
-			return nil, errors.New("proxy.tls: cert and key must be set together")
-		}
-		if raw.TLS.Cert != "" {
-			return nil, errors.New("proxy.tls.cert: is not supported by the agent, which has no proxy listener")
-		}
-	} else {
-		cert, err := ParseTLS("proxy.tls", path, raw.TLS)
-		if err != nil {
-			return nil, err
-		}
-		cfg.Certificate = cert
+		return nil, errors.New("proxy.tls: is not supported by the agent, which has no proxy listener")
+	}
+	var err error
+	if cfg.Certificates, err = ParseTLS("proxy.tls", path, raw.TLS); err != nil {
+		return nil, err
 	}
 	p, err := compilePolicy(raw, cfg.Upstreams)
 	if err != nil {
@@ -338,34 +326,15 @@ func (cfg *Config) snapshot() *Config {
 	return cfg
 }
 
-// ParseTLS validates and loads a TLS certificate and private key pair from
-// raw, resolving paths relative to path. Errors name field.
-func ParseTLS(field, path string, raw *TLSSettings) (*tls.Certificate, error) {
-	if raw == nil {
-		return nil, nil
-	}
-	if (raw.Cert == "") != (raw.Key == "") {
-		return nil, fmt.Errorf("%s: cert and key must be set together", field)
-	}
-	if raw.Cert == "" {
-		return nil, nil
-	}
-	cert, err := LoadCertificate(configfile.Resolve(path, raw.Cert), configfile.Resolve(path, raw.Key))
-	if err != nil {
-		return nil, fmt.Errorf("%s.cert: %w", field, err)
-	}
-	return cert, nil
-}
-
 // Warnings describes insecure settings that the program should log.
 func (cfg *Config) Warnings() []string {
 	var warnings []string
-	if cfg.Auth != nil && cfg.Certificate == nil {
+	if cfg.Auth != nil && len(cfg.Certificates) == 0 {
 		warnings = append(warnings, "proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted")
 	}
 	// With credentials, a request that comes back has none, and a TLS
 	// listener does not accept the plain request that is forwarded.
-	if cfg.DisableLoopDetection && cfg.Auth == nil && cfg.Certificate == nil {
+	if cfg.DisableLoopDetection && cfg.Auth == nil && len(cfg.Certificates) == 0 {
 		warnings = append(warnings, "proxy.loop_detection is disabled without proxy.auth on a plain HTTP listener, so one request can make the proxy forward to itself repeatedly")
 	}
 	return warnings
@@ -376,49 +345,6 @@ func (cfg *Config) LogWarnings(log *logging.Logger) {
 	for _, warning := range cfg.Warnings() {
 		log.Warnf("%s", warning)
 	}
-}
-
-// SameCertificate reports whether a and b serve the same certificate chain
-// with the same private key, by their contents and not their file names, so
-// that a certificate renewed in place differs.
-func SameCertificate(a, b *tls.Certificate) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if len(a.Certificate) != len(b.Certificate) {
-		return false
-	}
-	for i := range a.Certificate {
-		if !bytes.Equal(a.Certificate[i], b.Certificate[i]) {
-			return false
-		}
-	}
-	if key, ok := a.PrivateKey.(interface{ Equal(crypto.PrivateKey) bool }); ok {
-		return key.Equal(b.PrivateKey)
-	}
-	return true
-}
-
-// WarnCertificateChange logs a warning if a reload replaced the certificate
-// that a listener serves, which applies only to the TLS handshakes of
-// connections made afterwards. field names the settings that hold the
-// certificate, and clients names who connects, such as "clients" or "agents".
-// A listener without a certificate on either side is not a change. The warning
-// never includes the key.
-func WarnCertificateChange(log *logging.Logger, field, clients string, old, cfg *tls.Certificate) {
-	if old == nil || cfg == nil || SameCertificate(old, cfg) {
-		return
-	}
-	log.Warnf("%s changed; the new certificate applies to %s that connect afterwards, and connections already open keep the old one", field, clients)
-}
-
-// LoadCertificate loads a PEM certificate and key pair.
-func LoadCertificate(certFile, keyFile string) (*tls.Certificate, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
-		return nil, fmt.Errorf("load certificate and key: %w", err)
-	}
-	return &cert, nil
 }
 
 // LoadCA loads a "ca" setting of the configuration file at path. It returns

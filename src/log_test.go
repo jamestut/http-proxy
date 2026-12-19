@@ -148,7 +148,7 @@ func TestRuntimeStdlibServerErrorsGoToAccessLog(t *testing.T) {
 	addr := runtimeTestAddress(t)
 	cert, key := runtimeCert(t, dir, "server")
 	config := func(level string, accessEnabled bool) string {
-		return fmt.Sprintf(`{"listen":%s,"log":{"level":%q,"file":%q,"access":{"enabled":%t,"file":%q}},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), level, mainLog, accessEnabled, accessLog, cert, key)
+		return fmt.Sprintf(`{"listen":%s,"log":{"level":%q,"file":%q,"access":{"enabled":%t,"file":%q}},"proxy":{"tls":[{"cert":%q,"key":%q}]}}`, runtimeListen(addr), level, mainLog, accessEnabled, accessLog, cert, key)
 	}
 	runtimeWrite(t, path, config("debug", false))
 	runtimeStart(t, path)
@@ -190,11 +190,11 @@ func TestReloadWarnsAboutNewCertificate(t *testing.T) {
 	cert, key := runtimeCert(t, dir, "first")
 	otherCert, otherKey := runtimeCert(t, dir, "second")
 	config := func(cert, key string) string {
-		return fmt.Sprintf(`{"listen":%s,"log":{"file":%q,"access":{"enabled":true,"file":%q}},"proxy":{"tls":{"cert":%q,"key":%q}}}`, runtimeListen(addr), mainLog, accessLog, cert, key)
+		return fmt.Sprintf(`{"listen":%s,"log":{"file":%q,"access":{"enabled":true,"file":%q}},"proxy":{"tls":[{"cert":%q,"key":%q}]}}`, runtimeListen(addr), mainLog, accessLog, cert, key)
 	}
 	runtimeWrite(t, path, config(cert, key))
 	runtimeStart(t, path)
-	const warning = " [warn] proxy.tls changed; the new certificate applies to clients that connect afterwards, and connections already open keep the old one\n"
+	const warning = " [warn] proxy.tls changed; the new certificates apply to clients that connect afterwards, and connections already open keep the one they have\n"
 	reload := func() {
 		t.Helper()
 		if err := runtimeReload(t, path); err != nil {

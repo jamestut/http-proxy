@@ -61,13 +61,8 @@ func newService(path string) (_ *service, err error) {
 	s.authLimit = authlimit.New(s.log, "client", cfg.advanced.Listeners.LimitAuthFailures)
 	s.handler.SetAuthLimiter(s.authLimit)
 	s.http = listen.NewServer(s.handler, cfg.advanced.Listeners, s.log)
-	if cfg.proxy.Certificate != nil {
-		s.http.TLSConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-				return s.proxyConfig.Load().Certificate, nil
-			},
-		}
+	if len(cfg.proxy.Certificates) > 0 {
+		s.http.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.proxyConfig.Load().Certificates })
 	}
 	s.listeners.LogListening()
 	cfg.log.LogWarnings(s.log)
@@ -76,7 +71,7 @@ func newService(path string) (_ *service, err error) {
 }
 
 func scheme(cfg *proxy.Config) string {
-	if cfg.Certificate != nil {
+	if len(cfg.Certificates) > 0 {
 		return "HTTPS"
 	}
 	return "HTTP"
@@ -90,7 +85,7 @@ func (s *service) Reload() error {
 		return err
 	}
 	old := s.current.Load()
-	if (cfg.proxy.Certificate == nil) != (old.proxy.Certificate == nil) {
+	if (len(cfg.proxy.Certificates) == 0) != (len(old.proxy.Certificates) == 0) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
 	if err := advanced.CheckReload(old.advanced, cfg.advanced); err != nil {
@@ -109,7 +104,7 @@ func (s *service) Reload() error {
 	s.listeners.SetTCP(cfg.advanced.TCP)
 	s.listeners.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
 	s.authLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
-	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificate, cfg.proxy.Certificate)
+	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificates, cfg.proxy.Certificates)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
 	listen.ReloadGroups(listen.Change{Group: s.listeners, Listen: cfg.listen})
@@ -118,7 +113,7 @@ func (s *service) Reload() error {
 
 func (s *service) Serve(ctx context.Context) error {
 	defer s.listeners.Close()
-	err := s.listeners.Serve(ctx, s.http, s.proxyConfig.Load().Certificate != nil)
+	err := s.listeners.Serve(ctx, s.http, len(s.proxyConfig.Load().Certificates) > 0)
 	// The connections are closed, so the requests that ran on them end and
 	// write their access log lines before the log is closed. They have what
 	// is left of the time that the connections had.

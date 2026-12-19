@@ -34,11 +34,10 @@ func TestExampleHasEveryKey(t *testing.T) {
 			"proxy.route_sets.*.defaults.unqualified_domain": "is not supported by the agent",
 			"proxy.route_sets.*.ip":                          "is not supported by the agent",
 			"proxy.route_sets.*.domain":                      "is not supported by the agent",
-			// The agent has no proxy listener to serve TLS on. Only an
-			// empty "tls" object passes validation, and it does nothing.
-			"proxy.tls":      "is not supported by the agent",
-			"proxy.tls.cert": "is not supported by the agent",
-			"proxy.tls.key":  "is not supported by the agent",
+			// The agent has no proxy listener to serve TLS on.
+			"proxy.tls":        "is not supported by the agent",
+			"proxy.tls[].cert": "is not supported by the agent",
+			"proxy.tls[].key":  "is not supported by the agent",
 			// Plain HTTP requests reach the agent only inside tunnels.
 			"proxy.loop_detection": "is not supported by the agent",
 		})

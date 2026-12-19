@@ -44,7 +44,7 @@ func pauseProxy(t *testing.T, useTLS bool, listeners string) string {
 	certificate := ""
 	if useTLS {
 		cert, key := runtimeCert(t, dir, "pause.test")
-		certificate = fmt.Sprintf(`"tls":{"cert":%q,"key":%q},`, cert, key)
+		certificate = fmt.Sprintf(`"tls":[{"cert":%q,"key":%q}],`, cert, key)
 	}
 	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"file":%q},"proxy":{%s"auth":{"type":"basic","credentials":[{"username":"client","password":"secret"}]}},"advanced":{"listeners":%s}}`,
 		runtimeListen(address), filepath.Join(dir, "main.log"), certificate, listeners))

@@ -3,7 +3,6 @@ package proxy
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -185,7 +184,7 @@ func TestConfigValidation(t *testing.T) {
 		{"bad upstream port", `{"upstreams":{"a":{"host":"http://proxy:65536"}}}`},
 		{"unbracketed IPv6", `{"upstreams":{"a":{"host":"http://::1:80"}}}`},
 		{"multiple ports", `{"upstreams":{"a":{"host":"http://proxy:80:90"}}}`},
-		{"unpaired cert", `{"tls":{"cert":"cert.pem"}}`},
+		{"unpaired cert", `{"tls":[{"cert":"cert.pem"}]}`},
 		{"missing CA", `{"upstreams":{"a":{"host":"https://proxy","ca":"missing.pem"}}}`},
 		{"missing host", `{"upstreams":{"a":{}}}`},
 		{"old defaults key", `{"defaults":{"unqualified-domain":null}}`},
@@ -252,7 +251,7 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 		}
 	}
 	path := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(path, []byte(`{"tls":{"cert":"cert.pem","key":"key.pem"},"upstreams":{"a":{"host":"https://proxy","ca":"ca.pem"},"b":{"host":"https://proxy"}}}`), 0600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"tls":[{"cert":"cert.pem","key":"key.pem"}],"upstreams":{"a":{"host":"https://proxy","ca":"ca.pem"},"b":{"host":"https://proxy"}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := loadTestFile(t, path)
@@ -262,7 +261,7 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 	if err := AddCACertificates(x509.NewCertPool(), append(certPEM, []byte("junk")...)); err == nil {
 		t.Fatal("invalid trailing CA content accepted")
 	}
-	if cfg.Certificate == nil || cfg.Upstreams["a"].Roots == nil {
+	if cfg.Certificates == nil || cfg.Upstreams["a"].Roots == nil {
 		t.Fatal("expected certificate and CA pool")
 	}
 	if cfg.Upstreams["b"].Roots != nil {
@@ -272,7 +271,7 @@ func TestTLSFilesRelativeToConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = loadTestFile(t, path)
-	if err == nil || !strings.Contains(fmt.Sprint(err), "proxy.tls.cert: load certificate and key") {
+	if err == nil || !strings.Contains(fmt.Sprint(err), "proxy.tls[0]: load certificate and key") {
 		t.Fatalf("expected TLS file error, got %v", err)
 	}
 }
@@ -306,11 +305,15 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"defaults":{"unqualified_domain":"missing"}}`, `proxy.defaults.unqualified_domain: unknown upstream "missing"`},
 		{`{"ip":{"10.0.0.0/33":null}}`, `proxy.ip["10.0.0.0/33"]: must be an IPv4 or IPv6 CIDR prefix`},
 		{`{"domain":{"a*.example.com":null}}`, `proxy.domain["a*.example.com"]: must be a domain name or *.domain pattern`},
-		{`{"tls":{"cert":"cert.pem"}}`, "proxy.tls: cert and key must be set together"},
+		{`{"tls":[{"cert":"cert.pem"}]}`, "proxy.tls[0].key: is required"},
+		{`{"tls":[null]}`, "proxy.tls[0]: must be an object"},
+		{`{"tls":[]}`, "proxy.tls: must not be empty"},
+		{`{"tls":{"cert":"cert.pem","key":"key.pem"}}`, "proxy.tls: must be an array, not an object"},
+		{`{"tls":[{"cert":"cert.pem","key":1}]}`, "proxy.tls[0].key: must be a string, not a number"},
 		{`{"upstreams":{"a":{"host":"https://proxy","ca":"/nonexistent/ca.pem"}}}`, "proxy.upstreams.a.ca: open /nonexistent/ca.pem: no such file or directory"},
 		{`{"upstreams":{"a":{"host":"https://proxy","ca":""}}}`, "proxy.upstreams.a.ca: must not be empty"},
 		{`{"upstreams":{"a":{"host":"http://proxy","ca":"ca.pem"}}}`, "proxy.upstreams.a.ca: requires an https:// host"},
-		{`{"tls":{"upstream_ca":"ca.pem"}}`, `proxy.tls: unknown field "upstream_ca"`},
+		{`{"tls":[{"upstream_ca":"ca.pem"}]}`, `proxy.tls[0]: unknown field "upstream_ca"`},
 		{`{"upstreams":{"a":{"host":"http://proxy","extra":1}}}`, `proxy.upstreams.a: unknown field "extra"`},
 		{`{"upstreams":{"a":{"host":1}}}`, "proxy.upstreams.a.host: must be a string, not a number"},
 		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","extra":1}}}}`, `proxy.upstreams.a.auth: unknown field "extra"`},
@@ -339,7 +342,8 @@ func TestConfigErrorMessages(t *testing.T) {
 func TestAgentModeRejectsListenerSettings(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
 		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}}`, "proxy.auth: is not supported by the agent"},
-		{`{"tls":{"cert":"cert.pem","key":"key.pem"}}`, "proxy.tls.cert: is not supported by the agent"},
+		{`{"tls":[{"cert":"cert.pem","key":"key.pem"}]}`, "proxy.tls: is not supported by the agent, which has no proxy listener"},
+		{`{"tls":[]}`, "proxy.tls: is not supported by the agent, which has no proxy listener"},
 		{`{"loop_detection":true}`, "proxy.loop_detection: is not supported by the agent"},
 		{`{"loop_detection":false}`, "proxy.loop_detection: is not supported by the agent"},
 		{`{"route_sets":{}}`, "proxy.route_sets: is not supported by the agent"},
@@ -392,92 +396,6 @@ func TestUpstreamH2CConfig(t *testing.T) {
 		_, err := ParseConfig([]byte(body), "/config.json", Reverse)
 		if want := "proxy.upstreams.a.h2c: is not supported by the reverse proxy, where agents connect instead"; err == nil || !strings.HasPrefix(err.Error(), want) {
 			t.Errorf("reverse %s: error = %v, want prefix %q", body, err, want)
-		}
-	}
-}
-
-func TestParseTLS(t *testing.T) {
-	if cert, err := ParseTLS("agent_listener.tls", "/config.json", nil); err != nil || cert != nil {
-		t.Fatalf("nil settings: cert=%v err=%v", cert, err)
-	}
-	if cert, err := ParseTLS("agent_listener.tls", "/config.json", &TLSSettings{}); err != nil || cert != nil {
-		t.Fatalf("empty settings: cert=%v err=%v", cert, err)
-	}
-	for _, raw := range []*TLSSettings{{Cert: "cert.pem"}, {Key: "key.pem"}} {
-		if _, err := ParseTLS("agent_listener.tls", "/config.json", raw); err == nil || err.Error() != "agent_listener.tls: cert and key must be set together" {
-			t.Fatalf("unpaired %+v: err=%v", raw, err)
-		}
-	}
-	_, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-	}, &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
-	}, key.Public(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "key.pem"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(dir, "config.json")
-	cert, err := ParseTLS("agent_listener.tls", cfgPath, &TLSSettings{Cert: "cert.pem", Key: "key.pem"})
-	if err != nil || cert == nil {
-		t.Fatalf("valid settings: cert=%v err=%v", cert, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cert.pem"), []byte("bad"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ParseTLS("agent_listener.tls", cfgPath, &TLSSettings{Cert: "cert.pem", Key: "key.pem"}); err == nil || !strings.HasPrefix(err.Error(), "agent_listener.tls.cert: load certificate and key") {
-		t.Fatalf("bad cert: err=%v", err)
-	}
-}
-
-func TestSameCertificate(t *testing.T) {
-	newCert := func() *tls.Certificate {
-		_, key, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"}}, &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test"}}, key.Public(), key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
-	}
-	a, b := newCert(), newCert()
-	same := &tls.Certificate{Certificate: [][]byte{append([]byte(nil), a.Certificate[0]...)}, PrivateKey: a.PrivateKey}
-	sameKeyOtherChain := &tls.Certificate{Certificate: b.Certificate, PrivateKey: a.PrivateKey}
-	longer := &tls.Certificate{Certificate: [][]byte{a.Certificate[0], b.Certificate[0]}, PrivateKey: a.PrivateKey}
-	for _, tc := range []struct {
-		name string
-		x, y *tls.Certificate
-		want bool
-	}{
-		{"same object", a, a, true},
-		{"same contents", a, same, true},
-		{"other certificate and key", a, b, false},
-		{"other chain", a, sameKeyOtherChain, false},
-		{"other key", &tls.Certificate{Certificate: a.Certificate, PrivateKey: b.PrivateKey}, a, false},
-		{"longer chain", a, longer, false},
-		{"none", nil, nil, true},
-		{"one missing", a, nil, false},
-	} {
-		if got := SameCertificate(tc.x, tc.y); got != tc.want {
-			t.Errorf("%s: SameCertificate = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

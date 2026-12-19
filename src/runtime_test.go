@@ -448,7 +448,7 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 		t.Fatal("invalid reload replaced configuration")
 	}
 	cert, key := runtimeCert(t, dir, "switch")
-	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, cert, key)))
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}]}`, cert, key)))
 	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": proxy.tls: switching the client listener between HTTP and HTTPS requires a restart" {
 		t.Fatalf("mode change: %v", err)
 	}
@@ -466,7 +466,7 @@ func TestRuntimeTLSCertificateReload(t *testing.T) {
 	secondCert, secondKey := runtimeCert(t, dir, "second")
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
-	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, firstCert, firstKey)))
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}]}`, firstCert, firstKey)))
 	r := runtimeStart(t, path)
 	getCert := func() string {
 		t.Helper()
@@ -484,14 +484,14 @@ func TestRuntimeTLSCertificateReload(t *testing.T) {
 	if got := getCert(); got != "first" {
 		t.Fatalf("initial cert = %s", got)
 	}
-	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, secondCert, secondKey)))
+	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}]}`, secondCert, secondKey)))
 	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
 	if got := getCert(); got != "second" {
 		t.Fatalf("reloaded cert = %s", got)
 	}
-	if r.proxyConfig.Load().Certificate == nil {
+	if len(r.proxyConfig.Load().Certificates) != 1 {
 		t.Fatal("certificate missing")
 	}
 	runtimeWrite(t, path, runtimeConfig(addr, `{}`))
@@ -509,7 +509,7 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
 	writeConfig := func(password string) {
-		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":{"cert":%q,"key":%q},"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, cert, key, password)))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}],"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, cert, key, password)))
 	}
 	writeConfig("first")
 	runtimeStart(t, path)

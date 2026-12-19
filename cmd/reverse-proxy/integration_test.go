@@ -37,11 +37,23 @@ import (
 
 func testCertificate(t *testing.T, dir string) (string, string, *x509.CertPool) {
 	t.Helper()
+	return writeCertificate(t, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"), "localhost")
+}
+
+// namedCertificate is testCertificate for DNS names, the first of which is also
+// the common name and the name of the files.
+func namedCertificate(t *testing.T, dir string, names ...string) (string, string, *x509.CertPool) {
+	t.Helper()
+	return writeCertificate(t, filepath.Join(dir, names[0]+".crt"), filepath.Join(dir, names[0]+".key"), names[0], names...)
+}
+
+func writeCertificate(t *testing.T, cert, keyPath, commonName string, dnsNames ...string) (string, string, *x509.CertPool) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true, IsCA: true, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: commonName}, DNSNames: dnsNames, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true, IsCA: true, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -51,8 +63,6 @@ func testCertificate(t *testing.T, dir string) (string, string, *x509.CertPool) 
 		t.Fatal(err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	cert := filepath.Join(dir, "cert.pem")
-	keyPath := filepath.Join(dir, "key.pem")
 	if err := os.WriteFile(cert, certPEM, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +118,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
 			defaults["ip"] = "edge"
 		}
-		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": map[string]any{"cert": cert, "key": key}, "shutdown_timeout": 1}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
+		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": []any{map[string]any{"cert": cert, "key": key}}, "shutdown_timeout": 1}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -241,7 +251,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 
 	reloadWith := func(listen, agent []any) error {
 		t.Helper()
-		value := map[string]any{"listen": listen, "agent_listener": map[string]any{"listen": agent, "tls": map[string]any{"cert": cert, "key": key}}, "proxy": map[string]any{}}
+		value := map[string]any{"listen": listen, "agent_listener": map[string]any{"listen": agent, "tls": []any{map[string]any{"cert": cert, "key": key}}}, "proxy": map[string]any{}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)

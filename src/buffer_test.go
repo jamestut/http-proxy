@@ -25,7 +25,7 @@ func newBufferEnv(t *testing.T, useTLS bool) *bufferEnv {
 	e := &bufferEnv{t: t, path: filepath.Join(dir, "config.json"), mainLog: filepath.Join(dir, "main.log"), address: runtimeTestAddress(t), proxy: `{}`}
 	if useTLS {
 		cert, key := runtimeCert(t, dir, "buffer.test")
-		e.proxy = fmt.Sprintf(`{"tls":{"cert":%q,"key":%q}}`, cert, key)
+		e.proxy = fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}]}`, cert, key)
 	}
 	return e
 }
