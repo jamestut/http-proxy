@@ -295,29 +295,23 @@ func TestPlainHTTPAddressWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protocols := new(http.Protocols)
-	protocols.SetUnencryptedHTTP2(true)
-	h2cSrv := &http.Server{
-		Handler:   server.Handler(),
-		Protocols: protocols,
-		ErrorLog:  log.New(io.Discard, "", 0),
-	}
-	h2cDone := make(chan struct{})
+	plainSrv := &http.Server{Handler: server.Handler(), ErrorLog: log.New(io.Discard, "", 0)}
+	plainDone := make(chan struct{})
 	go func() {
-		defer close(h2cDone)
-		_ = h2cSrv.Serve(ln)
+		defer close(plainDone)
+		_ = plainSrv.Serve(ln)
 	}()
 	defer func() {
-		h2cSrv.Close()
-		<-h2cDone
+		plainSrv.Close()
+		<-plainDone
 	}()
-	h2cURL := "http://" + ln.Addr().String()
+	plainURL := "http://" + ln.Addr().String()
 
 	// Starting with plain HTTP logs the warning at startup and on reload.
 	dir := t.TempDir()
 	e := &reloadEnv{t: t, path: filepath.Join(dir, "config.json"), mainLog: filepath.Join(dir, "agent.log")}
 	logObject := fmt.Sprintf(`{"level":"info","file":%q}`, e.mainLog)
-	e.write("one", h2cURL, nil, logObject)
+	e.write("one", plainURL, nil, logObject)
 	s, err := newService(e.path)
 	if err != nil {
 		t.Fatal(err)
@@ -327,7 +321,7 @@ func TestPlainHTTPAddressWarning(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx) }()
-	e.waitLog(`[info] connected to `+h2cURL+` as "agent1"`+"\n", 1)
+	e.waitLog(`[info] connected to `+plainURL+` as "agent1"`+"\n", 1)
 
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
@@ -371,12 +365,12 @@ func TestPlainHTTPAddressWarning(t *testing.T) {
 	}
 
 	e2.ca = ""
-	e2.write("one", h2cURL, nil, logObject2)
+	e2.write("one", plainURL, nil, logObject2)
 	if err := s2.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	e2.waitLog(wantWarn, 1)
-	e2.waitLog(`[info] connected to `+h2cURL+` as "agent1"`+"\n", 1)
+	e2.waitLog(`[info] connected to `+plainURL+` as "agent1"`+"\n", 1)
 
 	// An upper-case HTTP:// scheme also logs the plain HTTP warning.
 	upperURL := "HTTP://" + ln.Addr().String()

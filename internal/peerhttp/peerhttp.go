@@ -249,13 +249,15 @@ func isIOError(err error) bool {
 		errors.Is(err, net.ErrClosed) || errors.As(err, &netErr)
 }
 
-// ReadConnectResponse reads the reply to a CONNECT request that was written to
-// conn. The status line and headers may be at most MaxHeaderBytes long, or the
-// error is ErrHeadersTooLarge. The returned reader holds what was read past
-// the headers, which belongs to the tunnel, and reads from conn without limit.
+// ReadResponse reads the reply to a request that was written to conn, and that
+// asks for the connection to carry something else afterwards: a CONNECT request
+// or one with an Upgrade header. The status line and headers may be at most
+// MaxHeaderBytes long, or the error is ErrHeadersTooLarge. The returned reader
+// holds what was read past the headers, which belongs to the tunnel, and reads
+// from conn without limit.
 // An error of the connection is returned as it is, and a reply that is not valid
 // HTTP is ErrMalformedResponse.
-func ReadConnectResponse(conn net.Conn, req *http.Request) (*http.Response, *bufio.Reader, error) {
+func ReadResponse(conn net.Conn, req *http.Request) (*http.Response, *bufio.Reader, error) {
 	limit := &headerLimit{r: conn, n: MaxHeaderBytes}
 	reader := bufio.NewReader(limit)
 	resp, err := http.ReadResponse(reader, req)

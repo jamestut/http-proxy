@@ -111,6 +111,22 @@ func waitConnected(t *testing.T, s *Server) {
 	}
 }
 
+// waitRegistered waits until the agent is connected, without opening a tunnel.
+func waitRegistered(t *testing.T, s *Server) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		s.mu.Lock()
+		connected := s.sessions["agent"] != nil
+		s.mu.Unlock()
+		if connected {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the agent did not connect")
+		}
+	}
+}
+
 func TestRevalidateForcesAuthenticationAgain(t *testing.T) {
 	var serverPassword, agentPassword atomic.Value
 	serverPassword.Store("secret")

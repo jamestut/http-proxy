@@ -16,21 +16,21 @@ The object has these groups. A program accepts only the groups that apply to it,
 | `agent_link` | The HTTP/2 link between a reverse proxy and an agent. | no | yes | yes |
 | `tcp` | Every TCP connection that a program accepts or opens. | yes | yes | yes |
 
-In `reverse-proxy`, the `listeners` group applies to the client addresses (`listen`) and to the agent addresses (`agent_listener.listen`) alike, except for the [client buffers](#client-buffers), which apply to clients only.
+In `reverse-proxy`, the `listeners` group applies to the client addresses (`listen`) and to the agent addresses (`agent_listener.listen`) alike. Agents that [share the addresses of clients](reverse-proxy.md#one-port-for-clients-and-agents) share their limits too.
 
 ## Clients that do not authenticate
 
 A client that connects but never authenticates must not be able to hold a connection open. Three things make sure of it.
 
-- A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` from the agent listener, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body. On the addresses for clients, if the connection has had no accepted request, the program first discards what the client still sends, until the client closes its end or for up to a second. This lets a client that is still uploading read the reply. One that goes on uploading for longer can get a connection reset.
-- A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. On the agent listener, a request is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program records that in the [access log](logging.md#access-log). Once a connection has had an accepted request, this timer never runs again.
+- A reply that rejects a request, such as `407 Proxy Authentication Required` from a proxy or `401 Unauthorized` for an agent, closes the connection. A client cannot keep a connection busy by sending a request, such as a chunked `POST`, and then never finishing its body. If the connection has had no accepted request, the program first discards what the client still sends, until the client closes its end or for up to a second. This lets a client that is still uploading read the reply. One that goes on uploading for longer can get a connection reset.
+- A connection has `auth_timeout` to make its first accepted request. A request is accepted once it passes authentication. When `proxy.auth` is not set, every request that reaches routing counts. The registration of an agent is accepted when the agent authenticates. A connection that is not accepted in time is closed, and the program records that in the [access log](logging.md#access-log). Once a connection has had an accepted request, this timer never runs again.
 - A client has `header_timeout` to send the headers of a request, and for HTTP/2 without TLS (h2c) the HTTP/2 preface.
 
 A client without valid credentials can therefore hold a connection for at most `auth_timeout`, plus up to a second while the program closes it. The [connection limits](#connection-limits) bound how many connections it can hold at once, and the limit on [failed logins](#failed-logins) slows down guessing passwords. How much the program reads from a client that has not authenticated is limited too, see [Before the first accepted request](#before-the-first-accepted-request).
 
 ## Connection limits
 
-Two limits cap the connections that clients and agents make to the program. The addresses of one `listen` setting share their counts. In `reverse-proxy`, `listen` and `agent_listener.listen` are counted separately.
+Two limits cap the connections that clients and agents make to the program. The addresses of one `listen` setting share their counts. In `reverse-proxy`, `listen` and `agent_listener.listen` are counted separately. Without `agent_listener`, clients and agents are counted together.
 
 - `max_connections` caps the open connections, including the ones that carry tunnels. An HTTP/2 connection counts once, however many requests and tunnels it carries.
 - `max_pending_per_address` caps the connections from one client address that have no accepted request yet, in the sense of [Clients that do not authenticate](#clients-that-do-not-authenticate). It keeps one machine from taking every connection without logging in.
@@ -72,13 +72,13 @@ Setting `limit_auth_failures` to `false` and reloading also forgets the failures
 The programs read at most 64 KiB of headers from a peer, and the limit has no setting. It protects the memory of the program from a peer that sends headers without end.
 
 - A request from a client or an agent may have at most 64 KiB of request line and headers. An HTTP/1.1 request that has more is answered with `431 Request Header Fields Too Large`. A program that listens for HTTP/2 announces the limit as the largest header list, so a client that follows it does not send more.
-- The reply of an upstream proxy to a CONNECT request, and the reply of the proxy in `agent.connect_proxy`, may have at most 64 KiB of status line and headers. A larger reply fails the request with `upstream CONNECT failed: response headers larger than 64 KiB`, or the agent connection with `proxy CONNECT: response headers larger than 64 KiB`. A reply that is not valid HTTP fails in the same way, with `upstream CONNECT failed: malformed HTTP response` or `proxy CONNECT: malformed HTTP response`. See [Agent connection failures](reverse-proxy.md#agent-connection-failures). The HTTP/2 connections to upstream proxies and the agent link have the same limit on what they receive.
+- The reply of an upstream proxy to a CONNECT request, and the replies to an agent from the proxy in `agent.connect_proxy` and from the reverse proxy, may have at most 64 KiB of status line and headers. A larger reply fails the request with `upstream CONNECT failed: response headers larger than 64 KiB`, or the agent connection with `proxy CONNECT: response headers larger than 64 KiB` or `registration failed: response headers larger than 64 KiB`. A reply that is not valid HTTP fails in the same way, with `upstream CONNECT failed: malformed HTTP response`, `proxy CONNECT: malformed HTTP response`, or `registration failed: malformed HTTP response`. See [Agent connection failures](reverse-proxy.md#agent-connection-failures). The HTTP/2 connections to upstream proxies and the agent link have the same limit on what they receive.
 - The reply of a destination server to a plain HTTP request that the program forwards may have at most 64 KiB of status line and headers as well. A larger reply fails the request with `502` and `error="response headers larger than 64 KiB"` in the [access log](logging.md#access-log). A reply with an invalid status line or invalid headers fails the request with `502` and `error="malformed HTTP response"`. A reply that breaks after its headers were sent to the client, so the status in the log is the one that was sent, has `error="read upstream response: malformed HTTP response"` for a bad chunk length, a malformed trailer, or a connection that closes inside the trailer, and `read upstream response: <error>` for a failure of the connection, such as `read upstream response: unexpected EOF`. When the plain HTTP request goes through an HTTP/2 tunnel, which an agent or an HTTP/2 upstream proxy uses, a failure of the tunnel is logged as the tunnel's error, such as `stream error: stream ID 3; INTERNAL_ERROR`, with the same prefix once the body has started.
 - The logs never contain what a peer sent in a reply. A status is the code with its standard text, not the reason text of the status line, such as `502 Bad Gateway` in `upstream CONNECT failed: 502 Bad Gateway`. An HTTP/2 error has its code but not the text that the peer put in it, such as `stream error: stream ID 3; PROTOCOL_ERROR`, or `debug=""` for a GOAWAY frame. This holds for every error above, and for the HTTP/2 errors of upstream proxies, of the tunnel to an agent, and of the agent's own connection to the reverse proxy. The messages of Go libraries have their quoted text replaced, see [Main log](logging.md#main-log).
 
 ## Client buffers
 
-`pending_buffer`, `stream_buffer`, and `connection_buffer` in `listeners` set how much data the program takes in from its clients. All are in KiB. In `reverse-proxy`, they apply to the addresses in `listen` only. The agent addresses have no settings for this, and a connection that sends too much before the agent authenticates is closed. See [Repeated events](logging.md#repeated-events) for the line in the access log.
+`pending_buffer`, `stream_buffer`, and `connection_buffer` in `listeners` set how much data the program takes in from its clients. All are in KiB. In `reverse-proxy`, `pending_buffer` applies to agents in the same way, until they have registered. The data of their tunnels is limited by the [tunnel buffer](#tunnel-buffer) instead.
 
 ### Before the first accepted request
 
@@ -162,7 +162,7 @@ All requests that use one upstream proxy share one HTTP/2 connection to it when 
 
 ## The agent link
 
-The agent connects out to the reverse proxy with one HTTP/2 connection, the link. Each tunnel that the reverse proxy opens through the agent is one stream on it. See [Reverse proxy and agent](reverse-proxy.md). The `agent_link` group has the same keys in `reverse-proxy` and in `agent`.
+The agent connects out to the reverse proxy and [registers](reverse-proxy.md#how-an-agent-registers). Its connection then becomes one HTTP/2 connection, the link. Each tunnel that the reverse proxy opens through the agent is one stream on it. See [Reverse proxy and agent](reverse-proxy.md). The `agent_link` group has the same keys in `reverse-proxy` and in `agent`, except for `shutdown_timeout`, which only `reverse-proxy` has.
 
 `agent_link.ping_idle` and `agent_link.ping_timeout` check the link with HTTP/2 PING frames, in the same way as for [idle connections](#idle-connections). When a check fails, the agent connects again.
 
@@ -182,6 +182,10 @@ A change of `max_tunnels` in `reverse-proxy` applies to new requests as soon as 
 When a tunnel has this much data waiting, only that tunnel waits. The link has room for every tunnel to fill its window, which is `max_tunnels` x `tunnel_buffer`, so one stalled tunnel never blocks the others. This is also the most memory that the tunnels of a link can hold on each side. The program rejects a configuration where `max_tunnels` x `tunnel_buffer` is more than the largest HTTP/2 window, and the error names both keys.
 
 The window also limits the speed of one tunnel. A sender has to wait for the window to be read and acknowledged, so the speed of one tunnel is at most about `tunnel_buffer` divided by the round trip time between the reverse proxy and the agent. With a buffer of 1 MiB and a round trip of 100 ms, that is about 84 Mbit/s. A larger buffer allows a higher speed on a long link, and it raises the memory that each stalled tunnel can hold.
+
+### Asking an agent to exit
+
+When another agent takes the place of an agent, or its upstream is removed, the reverse proxy asks the agent to exit. See [Agent connections](reverse-proxy.md#agent-connections). `agent_link.shutdown_timeout` is the time that the agent has to disconnect by itself. After that, the reverse proxy closes the connection.
 
 ## Reload
 

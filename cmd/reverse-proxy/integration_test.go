@@ -118,7 +118,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
 			defaults["ip"] = "edge"
 		}
-		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": []any{map[string]any{"cert": cert, "key": key}}, "shutdown_timeout": 1}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
+		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": []any{map[string]any{"cert": cert, "key": key}}}, "advanced": map[string]any{"agent_link": map[string]any{"shutdown_timeout": 1}}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
 		data, err := json.Marshal(value)
 		if err != nil {
 			t.Fatal(err)
@@ -318,7 +318,8 @@ func TestEndToEndUnencryptedAgentAndH2CClient(t *testing.T) {
 	clientAddress, agentAddress := freeAddress(t), freeAddress(t)
 	cfgData, err := json.Marshal(map[string]any{
 		"listen":         listenObject(t, clientAddress),
-		"agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "shutdown_timeout": 1},
+		"agent_listener": map[string]any{"listen": listenObject(t, agentAddress)},
+		"advanced":       map[string]any{"agent_link": map[string]any{"shutdown_timeout": 1}},
 		"proxy": map[string]any{
 			"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": "secret"}}},
 			"defaults":  map[string]any{"ip": "edge"},

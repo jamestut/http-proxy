@@ -856,7 +856,7 @@ func connectH1(ctx context.Context, conn net.Conn, auth *Credential, target stri
 		conn.Close()
 		return nil, err
 	}
-	resp, reader, err := peerhttp.ReadConnectResponse(conn, req)
+	resp, reader, err := peerhttp.ReadResponse(conn, req)
 	if err != nil {
 		conn.Close()
 		if errors.Is(err, peerhttp.ErrHeadersTooLarge) || errors.Is(err, peerhttp.ErrMalformedResponse) {

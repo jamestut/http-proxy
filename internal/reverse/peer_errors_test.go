@@ -2,15 +2,9 @@ package reverse
 
 import (
 	"context"
-	"crypto/tls"
-	"io"
-	"net"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 
 	"http-proxy/internal/peerhttp/peertest"
 )
@@ -23,15 +17,19 @@ import (
 // the agent logs for each failed attempt has none of it, and the attempts are
 // still counted as one failure.
 func TestRegistrationErrorsHaveNothingTheReverseProxySent(t *testing.T) {
-	for _, mode := range peertest.Modes {
-		t.Run(mode.String(), func(t *testing.T) {
-			address := "http://" + peertest.Listen(t, mode)
+	for name, tc := range map[string]struct{ reply, want string }{
+		"reason":           {"HTTP/1.1 503 secret bytes\r\nContent-Length: 6\r\n\r\nsecret", "registration failed: 503 Service Unavailable"},
+		"not HTTP":         {"secret bytes\r\n\r\n", "registration failed: malformed HTTP response"},
+		"bad header":       {"HTTP/1.1 101 OK\r\nsecret bytes\r\n\r\n", "registration failed: malformed HTTP response"},
+		"long header":      {"HTTP/1.1 101 OK\r\nX: " + strings.Repeat("secret", 20<<10) + "\r\n\r\n", "registration failed: response headers larger than 64 KiB"},
+		"another protocol": {"HTTP/1.1 101 OK\r\nConnection: Upgrade\r\nUpgrade: secret\r\n\r\n", "registration failed: the server switched to another protocol"},
+		"another server":   {"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "registration failed: 404 Not Found"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			address := connectProxy(t, tc.reply).String()
 			connected, stopped, err := runOnce(context.Background(), ClientOptions{Address: address, Username: "agent", Password: "secret", ConnectTimeout: 5 * time.Second})
-			if err == nil || connected || stopped {
-				t.Fatalf("runOnce = %v, %v, %v", connected, stopped, err)
-			}
-			if strings.Contains(err.Error(), "secret") {
-				t.Errorf("the error has what the reverse proxy sent: %v", err)
+			if err == nil || err.Error() != tc.want || connected || stopped {
+				t.Fatalf("runOnce = %v, %v, %v, want %q", connected, stopped, err, tc.want)
 			}
 
 			logger, logs, clock := testLoggerClock(t)
@@ -64,44 +62,16 @@ func TestDialErrorsHaveNothingTheAgentSent(t *testing.T) {
 			address := startH2CServer(t, s.Handler())
 
 			// The agent: registers, and then serves HTTP/2 on the stream.
-			tr := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, network, addr)
-			}}
-			defer tr.CloseIdleConnections()
-			pr, pw := io.Pipe()
-			defer pw.Close()
-			req, err := http.NewRequest(http.MethodPost, address, pr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.SetBasicAuth("agent", "secret")
-			resp, err := tr.RoundTrip(req)
-			if err != nil || resp.StatusCode != http.StatusOK {
-				t.Fatalf("registration: %v %v", resp, err)
-			}
-			defer resp.Body.Close()
+			c := registerRaw(t, address)
 			go func() {
-				_ = peertest.Serve(struct {
-					io.Reader
-					io.Writer
-				}{resp.Body, pw}, mode)
+				_ = peertest.Serve(c, mode)
 				// The agent is gone after its answer, as a peer that closes
 				// the link would be.
 				if mode == peertest.GoAway {
-					pw.Close()
+					c.Close()
 				}
 			}()
-			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-				s.mu.Lock()
-				connected := s.sessions["agent"] != nil
-				s.mu.Unlock()
-				if connected {
-					break
-				}
-				if time.Now().After(deadline) {
-					t.Fatal("the agent did not connect")
-				}
-			}
+			waitRegistered(t, s)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			conn, err := s.Dial(ctx, "agent", "example.com:80")
@@ -115,23 +85,3 @@ func TestDialErrorsHaveNothingTheAgentSent(t *testing.T) {
 		})
 	}
 }
-
-// The carrier of the link gives the HTTP/2 server on it, which logs what it
-// gets, the errors of the stream without what the peer put in them.
-func TestCarrierReadErrorsHaveNothingThePeerSent(t *testing.T) {
-	goAway := http2.GoAwayError{LastStreamID: 1, ErrCode: http2.ErrCodeNo, DebugData: "secret"}
-	c := newCarrier(errReader{goAway}, io.Discard)
-	_, err := c.Read(make([]byte, 1))
-	if err == nil || strings.Contains(err.Error(), "secret") {
-		t.Errorf("Read error = %v", err)
-	}
-	c = newCarrier(errReader{io.EOF}, io.Discard)
-	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
-		t.Errorf("Read error = %v, want io.EOF", err)
-	}
-}
-
-type errReader struct{ err error }
-
-func (r errReader) Read([]byte) (int, error) { return 0, r.err }
-func (r errReader) Close() error             { return nil }

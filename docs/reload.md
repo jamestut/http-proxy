@@ -56,6 +56,14 @@ http-proxy: reload: config /etc/http-proxy/config.json: proxy.tls: switching the
 reverse-proxy: reload: config /etc/http-proxy/reverse-proxy.json: agent_listener.tls: switching the agent listener between HTTP and HTTPS requires a restart
 ```
 
+## Adding or removing the agent listener
+
+In `reverse-proxy`, adding or removing `agent_listener` needs a restart, because it decides whether agents have their own addresses or [share those of clients](reverse-proxy.md#one-port-for-clients-and-agents). A reload that does this is rejected:
+
+```text
+reverse-proxy: reload: config /etc/http-proxy/reverse-proxy.json: agent_listener: adding or removing the agent listener requires a restart
+```
+
 ## Certificates
 
 The certificates that a program serves to clients (`proxy.tls`) and those that `reverse-proxy` serves to agents (`agent_listener.tls`) can change on a reload. You can add, remove, and reorder the entries of a list. To renew a certificate, replace its files, or point the keys at new files, and run `reload`. TLS handshakes after the reload use the new list, and connections that are already open keep the certificate they have, even if it is no longer in the list. See [Several certificates](tls.md#several-certificates) for how the program chooses one.
@@ -66,6 +74,8 @@ The program compares the loaded certificates and keys and their order, not the f
 proxy.tls changed; the new certificates apply to clients that connect afterwards, and connections already open keep the one they have
 agent_listener.tls changed; the new certificates apply to agents that connect afterwards, and connections already open keep the one they have
 ```
+
+If clients and agents [share the addresses](reverse-proxy.md#one-port-for-clients-and-agents), the list is `proxy.tls`, and the line says `clients and agents that connect afterwards`.
 
 If any of the files cannot be loaded, the reload is rejected and the old certificates stay. Adding or removing `proxy.tls` or `agent_listener.tls` as a whole is not a change of certificates. See [Switching between HTTP and HTTPS](#switching-between-http-and-https).
 

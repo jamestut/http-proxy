@@ -131,6 +131,7 @@ func TestAdvancedAgentLinkConfig(t *testing.T) {
 		`,"advanced":{"agent_link":{"tunnel_buffer":63}}`:                      "advanced.agent_link.tunnel_buffer: must be at least 64 KiB, not 63",
 		`,"advanced":{"agent_link":{"max_tunnels":2049,"tunnel_buffer":1024}}`: "advanced.agent_link: max_tunnels x tunnel_buffer must not be more than 2097151 KiB, but is 2049 x 1024 KiB",
 		`,"advanced":{"agent_link":{"ping_idle":0}}`:                           "advanced.agent_link.ping_idle: must be a number of seconds greater than 0, not 0",
+		`,"advanced":{"agent_link":{"shutdown_timeout":5}}`:                    `advanced.agent_link: unknown field "shutdown_timeout"`,
 		`,"advanced":{"agent_link":{"bogus":1}}`:                               `advanced.agent_link: unknown field "bogus"`,
 	} {
 		if _, err := load(advancedObject); err == nil || err.Error() != "config "+path+": "+want {

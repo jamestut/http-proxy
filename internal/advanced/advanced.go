@@ -32,8 +32,13 @@ const (
 	Targets
 	// Upstreams are the shared HTTP/2 connections to upstream proxies.
 	Upstreams
-	// AgentLink is the HTTP/2 connection between a reverse proxy and an agent.
+	// AgentLink is the HTTP/2 connection between a reverse proxy and an agent,
+	// for the agent.
 	AgentLink
+	// ReverseAgentLink is the same connection for the reverse proxy. The group
+	// has the key and the settings of AgentLink, and those that only the
+	// reverse proxy has. A program accepts one of the two.
+	ReverseAgentLink
 	// TCP is the tuning of every TCP connection.
 	TCP
 )
@@ -83,6 +88,7 @@ var groups = []groupDef{
 	define("targets", Targets, parseTargets, nil, nil),
 	define("upstreams", Upstreams, parseUpstreams, nil, nil),
 	define("agent_link", AgentLink, parseAgentLink, nil, nil),
+	define("agent_link", ReverseAgentLink, parseReverseAgentLink, nil, nil),
 	define("tcp", TCP, parseTCP, nil, warnTCP),
 }
 

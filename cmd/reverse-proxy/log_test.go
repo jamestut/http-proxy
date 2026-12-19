@@ -25,6 +25,9 @@ type logTestEnv struct {
 	key     string
 	clients string
 	agents  string
+	// shared leaves agent_listener out of the configuration, so that agents use
+	// the addresses of the clients.
+	shared bool
 	// clientAddrs and agentAddrs are the listen addresses that write puts in
 	// the configuration. They default to clients and agents.
 	clientAddrs []string
@@ -69,13 +72,16 @@ func (e *logTestEnv) write(agentListener map[string]any, log map[string]any) {
 	link := map[string]any{}
 	for k, v := range agentListener {
 		switch k {
-		case "ping_idle", "ping_timeout", "max_tunnels", "tunnel_buffer":
+		case "ping_idle", "ping_timeout", "max_tunnels", "tunnel_buffer", "shutdown_timeout":
 			link[k] = v
 		default:
 			listener[k] = v
 		}
 	}
 	value := map[string]any{"listen": listenObject(e.t, clientAddrs...), "agent_listener": listener, "log": log, "proxy": map[string]any{}}
+	if e.shared {
+		delete(value, "agent_listener")
+	}
 	if e.proxy != nil {
 		value["proxy"] = e.proxy
 	}
@@ -105,8 +111,9 @@ func (e *logTestEnv) start() *service {
 		e.t.Fatal(err)
 	}
 	e.t.Cleanup(func() {
-		s.clientListener.Close()
-		s.agentListener.Close()
+		for _, g := range s.listeners() {
+			g.Close()
+		}
 		s.reverse.Close()
 		s.log.Close()
 	})

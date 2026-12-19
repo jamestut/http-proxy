@@ -15,6 +15,8 @@ const (
 	// MinTunnelBuffer is the smallest tunnel_buffer, in KiB. It is the
 	// default HTTP/2 window, which a smaller receive buffer could not use.
 	MinTunnelBuffer = 64
+	// DefaultShutdownTimeout is how long an agent has to exit.
+	DefaultShutdownTimeout = 5 * time.Second
 	// MaxLinkWindow is the largest number of KiB that max_tunnels x
 	// tunnel_buffer may reach: the largest HTTP/2 window is 2^31-1 bytes.
 	MaxLinkWindow = 2097151
@@ -33,6 +35,9 @@ type AgentLinkConfig struct {
 	PingIdle time.Duration
 	// PingTimeout is how long to wait for the reply to that frame.
 	PingTimeout time.Duration
+	// ShutdownTimeout is how long the reverse proxy waits for an agent that it
+	// asked to exit. It is zero in the agent, which does not have the setting.
+	ShutdownTimeout time.Duration
 }
 
 type agentLinkRaw struct {
@@ -40,6 +45,13 @@ type agentLinkRaw struct {
 	TunnelBuffer *int `json:"tunnel_buffer"`
 	PingIdle     *int `json:"ping_idle"`
 	PingTimeout  *int `json:"ping_timeout"`
+}
+
+// reverseAgentLinkRaw is agentLinkRaw with the settings that only the reverse
+// proxy has.
+type reverseAgentLinkRaw struct {
+	agentLinkRaw
+	ShutdownTimeout *int `json:"shutdown_timeout"`
 }
 
 // WithDefaults fills in the settings that are zero.
@@ -99,13 +111,26 @@ func parseAgentLink(cfg *Config, raw *agentLinkRaw) error {
 	return err
 }
 
+func parseReverseAgentLink(cfg *Config, raw *reverseAgentLinkRaw) error {
+	if raw == nil {
+		raw = &reverseAgentLinkRaw{}
+	}
+	err := parseAgentLink(cfg, &raw.agentLinkRaw)
+	if err != nil {
+		return err
+	}
+	cfg.AgentLink.ShutdownTimeout, err = configfile.Seconds(Field+".agent_link.shutdown_timeout", raw.ShutdownTimeout, DefaultShutdownTimeout)
+	return err
+}
+
 // AgentLinkChanges returns the key paths of the "agent_link" settings that
 // differ between two configurations and apply only to agent connections made
 // after a reload, which the programs log a warning for, each in its own words.
 // The reverse proxy applies max_tunnels to new requests, so it passes
 // maxTunnelsLater false, and the agent, which applies it to the next
 // connection, passes true. The group has no generic warning in WarnReload for
-// this reason.
+// this reason. The shutdown timeout applies to every agent that is asked to exit
+// later, so it is not among them.
 func AgentLinkChanges(old, cur AgentLinkConfig, maxTunnelsLater bool) []string {
 	const field = Field + ".agent_link."
 	var changed []string

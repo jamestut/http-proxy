@@ -204,9 +204,9 @@ const (
 	KindGoAway
 	// KindSettingsTimeout is a peer that did not send HTTP/2 SETTINGS in time.
 	KindSettingsTimeout
-	// KindHTTP2Required is a request to the agent listener that is not an
-	// HTTP/2 POST.
-	KindHTTP2Required
+	// KindUpgradeRequired is a request to the agent listener that is not the
+	// registration of an agent.
+	KindUpgradeRequired
 	// KindAuthBlocked is a login that was refused because its address failed
 	// too often.
 	KindAuthBlocked
@@ -216,9 +216,6 @@ const (
 	// KindMaxPending is a connection that was closed because too many from its
 	// address have no accepted request. The detail is the limit.
 	KindMaxPending
-	// KindPendingRead is a connection that was closed for sending too much
-	// without an accepted request. The detail is the limit with its unit.
-	KindPendingRead
 )
 
 // text is what a summary says about events of a kind. The detail is empty in
@@ -251,8 +248,8 @@ func (k Kind) text(detail string) string {
 		return "http2: received GOAWAY"
 	case KindSettingsTimeout:
 		return "timeout waiting for SETTINGS frames"
-	case KindHTTP2Required:
-		return "HTTP/2 POST required"
+	case KindUpgradeRequired:
+		return "agent upgrade required"
 	case KindAuthBlocked:
 		return "too many failed logins"
 	case KindMaxConnections:
@@ -265,11 +262,6 @@ func (k Kind) text(detail string) string {
 			return "closed: over advanced.listeners.max_pending_per_address"
 		}
 		return "closed: over the limit of " + detail + " pending connections from one address (advanced.listeners.max_pending_per_address)"
-	case KindPendingRead:
-		if detail == "" {
-			return "closed: sent too much without an accepted request"
-		}
-		return "closed: sent more than " + detail + " without an accepted request"
 	}
 	return ""
 }

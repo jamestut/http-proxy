@@ -41,7 +41,7 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 	if got := strings.Join(cfg.agentListen.Strings(), " "); got != "127.0.0.1:8443 [::1]:8443" || !cfg.agentListen.Default {
 		t.Fatalf("agent listen defaults = %s", got)
 	}
-	if cfg.shutdown != 5*time.Second || cfg.advanced.AgentLink != (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second}) {
+	if cfg.shared || cfg.advanced.AgentLink != (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, ShutdownTimeout: 5 * time.Second}) {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 	for _, value := range []any{
@@ -57,8 +57,22 @@ func TestConfigDefaultsAndValidation(t *testing.T) {
 			t.Fatalf("plain agent_listener %v: serves a certificate", value)
 		}
 	}
+	// Without an agent listener, agents share the addresses of the clients, and
+	// the default agent addresses are free to use.
 	for _, value := range []any{
-		map[string]any{"proxy": map[string]any{}},
+		map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "proxy": map[string]any{"tls": tls}},
+		map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": nil, "proxy": map[string]any{"tls": tls}},
+	} {
+		write(value)
+		shared, err := loadConfig(path)
+		if err != nil {
+			t.Fatalf("shared %v: %v", value, err)
+		}
+		if !shared.shared || shared.certificates != nil || len(shared.agentListen.Addrs) != 0 || len(shared.proxy.Certificates) != 1 {
+			t.Fatalf("shared %v: %+v", value, shared)
+		}
+	}
+	for _, value := range []any{
 		map[string]any{"agent_listener": map[string]any{"tls": tls, "ping_idle": 30}, "proxy": map[string]any{}},
 		map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"agent": map[string]any{"host": "http://localhost"}}}},
 		map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "unknown": true},
@@ -81,7 +95,6 @@ func TestConfigErrorMessages(t *testing.T) {
 		value any
 		want  string
 	}{
-		{map[string]any{"proxy": map[string]any{}}, "agent_listener: is required"},
 		{map[string]any{"agent_listener": map[string]any{"tls": []any{map[string]any{"key": key}}}, "proxy": map[string]any{}}, "agent_listener.tls[0].cert: is required"},
 		{map[string]any{"agent_listener": map[string]any{"tls": []any{map[string]any{"cert": cert}}}, "proxy": map[string]any{}}, "agent_listener.tls[0].key: is required"},
 		{map[string]any{"agent_listener": map[string]any{"tls": []any{tls[0], map[string]any{"cert": cert, "key": ""}}}, "proxy": map[string]any{}}, "agent_listener.tls[1].key: must not be empty"},
@@ -93,7 +106,8 @@ func TestConfigErrorMessages(t *testing.T) {
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "advanced": map[string]any{"agent_link": map[string]any{"ping_idle": "30s"}}}, "advanced.agent_link.ping_idle: must be a number, not a string"},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "advanced": map[string]any{"agent_link": map[string]any{"ping_timeout": 1.5}}}, "advanced.agent_link.ping_timeout: must be a whole number, not 1.5"},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "advanced": map[string]any{"agent_link": map[string]any{"ping_idle": 0}}}, "advanced.agent_link.ping_idle: must be a number of seconds greater than 0, not 0"},
-		{map[string]any{"agent_listener": map[string]any{"tls": tls, "shutdown_timeout": -1}, "proxy": map[string]any{}}, "agent_listener.shutdown_timeout: must be a number of seconds greater than 0, not -1"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls, "shutdown_timeout": 5}, "proxy": map[string]any{}}, `agent_listener: unknown field "shutdown_timeout"`},
+		{map[string]any{"proxy": map[string]any{}, "advanced": map[string]any{"agent_link": map[string]any{"shutdown_timeout": -1}}}, "advanced.agent_link.shutdown_timeout: must be a number of seconds greater than 0, not -1"},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}, "advanced": map[string]any{"agent_link": map[string]any{"ping_timeout": 9223372037}}}, "advanced.agent_link.ping_timeout: is too large"},
 		{map[string]any{"listen": "127.0.0.1:8080", "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen: must be an array, not a string"},
 		{map[string]any{"listen": []any{}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, "listen: must not be empty"},

@@ -1,6 +1,7 @@
 package reverse
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -61,7 +61,7 @@ type Server struct {
 }
 type session struct {
 	cc     *http2.ClientConn
-	conn   *carrier
+	conn   *linkConn
 	done   chan struct{}
 	remote string
 	// tunnels is how many tunnels are open on the connection. Server.mu
@@ -75,7 +75,7 @@ type session struct {
 // NewServer returns a server that logs to log, which may be nil.
 func NewServer(auth func(string, string) (string, bool), shutdownTimeout time.Duration, log *logging.Logger) *Server {
 	if shutdownTimeout <= 0 {
-		shutdownTimeout = 5 * time.Second
+		shutdownTimeout = advanced.DefaultShutdownTimeout
 	}
 	return &Server{auth: auth, timeout: shutdownTimeout, sessions: make(map[string]*session), log: log}
 }
@@ -89,7 +89,7 @@ func (s *Server) SetAuthLimiter(limiter *authlimit.Limiter) {
 // SetShutdownTimeout configures the time allowed for subsequent terminations.
 func (s *Server) SetShutdownTimeout(timeout time.Duration) {
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = advanced.DefaultShutdownTimeout
 	}
 	s.mu.Lock()
 	s.timeout = timeout
@@ -144,12 +144,13 @@ func (s *Server) rejectBlocked(w http.ResponseWriter, r *http.Request, wait time
 
 // WaitIdle waits until every request of an agent that the handler has served
 // has returned, or until deadline, which a program that stops calls once its
-// listener for agents has closed its connections. The HTTP/2 server does not
-// wait for its handlers, and the handler of an agent's connection logs that it
-// ended, so that line would be lost if the log were closed first. If requests
-// are still running at the deadline, it logs one warning and returns. event
-// completes the sentence "N requests of agents were still running <event>",
-// see proxy.Handler.
+// listener for agents has closed its connections. An agent's connection is a
+// hijacked HTTP/1.1 connection, which http.Server no longer tracks, so shutting
+// the server down does not wait for its handler. That handler logs that the
+// connection ended, so that line would be lost if the log were closed first. If
+// requests are still running at the deadline, it logs one warning and returns.
+// event completes the sentence "N requests of agents were still running
+// <event>", see proxy.Handler.
 func (s *Server) WaitIdle(event func() string, deadline time.Time) {
 	if n := s.handlers.Wait(deadline); n == 1 {
 		s.log.Warnf("1 request of an agent was still running %s; its log line is lost", event())
@@ -161,8 +162,13 @@ func (s *Server) WaitIdle(event func() string, deadline time.Time) {
 func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handlers.Begin()
 	defer s.handlers.End()
-	if r.ProtoMajor != 2 || r.Method != http.MethodPost {
-		rejectAccess(s.log, w, r, agentRoute, "HTTP/2 POST required", http.StatusHTTPVersionNotSupported, true, logging.NewEvent(logging.KindHTTP2Required, "", "HTTP/2 POST required"))
+	if !canUpgrade(r) {
+		if r.ProtoMajor == 1 {
+			// HTTP/2 has no such header.
+			w.Header().Set("Upgrade", linkProtocol)
+		}
+		const message = "agent upgrade required"
+		rejectAccess(s.log, w, r, agentRoute, message, http.StatusUpgradeRequired, true, logging.NewEvent(logging.KindUpgradeRequired, "", message))
 		return
 	}
 	user, pass, err := proxy.ParseBasic(r.Header.Get("Authorization"))
@@ -195,12 +201,6 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	listen.MarkAccepted(r.Context())
-	f, ok := w.(http.Flusher)
-	if !ok {
-		s.replace.Unlock()
-		rejectAccess(s.log, w, r, agentRoute, "streaming unavailable", http.StatusInternalServerError, false, nil)
-		return
-	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -211,42 +211,41 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	link := s.agentLink.WithDefaults()
 	s.mu.Unlock()
 	s.replace.Unlock()
-	controller := http.NewResponseController(w)
-	if err := controller.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
-		rejectAccess(s.log, w, r, agentRoute, "streaming deadline unavailable", http.StatusInternalServerError, false, nil)
+	conn, rw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		rejectAccess(s.log, w, r, agentRoute, "connection upgrade unavailable", http.StatusInternalServerError, true, err)
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	f.Flush()
-	c := newCarrier(r.Body, flushWriter{w, f})
-	tr, err := linkTransport(&http.HTTP2Config{
-		MaxReceiveBufferPerStream:     link.StreamWindow(),
-		MaxReceiveBufferPerConnection: clientConnWindow(link.ConnWindow()),
-		SendPingTimeout:               link.PingIdle,
-		PingTimeout:                   link.PingTimeout,
-	})
-	var cc *http2.ClientConn
-	if err == nil {
-		cc, err = tr.NewClientConn(c)
+	// From here on, a failure has no reply, and is only in the access log.
+	fail := func(err error) {
+		s.log.Access(logging.AccessRecord{
+			Client:  r.RemoteAddr,
+			Request: logging.RequestLine(r),
+			Status:  http.StatusSwitchingProtocols,
+			Route:   agentRoute,
+			Err:     err,
+		})
 	}
-	if err == nil {
-		err = controller.SetWriteDeadline(time.Time{})
-	}
+	c := newLinkConn(conn)
+	cc, err := openLink(c, rw, link)
 	if err != nil {
-		if cc != nil {
-			cc.Close()
-		}
 		c.Close()
+		fail(fmt.Errorf("agent link: %w", peerhttp.ConnError(err)))
 		return
 	}
 	s.replace.Lock()
 	currentName, valid := s.auth(user, pass)
 	s.mu.Lock()
-	if s.closed || !valid || currentName != name {
+	if closed := s.closed; closed || !valid || currentName != name {
 		s.mu.Unlock()
 		s.replace.Unlock()
 		cc.Close()
 		c.Close()
+		if closed {
+			fail(errors.New("server closed"))
+		} else {
+			fail(errors.New("the credentials changed while the agent connected"))
+		}
 		return
 	}
 	sess := &session{cc: cc, conn: c, done: make(chan struct{}), remote: r.RemoteAddr, user: user, pass: pass}
@@ -260,10 +259,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.log.Infof("agent %q connected from %s", name, sess.remote)
 	}
 	s.replace.Unlock()
-	select {
-	case <-r.Context().Done():
-	case <-c.done:
-	}
+	<-c.done
 	cc.Close()
 	c.Close()
 	s.mu.Lock()
@@ -277,6 +273,43 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	close(sess.done)
 }
+
+// openLink accepts the registration of an agent on the hijacked connection c,
+// and returns the client of the link. rw holds what the server read from the
+// connection already.
+func openLink(c *linkConn, rw *bufio.ReadWriter, link advanced.AgentLinkConfig) (*http2.ClientConn, error) {
+	if err := c.unread(rw.Reader); err != nil {
+		return nil, err
+	}
+	tr, err := linkTransport(&http.HTTP2Config{
+		MaxReceiveBufferPerStream:     link.StreamWindow(),
+		MaxReceiveBufferPerConnection: clientConnWindow(link.ConnWindow()),
+		SendPingTimeout:               link.PingIdle,
+		PingTimeout:                   link.PingTimeout,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return nil, err
+	}
+	if _, err := rw.WriteString(acceptUpgrade); err != nil {
+		return nil, err
+	}
+	if err := rw.Flush(); err != nil {
+		return nil, err
+	}
+	cc, err := tr.NewClientConn(c)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetWriteDeadline(time.Time{}); err != nil {
+		cc.Close()
+		return nil, err
+	}
+	return cc, nil
+}
+
 func (s *Server) stop(sess *session) {
 	s.mu.Lock()
 	timeout := s.timeout
@@ -674,27 +707,7 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	useTLS := u.Scheme == "https"
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	defer pw.Close()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, u.String(), pr)
-	if err != nil {
-		return false, false, err
-	}
-	req.SetBasicAuth(opts.Username, opts.Password)
 	link := opts.AgentLink.WithDefaults()
-	tr, err := linkTransport(&http.HTTP2Config{
-		// The reverse proxy's reply carries the whole link from the reverse
-		// proxy to this agent. See TuneAgentServer for why its windows are
-		// as large as HTTP/2 allows.
-		MaxReceiveBufferPerStream:     maxWindow,
-		MaxReceiveBufferPerConnection: clientConnWindow(maxWindow),
-		SendPingTimeout:               link.PingIdle,
-		PingTimeout:                   link.PingTimeout,
-	})
-	if err != nil {
-		return false, false, err
-	}
 	port := u.Port()
 	if port == "" {
 		port = "80"
@@ -722,43 +735,23 @@ func runOnce(ctx context.Context, opts ClientOptions) (connected, stopped bool, 
 	if err != nil {
 		return false, false, timedOut(err)
 	}
-	cc, err := tr.NewClientConn(conn)
-	if err != nil {
-		conn.Close()
-		return false, false, timedOut(peerhttp.ConnError(err))
-	}
-	defer cc.Close()
-	resp, err := cc.RoundTrip(req)
-	// The error of an HTTP/2 connection can quote what the reverse proxy sent.
-	err = peerhttp.ConnError(err)
+	c := newLinkConn(conn)
+	defer c.Close()
+	status, err := register(requestCtx, c, u.Host, opts.Username, opts.Password)
 	if hook := registerHook.Load(); hook != nil {
 		(*hook)()
 	}
-	if timer != nil && timer.Stop() {
-		// The timer fired as the reply arrived, so the context of the
-		// registration is canceled and the connection would not work.
-		if resp != nil {
-			resp.Body.Close()
-		}
-		if err == nil || errors.Is(err, context.Canceled) {
-			err = context.DeadlineExceeded
-		}
+	// A timer that fired as the reply arrived fails the registration too.
+	if err = timedOut(err); err != nil {
 		return false, false, err
 	}
-	if err != nil {
-		return false, false, err
+	if status == http.StatusUnauthorized {
+		return false, false, fmt.Errorf("the reverse proxy rejected the credentials for %q (%s)", opts.Username, peerhttp.Status(status))
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		resp.Body.Close()
-		return false, false, fmt.Errorf("the reverse proxy rejected the credentials for %q (%s)", opts.Username, peerhttp.Status(resp.StatusCode))
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return false, false, fmt.Errorf("registration failed: %s", peerhttp.Status(resp.StatusCode))
+	if status != http.StatusSwitchingProtocols {
+		return false, false, fmt.Errorf("registration failed: %s", peerhttp.Status(status))
 	}
 	opts.Log.Infof("connected to %s as %q", opts.Address, opts.Username)
-	c := newCarrier(resp.Body, pw)
-	defer c.Close()
 	exitRequested := make(chan struct{}, 1)
 	// exiting is set when the reverse proxy asks the agent to exit, before the
 	// reply that may end the link is sent.
@@ -858,9 +851,6 @@ func linkEndEvent(ctx context.Context, opts ClientOptions, exiting bool) string 
 	return "when the connection to " + opts.Address + " ended"
 }
 
-// maxWindow is the largest HTTP/2 flow control window, 2^31-1 bytes.
-const maxWindow = math.MaxInt32
-
 // initialWindow is the HTTP/2 window that every connection and stream starts
 // with.
 const initialWindow = 65535
@@ -887,42 +877,6 @@ func linkTransport(conf *http.HTTP2Config) (*http2.Transport, error) {
 	// precedence over this field.
 	tr.MaxHeaderListSize = peerhttp.MaxHeaderBytes
 	return tr, nil
-}
-
-// AgentPendingReadLimit is how many bytes the listener for agents reads from a
-// connection before its agent has logged in, see listen.Options. An agent sends
-// only the start of an HTTP/2 connection and the headers of its registration,
-// which are at most peerhttp.MaxHeaderBytes, until it has the reply.
-const AgentPendingReadLimit = 128 << 10
-
-// TuneAgentServer sets the HTTP/2 receive windows and stream limit of the
-// server that agents connect to, which must be the server of Server.Handler.
-//
-// An agent's registration is one HTTP/2 request whose body carries every
-// frame from the agent to the reverse proxy and whose reply carries every frame
-// back. This outer stream must not throttle the inner link: with net/http's
-// default window of 1 MiB per connection, the traffic of all tunnels together
-// could not exceed one window per round trip. So the windows of the outer
-// stream and connection are as large as HTTP/2 allows. This is safe for an
-// agent, because the inner link reads the outer stream continuously, so the
-// outer buffers stay nearly empty, and the inner windows, which
-// agent_link.tunnel_buffer and max_tunnels set, bound how much data waits in
-// memory for a tunnel that does not read.
-//
-// The windows also apply to a peer that has not logged in, and rejecting its
-// request does not keep it from filling them: it can leave the reply unread,
-// and net/http answers some requests without calling the handler. So the
-// listener of this server must limit what it reads from such a connection to
-// AgentPendingReadLimit. A connection carries one registration, so it is
-// allowed one stream at a time, which also limits what the headers of many
-// requests can take up.
-func TuneAgentServer(srv *http.Server) {
-	if srv.HTTP2 == nil {
-		srv.HTTP2 = &http.HTTP2Config{}
-	}
-	srv.HTTP2.MaxConcurrentStreams = 1
-	srv.HTTP2.MaxReceiveBufferPerStream = maxWindow
-	srv.HTTP2.MaxReceiveBufferPerConnection = maxWindow
 }
 
 func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, useTLS bool, proxy *url.URL, timeout time.Duration, tcp advanced.TCPConfig) (net.Conn, error) {
@@ -966,7 +920,7 @@ func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, use
 		if err = req.Write(c); err != nil {
 			return failHandshake(err)
 		}
-		resp, br, e := peerhttp.ReadConnectResponse(c, req)
+		resp, br, e := peerhttp.ReadResponse(c, req)
 		if e != nil {
 			if errors.Is(e, peerhttp.ErrHeadersTooLarge) || errors.Is(e, peerhttp.ErrMalformedResponse) {
 				e = fmt.Errorf("proxy CONNECT: %w", e)
@@ -993,81 +947,14 @@ func dialReverse(ctx context.Context, network, addr string, cfg *tls.Config, use
 	if conf.ServerName == "" {
 		conf.ServerName, _, _ = net.SplitHostPort(addr)
 	}
-	conf.NextProtos = []string{"h2"}
+	conf.NextProtos = []string{"http/1.1"}
 	tc := tls.Client(c, conf)
 	if err = tc.HandshakeContext(ctx); err != nil {
 		return fail(err)
 	}
-	if tc.ConnectionState().NegotiatedProtocol != "h2" {
-		return fail(errors.New("server did not negotiate HTTP/2"))
-	}
 	c.SetDeadline(time.Time{})
 	return tc, nil
 }
-
-type flushWriter struct {
-	w http.ResponseWriter
-	f http.Flusher
-}
-
-func (w flushWriter) Write(p []byte) (int, error) { n, err := w.w.Write(p); w.f.Flush(); return n, err }
-func (w flushWriter) Close() error {
-	return http.NewResponseController(w.w).SetWriteDeadline(time.Now().Add(-time.Second))
-}
-
-type carrier struct {
-	r       io.ReadCloser
-	w       io.Writer
-	done    chan struct{}
-	once    sync.Once
-	writeMu sync.Mutex
-}
-
-func newCarrier(r io.ReadCloser, w io.Writer) *carrier {
-	return &carrier{r: r, w: w, done: make(chan struct{})}
-}
-func (c *carrier) Read(p []byte) (int, error) {
-	n, e := c.r.Read(p)
-	if e != nil {
-		c.Close()
-		// The HTTP/2 server on the link logs what Read returns, and the errors
-		// of the HTTP/2 connection that this carries can quote what the peer sent.
-		e = peerhttp.ConnError(e)
-	}
-	return n, e
-}
-func (c *carrier) Write(p []byte) (int, error) {
-	c.writeMu.Lock()
-	select {
-	case <-c.done:
-		c.writeMu.Unlock()
-		return 0, net.ErrClosed
-	default:
-	}
-	n, e := c.w.Write(p)
-	c.writeMu.Unlock()
-	if e != nil {
-		c.Close()
-	}
-	return n, e
-}
-func (c *carrier) Close() error {
-	c.once.Do(func() {
-		close(c.done)
-		if w, ok := c.w.(io.Closer); ok {
-			w.Close()
-		}
-		c.r.Close()
-		c.writeMu.Lock()
-		c.writeMu.Unlock()
-	})
-	return nil
-}
-func (c *carrier) LocalAddr() net.Addr              { return dummyAddr("local") }
-func (c *carrier) RemoteAddr() net.Addr             { return dummyAddr("remote") }
-func (c *carrier) SetDeadline(time.Time) error      { return nil }
-func (c *carrier) SetReadDeadline(time.Time) error  { return nil }
-func (c *carrier) SetWriteDeadline(time.Time) error { return nil }
 
 type dummyAddr string
 

@@ -25,7 +25,7 @@ func serverWithAgent(t *testing.T, connectTimeout time.Duration, handler http.Ha
 	s := NewServer(nil, time.Second, nil)
 	s.SetConnectTimeout(connectTimeout)
 	client, server := net.Pipe()
-	c := newCarrier(client, client)
+	c := newLinkConn(client)
 	var requests atomic.Int32
 	done := make(chan struct{})
 	go func() {
@@ -159,11 +159,7 @@ func TestRegistrationClientLeavingIsNotADeadlineError(t *testing.T) {
 }
 
 func TestRegistrationTimerFiringAsTheReplyArrivesFails(t *testing.T) {
-	address := startH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-	}))
+	address := startH2CServer(t, upgradeHandler(func(c *linkConn) { _, _ = io.Copy(io.Discard, c) }))
 	end := time.Now().Add(300 * time.Millisecond)
 	hook := func() { time.Sleep(time.Until(end) + 100*time.Millisecond) }
 	registerHook.Store(&hook)

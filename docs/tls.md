@@ -12,7 +12,7 @@ By default `http-proxy` and `reverse-proxy` accept clients over plain HTTP, with
 
 Relative paths start from the directory of the configuration file. Clients must trust the certificate and use an `https://` proxy URL. The `agent` has no clients, so it does not accept `proxy.tls`.
 
-A self-signed certificate works if each client trusts it. [Create a certificate](reverse-proxy.md#2-create-a-certificate) shows how to make one. In `reverse-proxy`, `agent_listener.tls` is a list of the same kind, for serving agents over HTTPS.
+A self-signed certificate works if each client trusts it. [Create a certificate](reverse-proxy.md#2-create-a-certificate) shows how to make one. In `reverse-proxy`, `agent_listener.tls` is a list of the same kind, for serving agents over HTTPS. Without `agent_listener`, agents share the addresses of clients, and `proxy.tls` serves both. See [One port for clients and agents](reverse-proxy.md#one-port-for-clients-and-agents).
 
 Over HTTP/2, whether over plain HTTP (h2c) or HTTPS, a tunnel closes when the destination stops sending. Use HTTP/1.1 for protocols that keep sending to the destination after that. HTTP/2 clients reach `https://` destinations with CONNECT; over HTTPS, a non-CONNECT HTTP/2 request with the `https` scheme is rejected with `400`.
 

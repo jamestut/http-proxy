@@ -879,42 +879,30 @@ func TestPauseAuthTimerThatFiresDuringADrainDoesNothing(t *testing.T) {
 	pauseNoGoroutines(t)
 }
 
-func TestPauseListenersThatNeverPause(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		budget, readLimit int
-	}{
-		{"no pending buffer", 0, 0},
-		// The listener for agents closes over its read limit instead.
-		{"read limit", pauseBudget, 64 << 10},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ln, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			tl := newTrackedListener(ln)
-			tl.counter = &connCounter{limits: Limits{PendingBuffer: tc.budget}}
-			tl.pendingReadLimit = tc.readLimit
-			defer tl.closeAll()
-			client, err := net.Dial("tcp4", ln.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.Close()
-			conn, err := tl.Accept()
-			if err != nil {
-				t.Fatal(err)
-			}
-			go func() { _, _ = client.Write(make([]byte, 4*pauseBudget)) }()
-			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-			if _, err := io.ReadFull(conn, make([]byte, 4*pauseBudget)); err != nil {
-				t.Fatalf("reading past the pending buffer: %v", err)
-			}
-			conn.Close()
-			pauseWaitCounts(t, tl.counter, 0, 0, 0)
-		})
+func TestPauseListenerWithoutAPendingBufferNeverPauses(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
+	tl := newTrackedListener(ln)
+	tl.counter = &connCounter{}
+	defer tl.closeAll()
+	client, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	conn, err := tl.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = client.Write(make([]byte, 4*pauseBudget)) }()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(conn, make([]byte, 4*pauseBudget)); err != nil {
+		t.Fatalf("reading more than a pending buffer: %v", err)
+	}
+	conn.Close()
+	pauseWaitCounts(t, tl.counter, 0, 0, 0)
 }
 
 // gatedDeadline holds up the first SetReadDeadline after arm.

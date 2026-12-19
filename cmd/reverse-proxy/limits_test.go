@@ -1,15 +1,10 @@
 package main
 
 import (
-	"context"
-	"crypto/tls"
 	"io"
-	"net"
 	"net/http"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 )
 
 func TestReloadChangesLimitsOfBothListenSettings(t *testing.T) {
@@ -52,12 +47,8 @@ func TestReloadChangesLimitsOfBothListenSettings(t *testing.T) {
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
-	h2c := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, a string, _ *tls.Config) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, a)
-	}}
-	defer h2c.CloseIdleConnections()
 	plain := &http.Transport{DisableKeepAlives: true}
-	status := func(transport http.RoundTripper, method, url, header string) int {
+	status := func(method, url, header string) int {
 		t.Helper()
 		req, _ := http.NewRequest(method, url, nil)
 		req.SetBasicAuth("someone", "wrong")
@@ -65,7 +56,11 @@ func TestReloadChangesLimitsOfBothListenSettings(t *testing.T) {
 			req.Header.Set(header, req.Header.Get("Authorization"))
 			req.Header.Del("Authorization")
 		}
-		resp, err := (&http.Client{Transport: transport, Timeout: 3 * time.Second}).Do(req)
+		if header == "Authorization" {
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "reverse-agent-h2")
+		}
+		resp, err := (&http.Client{Transport: plain, Timeout: 3 * time.Second}).Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,9 +69,9 @@ func TestReloadChangesLimitsOfBothListenSettings(t *testing.T) {
 		return resp.StatusCode
 	}
 	client := func() int {
-		return status(plain, http.MethodGet, "http://"+e.clients+"/", "Proxy-Authorization")
+		return status(http.MethodGet, "http://"+e.clients+"/", "Proxy-Authorization")
 	}
-	agent := func() int { return status(h2c, http.MethodPost, "http://"+e.agents+"/", "Authorization") }
+	agent := func() int { return status(http.MethodPost, "http://"+e.agents+"/_reverse/register", "Authorization") }
 	for range 10 {
 		if got := client(); got != http.StatusProxyAuthRequired {
 			t.Fatalf("client: status %d", got)

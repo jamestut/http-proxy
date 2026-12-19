@@ -1,7 +1,6 @@
 package listen
 
 import (
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -40,13 +39,6 @@ type trackedListener struct {
 	counter *connCounter
 	// onRefused runs when a connection is closed for being over a limit.
 	onRefused func(net.Conn, *logging.Event)
-	// pendingReadLimit is how many bytes may be read from a connection that
-	// has made no accepted request. Zero means no limit. It does not change
-	// once the listener serves.
-	pendingReadLimit int
-	// onPendingReadLimit runs when a connection is closed for being over
-	// pendingReadLimit.
-	onPendingReadLimit func(*trackedConn, int)
 	// beforeAuthTimeout runs first in the auth timer's callback. Tests use
 	// it to make the timer race with acceptance and closing.
 	beforeAuthTimeout func(*trackedConn)
@@ -93,11 +85,7 @@ func (l *trackedListener) track(conn net.Conn, client netip.Prefix) (net.Conn, e
 		conn.Close()
 		return nil, net.ErrClosed
 	}
-	c := &trackedConn{Conn: conn, owner: l, client: client}
-	// A listener that closes a connection over a read limit never waits.
-	if l.pendingReadLimit == 0 {
-		c.pauseAt = l.counter.pendingBuffer()
-	}
+	c := &trackedConn{Conn: conn, owner: l, client: client, pauseAt: l.counter.pendingBuffer()}
 	l.conns[c] = struct{}{}
 	if l.authTimeout != nil {
 		if d := time.Duration(l.authTimeout.Load()); d > 0 {
@@ -227,42 +215,13 @@ func (c *trackedConn) stopAuthTimer() {
 	}
 }
 
-// errPendingReadLimit is the error of the read that took a pending connection
-// over its limit.
-var errPendingReadLimit = errors.New("too much data without an accepted request")
-
 // Read reads from the connection. While the connection is pending, it reads no
 // more than pauseAt bytes in total and then waits, which leaves the rest with
-// the sender. It also closes a pending connection that has sent more than the
-// read limit of its listener. The data of the read that goes over is dropped,
-// so the server never holds more than the limit for such a connection.
+// the sender.
 func (c *trackedConn) Read(p []byte) (int, error) {
-	if c.pauseAt > 0 {
-		return c.readPausing(p)
+	if c.pauseAt == 0 {
+		return c.Conn.Read(p)
 	}
-	n, err := c.Conn.Read(p)
-	if n > 0 && c.readLimited() {
-		limit := c.owner.pendingReadLimit
-		// leavePending fails if the connection was accepted or closed since.
-		if c.pendingRead.Add(int64(n)) > int64(limit) && c.leavePending(connClosed) {
-			if c.owner.onPendingReadLimit != nil {
-				c.owner.onPendingReadLimit(c, limit)
-			}
-			_ = c.Close()
-			return 0, errPendingReadLimit
-		}
-	}
-	return n, err
-}
-
-// readLimited reports whether what is read from the connection now counts
-// against a limit or the pause.
-func (c *trackedConn) readLimited() bool {
-	return c.owner != nil && (c.owner.pendingReadLimit > 0 || c.pauseAt > 0) && c.state.Load() == connPending
-}
-
-// readPausing is Read for a connection with a pauseAt.
-func (c *trackedConn) readPausing(p []byte) (int, error) {
 	room, err := c.waitForRoom()
 	if err != nil {
 		return 0, err
@@ -275,6 +234,12 @@ func (c *trackedConn) readPausing(p []byte) (int, error) {
 		c.pendingRead.Add(int64(n))
 	}
 	return n, err
+}
+
+// readLimited reports whether what is read from the connection now counts
+// towards pauseAt.
+func (c *trackedConn) readLimited() bool {
+	return c.pauseAt > 0 && c.state.Load() == connPending
 }
 
 // waitForRoom returns how many bytes may be read, or zero if there is no bound.

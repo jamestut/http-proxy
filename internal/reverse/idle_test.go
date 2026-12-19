@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -100,13 +99,10 @@ func TestRunWaitsForRunningRequestsWhenTheLinkEnds(t *testing.T) {
 // connection, so what the HTTP/2 server of the link reports about it is not an
 // access event.
 func TestLinkServerErrorsGoToTheMainLogOnly(t *testing.T) {
-	address := startH2CServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
+	address := startH2CServer(t, upgradeHandler(func(c *linkConn) {
 		// Not the HTTP/2 connection preface.
-		_, _ = w.Write([]byte("this is not an HTTP/2 preface, not at all"))
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
+		_, _ = c.Write([]byte("this is not an HTTP/2 preface, not at all"))
+		_, _ = io.Copy(io.Discard, c)
 	}))
 	logger, logs, _ := testLoggerClock(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -170,34 +166,25 @@ func TestRunWaitsForRunningRequestsWhenItReturns(t *testing.T) {
 	}
 }
 
-// The handler of an agent's connection logs that it ended after the HTTP/2
-// server has stopped without waiting for it. WaitIdle gives it the time to do
+// The handler of an agent's connection logs that it ended after the listener has
+// closed the connection, without waiting for it. WaitIdle gives it the time to do
 // that before the log is closed.
 func TestWaitIdleWaitsForTheHandlersOfAgents(t *testing.T) {
 	logger, logs, _ := testLoggerClock(t)
 	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, logger)
 	defer s.Close()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetHTTP2(true)
-	protocols.SetUnencryptedHTTP2(true)
-	srv := &http.Server{Handler: s.Handler(), Protocols: protocols}
-	go srv.Serve(ln)
+	address, stop := serveAgents(t, s, logger, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, func() ClientOptions {
-			return ClientOptions{Address: "http://" + ln.Addr().String(), Username: "agent", Password: "secret", RetryDelay: time.Hour, Handler: echoConnectHandler(t)}
+			return ClientOptions{Address: "http://" + address, Username: "agent", Password: "secret", RetryDelay: time.Hour, Handler: echoConnectHandler(t)}
 		})
 	}()
 	waitConnected(t, s)
 
-	srv.Close()
+	stop()
 	s.WaitIdle(inflight.ShutdownEvent, time.Now().Add(5*time.Second))
 	if !strings.Contains(logs.String(), `agent "agent" from `) || !strings.Contains(logs.String(), " disconnected\n") {
 		t.Errorf("no line about the agent's connection ending when WaitIdle returned:\n%s", logs)
@@ -264,17 +251,7 @@ func TestPlainHTTPThroughAnAgentThatFailsKeepsTheTunnelsError(t *testing.T) {
 				go Run(ctx, func() ClientOptions {
 					return ClientOptions{Address: address, Username: "agent", Password: "secret", RetryDelay: time.Hour, Handler: agentHandler}
 				})
-				for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-					s.mu.Lock()
-					connected := s.sessions["agent"] != nil
-					s.mu.Unlock()
-					if connected {
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatal("the agent did not connect")
-					}
-				}
+				waitRegistered(t, s)
 
 				cfg, err := proxy.ParseConfig([]byte(`{"upstreams":{"agent":{"auth":{"type":"basic","username":"agent","password":"secret"}}},"defaults":{"ip":"agent"}}`), "config.json", proxy.Reverse)
 				if err != nil {

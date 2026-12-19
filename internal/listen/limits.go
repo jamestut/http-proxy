@@ -22,8 +22,7 @@ type Limits struct {
 	MaxPendingPerAddress int
 	// PendingBuffer is how many bytes are read from a connection before its
 	// first accepted request. Reading then waits until the connection is
-	// accepted or closed. It does not apply to a group with a
-	// PendingReadLimit.
+	// accepted or closed.
 	PendingBuffer int
 }
 

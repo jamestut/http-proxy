@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -214,10 +213,6 @@ type Options struct {
 	// Limits caps the connections. SetLimits changes it for later
 	// connections.
 	Limits Limits
-	// PendingReadLimit is how many bytes may be read from a connection before
-	// its first accepted request, see MarkAccepted. A connection that sends
-	// more is closed. Zero means no limit.
-	PendingReadLimit int
 }
 
 // Group is the listeners of one "listen" setting. Its addresses change when
@@ -344,8 +339,6 @@ func (g *Group) add(addr netip.AddrPort) error {
 	l.onTCPError = g.logTCPError
 	l.counter = &g.conLimits
 	l.onRefused = g.logRefused
-	l.pendingReadLimit = g.opts.PendingReadLimit
-	l.onPendingReadLimit = g.logPendingReadLimit
 	g.listeners[addr] = l
 	if g.serving {
 		g.start(l)
@@ -416,22 +409,6 @@ func (g *Group) logAuthTimeout(c *trackedConn, d time.Duration) {
 		Duration: d,
 		Route:    g.opts.Route,
 		Err:      logging.NewEvent(logging.KindAuthTimeout, d.String(), fmt.Sprintf("closed: no accepted request within %s", d)),
-	})
-}
-
-func (g *Group) logPendingReadLimit(c *trackedConn, limit int) {
-	var client string
-	if addr := c.RemoteAddr(); addr != nil {
-		client = addr.String()
-	}
-	size := strconv.Itoa(limit) + " bytes"
-	if limit%1024 == 0 {
-		size = strconv.Itoa(limit/1024) + " KiB"
-	}
-	g.log.Access(logging.AccessRecord{
-		Client: client,
-		Route:  g.opts.Route,
-		Err:    logging.NewEvent(logging.KindPendingRead, size, "closed: sent more than "+size+" without an accepted request"),
 	})
 }
 

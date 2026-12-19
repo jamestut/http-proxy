@@ -1,12 +1,14 @@
 package reverse
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -139,8 +141,9 @@ func TestRegistrationAuthenticationAndProtocol(t *testing.T) {
 	defer ts.Close()
 	roots := x509.NewCertPool()
 	roots.AddCert(ts.Certificate())
-	client := &http.Client{Transport: &http2.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
-	req, _ := http.NewRequest(http.MethodPost, ts.URL, nil)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	defer client.CloseIdleConnections()
+	req := agentRequest(ts.URL)
 	req.SetBasicAuth("agent", "wrong")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -150,12 +153,52 @@ func TestRegistrationAuthenticationAndProtocol(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %s", resp.Status)
 	}
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-	r.SetBasicAuth("agent", "secret")
-	s.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusHTTPVersionNotSupported {
-		t.Fatalf("HTTP/1 status = %d", w.Code)
+	for name, change := range map[string]func(*http.Request){
+		"GET":                 func(r *http.Request) { r.Method = http.MethodGet },
+		"another path":        func(r *http.Request) { r.URL.Path = "/" },
+		"absolute target":     func(r *http.Request) { r.URL.Scheme, r.URL.Host = "http", "example" },
+		"HTTP/1.0":            func(r *http.Request) { r.ProtoMinor = 0 },
+		"HTTP/2":              func(r *http.Request) { r.ProtoMajor, r.ProtoMinor = 2, 0 },
+		"no Upgrade":          func(r *http.Request) { r.Header.Del("Upgrade") },
+		"another protocol":    func(r *http.Request) { r.Header.Set("Upgrade", "websocket") },
+		"no Connection":       func(r *http.Request) { r.Header.Del("Connection") },
+		"Connection: closing": func(r *http.Request) { r.Header.Set("Connection", "close") },
+	} {
+		w, r := httptest.NewRecorder(), agentRequest("")
+		r.SetBasicAuth("agent", "secret")
+		change(r)
+		s.Handler().ServeHTTP(w, r)
+		wantUpgrade := linkProtocol
+		if r.ProtoMajor == 2 {
+			wantUpgrade = ""
+		}
+		if w.Code != http.StatusUpgradeRequired || w.Header().Get("Connection") != "close" || w.Header().Get("Upgrade") != wantUpgrade {
+			t.Errorf("%s: status = %d, headers = %v", name, w.Code, w.Header())
+		}
+	}
+}
+
+func TestIsAgentRequest(t *testing.T) {
+	for _, tc := range []struct {
+		head string
+		want bool
+	}{
+		{"POST /_reverse/register HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: reverse-agent-h2\r\n\r\n", true},
+		{"POST /_reverse/register HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: other, Reverse-Agent-H2\r\n\r\n", true},
+		{"POST /_reverse/register HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", false},
+		{"POST /_reverse/register HTTP/1.1\r\nHost: h\r\n\r\n", false},
+		{"GET /_reverse/register HTTP/1.1\r\nHost: h\r\nUpgrade: reverse-agent-h2\r\n\r\n", false},
+		{"POST /_reverse/register/ HTTP/1.1\r\nHost: h\r\nUpgrade: reverse-agent-h2\r\n\r\n", false},
+		{"POST http://h/_reverse/register HTTP/1.1\r\nHost: h\r\nUpgrade: reverse-agent-h2\r\n\r\n", false},
+		{"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\nUpgrade: reverse-agent-h2\r\n\r\n", false},
+	} {
+		r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(tc.head)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsAgentRequest(r); got != tc.want {
+			t.Errorf("%q: %v, want %v", tc.head, got, tc.want)
+		}
 	}
 }
 
@@ -177,7 +220,7 @@ func TestReplacementDoesNotWaitForOldAgent(t *testing.T) {
 	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, 2*time.Second, nil)
 	defer s.Close()
 	client, server := net.Pipe()
-	oldConn := newCarrier(client, client)
+	oldConn := newLinkConn(client)
 	done := make(chan struct{})
 	go func() {
 		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
@@ -235,7 +278,7 @@ func TestReplacementDoesNotWaitForOldAgent(t *testing.T) {
 func TestDialCancelsStalledConnect(t *testing.T) {
 	s := NewServer(nil, time.Second, nil)
 	client, server := net.Pipe()
-	c := newCarrier(client, client)
+	c := newLinkConn(client)
 	done := make(chan struct{})
 	requestDone := make(chan struct{})
 	go func() {
@@ -264,7 +307,7 @@ func TestDialUsesConnectTimeout(t *testing.T) {
 	s := NewServer(nil, time.Second, nil)
 	s.SetConnectTimeout(150 * time.Millisecond)
 	client, server := net.Pipe()
-	c := newCarrier(client, client)
+	c := newLinkConn(client)
 	done := make(chan struct{})
 	go func() {
 		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
@@ -292,7 +335,7 @@ func TestDialStopsAtTheDeadlineTheRequestHasLeft(t *testing.T) {
 	s := NewServer(nil, time.Second, nil)
 	s.SetConnectTimeout(time.Minute)
 	client, server := net.Pipe()
-	c := newCarrier(client, client)
+	c := newLinkConn(client)
 	done := make(chan struct{})
 	go func() {
 		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
@@ -318,51 +361,120 @@ func TestDialStopsAtTheDeadlineTheRequestHasLeft(t *testing.T) {
 	}
 }
 
-func TestCarrierCloseUnblocksFlowControlledWrite(t *testing.T) {
-	started := make(chan struct{})
-	closed := make(chan struct{})
-	writeDone := make(chan struct{})
-	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		c := newCarrier(r.Body, flushWriter{w, w.(http.Flusher)})
-		go func() { close(started); _, _ = c.Write(make([]byte, 32<<20)); close(writeDone) }()
-		<-started
-		select {
-		case <-writeDone:
-			t.Error("large write did not block")
-		case <-time.After(100 * time.Millisecond):
-		}
-		c.Close()
-		close(closed)
+// Closing a link ends a write that waits for the peer to read, also over TLS,
+// where closing sends a message first.
+func TestLinkConnCloseUnblocksWrite(t *testing.T) {
+	for _, useTLS := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tls=%t", useTLS), func(t *testing.T) {
+			links := make(chan *linkConn, 1)
+			ts := httptest.NewUnstartedServer(upgradeHandler(func(c *linkConn) {
+				links <- c
+				<-c.done
+			}))
+			if useTLS {
+				ts.StartTLS()
+			} else {
+				ts.Start()
+			}
+			defer ts.Close()
+			var conn net.Conn
+			var err error
+			if useTLS {
+				conn, err = tls.Dial("tcp", ts.Listener.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+			} else {
+				conn, err = net.Dial("tcp", ts.Listener.Addr().String())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			peer := newLinkConn(conn)
+			if status, err := register(context.Background(), peer, "h", "agent", "secret"); err != nil || status != http.StatusSwitchingProtocols {
+				t.Fatalf("register = %d, %v", status, err)
+			}
+			c := <-links
+			written := make(chan error, 1)
+			go func() {
+				_, err := c.Write(make([]byte, 64<<20))
+				written <- err
+			}()
+			select {
+			case err := <-written:
+				t.Fatalf("a large write did not block: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			start := time.Now()
+			c.Close()
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("Close took %v", took)
+			}
+			select {
+			case err := <-written:
+				if err == nil {
+					t.Error("the write worked")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("the write did not stop")
+			}
+		})
+	}
+}
+
+// The first bytes of the link can arrive in the same packet as the message
+// before it, on either side.
+func TestLinkKeepsWhatArrivesWithTheUpgrade(t *testing.T) {
+	got := make(chan string, 1)
+	address := startH2CServer(t, upgradeHandler(func(c *linkConn) {
+		buf := make([]byte, 5)
+		_, _ = io.ReadFull(c, buf)
+		got <- string(buf)
 	}))
-	ts.EnableHTTP2 = true
-	ts.StartTLS()
-	defer ts.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(ts.Certificate())
-	client := &http.Client{Transport: &http2.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
-	resp, err := client.Post(ts.URL, "application/octet-stream", nil)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(address, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("close blocked on flow-controlled write")
+	defer conn.Close()
+	var out bytes.Buffer
+	r := agentRequest(address)
+	if err := r.Write(&out); err != nil {
+		t.Fatal(err)
+	}
+	out.WriteString("first")
+	if _, err := conn.Write(out.Bytes()); err != nil {
+		t.Fatal(err)
 	}
 	select {
-	case <-writeDone:
-	case <-time.After(time.Second):
-		t.Fatal("write did not stop")
+	case first := <-got:
+		if first != "first" {
+			t.Errorf("the link starts with %q", first)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the bytes after the request were lost")
+	}
+
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		if _, err := http.ReadRequest(bufio.NewReader(server)); err == nil {
+			_, _ = io.WriteString(server, acceptUpgrade+"first")
+			_, _ = io.WriteString(server, " then")
+		}
+	}()
+	c := newLinkConn(client)
+	if status, err := register(context.Background(), c, "h", "agent", "secret"); err != nil || status != http.StatusSwitchingProtocols {
+		t.Fatalf("register = %d, %v", status, err)
+	}
+	buf := make([]byte, 10)
+	if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "first then" {
+		t.Errorf("the link starts with %q, %v", buf, err)
 	}
 }
 
 func TestRemoveDoesNotWaitForUnresponsiveAgent(t *testing.T) {
 	s := NewServer(nil, time.Second, nil)
 	client, server := net.Pipe()
-	c := newCarrier(client, client)
+	c := newLinkConn(client)
 	done := make(chan struct{})
 	go func() {
 		(&http2.Server{}).ServeConn(server, &http2.ServeConnOpts{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })})
@@ -393,16 +505,16 @@ type gatedWriter struct {
 	once    sync.Once
 }
 
-func (w *gatedWriter) Flush() {
+func (w *gatedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	w.once.Do(func() { close(w.reached); <-w.release })
-	w.ResponseWriter.(http.Flusher).Flush()
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
-func (w *gatedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func TestRegistrationRechecksAuthenticationAfterSetup(t *testing.T) {
 	var allowed atomic.Bool
 	allowed.Store(true)
-	s := NewServer(func(u, p string) (string, bool) { return u, allowed.Load() && p == "secret" }, time.Second, nil)
+	logger, logs := testLogger(t)
+	s := NewServer(func(u, p string) (string, bool) { return u, allowed.Load() && p == "secret" }, time.Second, logger)
 	defer s.Close()
 	reached, release := make(chan struct{}), make(chan struct{})
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -435,7 +547,7 @@ func TestRegistrationRechecksAuthenticationAfterSetup(t *testing.T) {
 		t.Fatal("registration blocked removal")
 	}
 	close(release)
-	time.Sleep(100 * time.Millisecond)
+	waitForLog(t, logs, `"POST /_reverse/register HTTP/1.1" 101 sent=0 received=0 duration=0s route=(agent) error="the credentials changed while the agent connected"`, 1)
 	if _, err := s.Dial(context.Background(), "agent", "example.com:80"); err == nil {
 		t.Fatal("revoked registration installed")
 	}
@@ -455,11 +567,12 @@ func TestRunLogsConnectionFailures(t *testing.T) {
 	address := "https://" + ln.Addr().String()
 	ln.Close()
 	logger, logs, clock := testLoggerClock(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	defer time.AfterFunc(200*time.Millisecond, cancel).Stop()
 	if err := Run(ctx, func() ClientOptions {
 		return ClientOptions{Address: address, Username: "edge", ConnectTimeout: time.Second, RetryDelay: 20 * time.Millisecond, Log: logger}
-	}); !errors.Is(err, context.DeadlineExceeded) {
+	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run error = %v", err)
 	}
 	checkRetryWarnings(t, logs, clock, "connection to "+address+" failed: ")
@@ -762,7 +875,7 @@ func TestH2CViaHTTPConnectProxy(t *testing.T) {
 	}
 }
 
-func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
+func TestRegistrationWithAnotherServerFailsAndRetries(t *testing.T) {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -791,14 +904,16 @@ func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
 		Password:       "secret",
 		ConnectTimeout: time.Second,
 	})
-	if err == nil || connected || stopped {
-		t.Fatalf("runOnce = (%v, %v, %v), want (false, false, non-nil error)", connected, stopped, err)
+	if err == nil || err.Error() != "registration failed: 200 OK" || connected || stopped {
+		t.Fatalf("runOnce = (%v, %v, %v), want (false, false, the status)", connected, stopped, err)
 	}
 
 	logger, logs, clock := testLoggerClock(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// A deadline would race with the one of a dial, which then fails with a timeout.
+	defer time.AfterFunc(250*time.Millisecond, cancel).Stop()
 	if err := Run(ctx, func() ClientOptions {
 		return ClientOptions{
 			Address:        address,
@@ -808,13 +923,13 @@ func TestH2CHittingHTTP1ServerFailsAndRetries(t *testing.T) {
 			RetryDelay:     20 * time.Millisecond,
 			Log:            logger,
 		}
-	}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Run error = %v, want context.DeadlineExceeded", err)
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v, want context.Canceled", err)
 	}
 	checkRetryWarnings(t, logs, clock, "connection to "+address+" failed: ")
 }
 
-func TestHTTP1RequestToH2CServerRejected(t *testing.T) {
+func TestRequestWithoutUpgradeRejected(t *testing.T) {
 	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
 	defer s.Close()
 	address := startH2CServer(t, s.Handler())
@@ -834,11 +949,11 @@ func TestHTTP1RequestToH2CServerRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != http.StatusHTTPVersionNotSupported {
-		t.Fatalf("status = %d, want %d (body: %q)", resp.StatusCode, http.StatusHTTPVersionNotSupported, body)
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("status = %d, want %d (body: %q)", resp.StatusCode, http.StatusUpgradeRequired, body)
 	}
-	if !strings.Contains(string(body), "HTTP/2 POST required") {
-		t.Fatalf("body = %q, want %q", body, "HTTP/2 POST required")
+	if !strings.Contains(string(body), "agent upgrade required") {
+		t.Fatalf("body = %q, want %q", body, "agent upgrade required")
 	}
 }
 

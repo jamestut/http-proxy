@@ -42,7 +42,7 @@ The same errors appear when you [reload](reload.md). Then the command is `reload
 
 ## Listen addresses
 
-`listen` is the list of addresses that clients connect to. In `reverse-proxy`, `agent_listener.listen` is the list that agents connect to. Both work the same way. Each entry has a `host` and a `port`, and both are required:
+`listen` is the list of addresses that clients connect to. In `reverse-proxy`, `agent_listener.listen` is the list that agents connect to. If `agent_listener` is left out, agents connect to the addresses in `listen` too, see [One port for clients and agents](reverse-proxy.md#one-port-for-clients-and-agents). Both lists work the same way. Each entry has a `host` and a `port`, and both are required:
 
 ```json
 "listen": [
@@ -53,7 +53,7 @@ The same errors appear when you [reload](reload.md). Then the command is `reload
 
 `host` is an IP address, not a host name such as `localhost`. `port` is a whole number from 1 to 65535. Each address can have its own port. An empty list, a repeated address, and a specific address next to the catch-all address of its family on the same port are rejected.
 
-In `reverse-proxy`, `listen` and `agent_listener.listen` must not share an address, or overlap in the same way. The default addresses of a list that you leave out count too, so an address in `listen` that is one of the default agent addresses is rejected when `agent_listener.listen` is not set. The program checks this at startup and on reload.
+In `reverse-proxy`, `listen` and `agent_listener.listen` must not share an address, or overlap in the same way. The default addresses of a list that you leave out count too, so an address in `listen` that is one of the default agent addresses is rejected when `agent_listener` is there without a `listen`. Without `agent_listener`, there are no agent addresses to overlap. The program checks this at startup and on reload.
 
 If you leave the key out, the program listens only on the loopback addresses, so that only the same machine can connect. The example files show the default addresses and ports.
 
@@ -72,7 +72,7 @@ To listen on every address of both families, list the two catch-all addresses:
 
 ### Startup
 
-The program logs one `info` line for each address it opens, such as `listening on 127.0.0.1:8080 (HTTP)`. In `reverse-proxy`, the lines say `listening for clients` and `listening for agents`.
+The program logs one `info` line for each address it opens, such as `listening on 127.0.0.1:8080 (HTTP)`. In `reverse-proxy`, the lines say `listening for clients` and `listening for agents`, or `listening for clients and agents` if they share the addresses.
 
 If you leave the key out and the machine cannot use one of the default addresses, for example because it has no IPv6, the program skips that address and logs a `warn`, such as `listen: skipping default address [::1]:8080: bind: cannot assign requested address`. If none of the defaults is usable, the program does not start.
 

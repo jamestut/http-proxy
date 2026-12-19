@@ -3,8 +3,6 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
-	"errors"
-	"time"
 
 	"http-proxy/internal/advanced"
 	"http-proxy/internal/configfile"
@@ -18,9 +16,8 @@ const (
 )
 
 type agentListenerConfig struct {
-	Listen          []configfile.ListenEntry `json:"listen"`
-	TLS             []*proxy.TLSSettings     `json:"tls"`
-	ShutdownTimeout *int                     `json:"shutdown_timeout"`
+	Listen []configfile.ListenEntry `json:"listen"`
+	TLS    []*proxy.TLSSettings     `json:"tls"`
 }
 
 type fileConfig struct {
@@ -33,13 +30,16 @@ type fileConfig struct {
 }
 
 // advancedGroups are the groups of "advanced" that reverse-proxy accepts.
-const advancedGroups = advanced.Listeners | advanced.Targets | advanced.AgentLink | advanced.TCP
+const advancedGroups = advanced.Listeners | advanced.Targets | advanced.ReverseAgentLink | advanced.TCP
 
 type config struct {
-	listen       configfile.Listen
+	listen configfile.Listen
+	// shared says that agents connect to the addresses of listen, which have
+	// the certificates of the proxy, because there is no agent listener.
+	// agentListen and certificates are then empty.
+	shared       bool
 	agentListen  configfile.Listen
 	certificates []tls.Certificate
-	shutdown     time.Duration
 	log          logging.Config
 	proxy        *proxy.Config
 	advanced     advanced.Config
@@ -66,21 +66,18 @@ func parseConfig(path string) (*config, error) {
 	if cfg.listen, err = configfile.ParseListen("listen", raw.Listen, defaultPort); err != nil {
 		return nil, err
 	}
-	agent := raw.AgentListener
-	if agent == nil {
-		return nil, errors.New("agent_listener: is required")
-	}
-	if cfg.agentListen, err = configfile.ParseListen("agent_listener.listen", agent.Listen, defaultAgentPort); err != nil {
-		return nil, err
-	}
-	if err = configfile.CheckListenOverlap("listen", cfg.listen, "agent_listener.listen", cfg.agentListen); err != nil {
-		return nil, err
-	}
-	if cfg.certificates, err = proxy.ParseTLS("agent_listener.tls", path, agent.TLS); err != nil {
-		return nil, err
-	}
-	if cfg.shutdown, err = configfile.Seconds("agent_listener.shutdown_timeout", agent.ShutdownTimeout, 5*time.Second); err != nil {
-		return nil, err
+	if agent := raw.AgentListener; agent == nil {
+		cfg.shared = true
+	} else {
+		if cfg.agentListen, err = configfile.ParseListen("agent_listener.listen", agent.Listen, defaultAgentPort); err != nil {
+			return nil, err
+		}
+		if err = configfile.CheckListenOverlap("listen", cfg.listen, "agent_listener.listen", cfg.agentListen); err != nil {
+			return nil, err
+		}
+		if cfg.certificates, err = proxy.ParseTLS("agent_listener.tls", path, agent.TLS); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.proxy, err = proxy.ParseConfig(raw.Proxy, path, proxy.Reverse); err != nil {
 		return nil, err
@@ -93,8 +90,20 @@ func parseConfig(path string) (*config, error) {
 	return cfg, nil
 }
 
+// peers says who connects to the addresses of listen.
+func (cfg *config) peers() string {
+	if cfg.shared {
+		return "clients and agents"
+	}
+	return "clients"
+}
+
 func (cfg *config) logWarnings(log *logging.Logger) {
-	if len(cfg.certificates) == 0 {
-		log.Warnf("agent_listener.tls is not set, so agent credentials and traffic are not encrypted")
+	field, certificates := "agent_listener.tls", cfg.certificates
+	if cfg.shared {
+		field, certificates = "proxy.tls", cfg.proxy.Certificates
+	}
+	if len(certificates) == 0 {
+		log.Warnf("%s is not set, so agent credentials and traffic are not encrypted", field)
 	}
 }

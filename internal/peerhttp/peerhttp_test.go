@@ -27,7 +27,7 @@ func TestStatus(t *testing.T) {
 	}
 }
 
-func TestReadConnectResponseKeepsTheTunnelData(t *testing.T) {
+func TestReadResponseKeepsTheTunnelData(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	tunnel := bytes.Repeat([]byte("tunnel data "), 20000)
@@ -37,7 +37,7 @@ func TestReadConnectResponseKeepsTheTunnelData(t *testing.T) {
 		server.Write(tunnel)
 	}()
 	req := &http.Request{Method: http.MethodConnect}
-	resp, reader, err := ReadConnectResponse(client, req)
+	resp, reader, err := ReadResponse(client, req)
 	if err != nil || resp.StatusCode != 200 {
 		t.Fatalf("response %v, error %v", resp, err)
 	}
@@ -47,7 +47,7 @@ func TestReadConnectResponseKeepsTheTunnelData(t *testing.T) {
 	}
 }
 
-func TestReadConnectResponseRefusesLargeHeaders(t *testing.T) {
+func TestReadResponseRefusesLargeHeaders(t *testing.T) {
 	for name, reply := range map[string]string{
 		"header":      "HTTP/1.1 200 OK\r\nX: " + strings.Repeat("a", MaxHeaderBytes) + "\r\n\r\n",
 		"status line": "HTTP/1.1 200 " + strings.Repeat("a", MaxHeaderBytes),
@@ -57,14 +57,14 @@ func TestReadConnectResponseRefusesLargeHeaders(t *testing.T) {
 			defer server.Close()
 			io.WriteString(server, reply)
 		}()
-		if _, _, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, ErrHeadersTooLarge) {
+		if _, _, err := ReadResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, ErrHeadersTooLarge) {
 			t.Errorf("%s: error = %v", name, err)
 		}
 		client.Close()
 	}
 }
 
-func TestReadConnectResponseHeaderLimitIsExact(t *testing.T) {
+func TestReadResponseHeaderLimitIsExact(t *testing.T) {
 	// A reply whose status line and headers are exactly the limit, or one
 	// byte more, followed at once by tunnel data in the same write.
 	pad := func(total int) string {
@@ -82,7 +82,7 @@ func TestReadConnectResponseHeaderLimitIsExact(t *testing.T) {
 			defer server.Close()
 			io.WriteString(server, headers+"tunnel bytes right behind")
 		}()
-		resp, reader, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect})
+		resp, reader, err := ReadResponse(client, &http.Request{Method: http.MethodConnect})
 		switch {
 		case tc.fits && err != nil:
 			t.Errorf("%d bytes of headers: %v", tc.size, err)
@@ -98,7 +98,7 @@ func TestReadConnectResponseHeaderLimitIsExact(t *testing.T) {
 	}
 }
 
-func TestReadConnectResponseHidesWhatThePeerSent(t *testing.T) {
+func TestReadResponseHidesWhatThePeerSent(t *testing.T) {
 	for name, reply := range map[string]string{
 		"not http":      "SSH-2.0-OpenSSH_9.6 " + strings.Repeat("x", 500) + "\r\n",
 		"status code":   "HTTP/1.1 4x1 " + strings.Repeat("y", 500) + "\r\n\r\n",
@@ -112,7 +112,7 @@ func TestReadConnectResponseHidesWhatThePeerSent(t *testing.T) {
 			defer server.Close()
 			io.WriteString(server, reply)
 		}()
-		_, _, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect})
+		_, _, err := ReadResponse(client, &http.Request{Method: http.MethodConnect})
 		if err != ErrMalformedResponse || err.Error() != "malformed HTTP response" {
 			t.Errorf("%s: error = %v", name, err)
 		}
@@ -121,19 +121,19 @@ func TestReadConnectResponseHidesWhatThePeerSent(t *testing.T) {
 	// Failures of the connection keep their own errors.
 	client, server := net.Pipe()
 	server.Close()
-	if _, _, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, _, err := ReadResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("closed connection: error = %v", err)
 	}
 	client, server = net.Pipe()
 	go func() { io.WriteString(server, "HTTP/1.1 200 OK\r\nX: "); server.Close() }()
-	if _, _, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if _, _, err := ReadResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Errorf("cut reply: error = %v", err)
 	}
 	client, server = net.Pipe()
 	defer client.Close()
 	defer server.Close()
 	client.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
-	if _, _, err := ReadConnectResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, os.ErrDeadlineExceeded) {
+	if _, _, err := ReadResponse(client, &http.Request{Method: http.MethodConnect}); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("timeout: error = %v", err)
 	}
 }

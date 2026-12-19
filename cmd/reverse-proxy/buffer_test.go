@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"testing"
 
@@ -76,9 +75,7 @@ func TestBufferConfig(t *testing.T) {
 	}
 }
 
-// TestBufferWindows checks the windows that both listeners announce. The keys
-// set those of the client listener. Those of the agent listener are always the
-// largest that HTTP/2 allows.
+// TestBufferWindows checks the windows that both listeners announce.
 func TestBufferWindows(t *testing.T) {
 	for _, useTLS := range []bool{false, true} {
 		for _, tc := range []struct {
@@ -97,7 +94,7 @@ func TestBufferWindows(t *testing.T) {
 				s := e.start()
 				e.serve(s)
 				wantWindows(t, "client", e.clients, useTLS, tc.stream<<10, tc.connection<<10)
-				wantWindows(t, "agent", e.agents, useTLS, math.MaxInt32, math.MaxInt32)
+				wantWindows(t, "agent", e.agents, useTLS, tc.stream<<10, tc.connection<<10)
 			})
 		}
 	}
@@ -138,7 +135,7 @@ func TestBufferReloadRejectsWindowChanges(t *testing.T) {
 				t.Errorf("a rejected reload warned:\n%s", log)
 			}
 			wantWindows(t, "client", e.clients, useTLS, 100<<10, 200<<10)
-			wantWindows(t, "agent", e.agents, useTLS, math.MaxInt32, math.MaxInt32)
+			wantWindows(t, "agent", e.agents, useTLS, 100<<10, 200<<10)
 			if !useTLS {
 				c := listentest.DialHTTP2(t, e.clients, false)
 				if got, want := c.PingsAnswered(t, 10000), listentest.PingsWithin(96<<10); got != want {
@@ -171,7 +168,6 @@ func TestBufferReloadPending(t *testing.T) {
 		t.Errorf("pending_buffer = %d", got)
 	}
 	after := listentest.DialHTTP2(t, e.clients, false)
-	wantWindows(t, "agent", e.agents, false, math.MaxInt32, math.MaxInt32)
 
 	// Leaving the key out is the same value, so it does not warn.
 	writeBuffers(e, map[string]any{})

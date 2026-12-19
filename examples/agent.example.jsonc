@@ -8,8 +8,8 @@
   // How the agent connects to the reverse proxy. See docs/reverse-proxy.md.
   // Required | Reload: see keys inside
   "agent": {
-    // Reverse proxy URL (an address from agent_listener.listen): http:// (h2c, logs warning)
-    // or https:// (host must match certificate); no credentials, path, query, or fragment.
+    // Reverse proxy URL (an address from its agent_listener.listen, or listen if it has no agent_listener):
+    // http:// (logs warning) or https:// (host must match certificate); no credentials, path, query, or fragment.
     // Required | Reload: reconnects at once (closes open tunnels)
     "address": "https://proxy.example.net:8443",
 

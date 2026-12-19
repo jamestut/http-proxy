@@ -18,7 +18,7 @@ mv reverse-proxy-linux-x64 reverse-proxy
 
 ### 2. Create a certificate
 
-Agents can connect to the reverse proxy over HTTPS or over plain HTTP using HTTP/2 without TLS (h2c). On plain HTTP, agent credentials and traffic are not encrypted, and both programs log a warning. On an untrusted network, use HTTPS by setting `agent_listener.tls` and an `https://` URL in `agent.address`. If you don't have a certificate, create a self-signed certificate that matches the address agents use. Replace `proxy.example.net` with your host name:
+Agents can connect to the reverse proxy over HTTPS or over plain HTTP. On plain HTTP, agent credentials and traffic are not encrypted, and both programs log a warning. On an untrusted network, use HTTPS by setting `agent_listener.tls`, or `proxy.tls` if clients and agents [share the port](#one-port-for-clients-and-agents), and an `https://` URL in `agent.address`. If you don't have a certificate, create a self-signed certificate that matches the address agents use. Replace `proxy.example.net` with your host name:
 
 ```sh
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
@@ -36,7 +36,7 @@ If agents reach the reverse proxy by several host names, one certificate can hav
 Copy [`examples/reverse-proxy.example.jsonc`](../examples/reverse-proxy.example.jsonc) to `reverse-proxy.json`, and edit these keys:
 
 - `listen` is the list of addresses for proxy clients.
-- `agent_listener` sets the addresses that agents connect to (`agent_listener.listen`), and optionally `agent_listener.tls` to serve agents over HTTPS. Uncomment `agent_listener.tls` if agents connect with an `https://` address, and keep one entry for each certificate that you have. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
+- `agent_listener` is optional, and gives agents addresses of their own. Remove it to let agents connect to the addresses in `listen`, see [One port for clients and agents](#one-port-for-clients-and-agents). It sets the addresses that agents connect to (`agent_listener.listen`), and optionally `agent_listener.tls` to serve agents over HTTPS. Uncomment `agent_listener.tls` if agents connect with an `https://` address, and keep one entry for each certificate that you have. See [Listen addresses](configuration.md#listen-addresses). Agents must be able to reach these addresses, so check your firewall.
 - `proxy.auth` lists the client users.
 - Each entry in `proxy.upstreams` describes one agent. Its `auth` credentials must be unique, and it has no `host`.
 - `proxy.defaults` and the routing rules decide which destinations go to which agent.
@@ -47,7 +47,7 @@ Replace the example passwords.
 
 Copy [`examples/agent.example.jsonc`](../examples/agent.example.jsonc) to `agent.json`, and edit these keys:
 
-- `agent.address` is the `http://` or `https://` URL of the agent listener (use `https://` when `agent_listener.tls` is set, or `http://` otherwise).
+- `agent.address` is the URL of an address in `agent_listener.listen`, or in `listen` if the reverse proxy has no `agent_listener`. Use `https://` if the certificates of those addresses are set, in `agent_listener.tls` or `proxy.tls`, and `http://` otherwise.
 - `agent.auth` must be identical to the `auth` object of one upstream on the reverse proxy.
 - `agent.ca` is needed for an `https://` address if the certificate is self-signed or from a private CA. Uncomment it and set it to the certificate file. See [Trusted certificates](tls.md#trusted-certificates).
 - `agent.connect_proxy` is needed only if the agent can reach the reverse proxy through an HTTP proxy only. Uncomment it and set the proxy. Remove its `auth` if that proxy needs none.
@@ -72,6 +72,35 @@ curl --proxy http://127.0.0.1:8080 --proxy-user alice:example-client-password -I
 ```
 
 A `407` response means the client credentials are wrong or missing. A `403` response means a routing rule blocks the destination, in the reverse proxy or in the agent. See [Blocked destinations](routing.md#blocked-destinations). A `502` response means the request failed after routing. If the `error=` field of the request's line in the [access log](logging.md#access-log) says `reverse agent "remote" is not connected`, the agent for that upstream is not connected. If it says `reverse agent "remote" already has <number> open tunnels` or `reverse agent "remote" refused the tunnel`, the reverse proxy or the agent has reached its tunnel limit. See [Tunnel limit](advanced.md#tunnel-limit).
+
+## One port for clients and agents
+
+Without `agent_listener` in its configuration, the reverse proxy serves clients and agents on the same addresses, the ones in `listen`. One open port is then enough:
+
+```json
+{
+  "listen": [{"host": "0.0.0.0", "port": 8443}],
+  "proxy": {
+    "tls": [{"cert": "server.crt", "key": "server.key"}],
+    "auth": {"type": "basic", "credentials": [{"username": "alice", "password": "example-client-password"}]},
+    "upstreams": {"remote": {"auth": {"type": "basic", "username": "remote", "password": "example-agent-password"}}},
+    "defaults": {"ip": "remote", "domain": "remote", "unqualified_domain": "remote"}
+  }
+}
+```
+
+- `proxy.tls` applies to both. With it, agents use an `https://` address. Without it, the credentials and the traffic of agents are not encrypted, and the program logs a warning. To serve only one of the two over HTTPS, give agents their own `agent_listener`.
+- Clients can use every protocol that they can use without agents on the port. An agent is recognized by its registration request, see [How an agent registers](#how-an-agent-registers). Every other request is a request of a client.
+- Client users and agents stay separate. The credentials of an upstream do not let a client in, and those of a client do not register an agent.
+- The [connection limits](advanced.md#connection-limits) count clients and agents together, because they share the addresses. Failed logins are still counted separately.
+
+With `agent_listener`, even if it is empty, agents connect only to its addresses, and clients only to those in `listen`. Use it if a firewall should treat the two differently. Adding or removing it needs a restart, see [Adding or removing the agent listener](reload.md#adding-or-removing-the-agent-listener).
+
+## How an agent registers
+
+An agent opens a connection and sends an HTTP/1.1 request, `POST /_reverse/register`, with its credentials and the header `Upgrade: reverse-agent-h2`. If the reverse proxy accepts them, it answers `101 Switching Protocols`, and the connection becomes the link that carries the tunnels. See [The agent link](advanced.md#the-agent-link). Anything between the two that handles HTTP itself, such as a load balancer, must pass such an upgrade on. One that forwards TCP works without settings.
+
+On the addresses of `agent_listener`, any other request is answered with `426 Upgrade Required`.
 
 ## Agent connections
 
@@ -99,14 +128,16 @@ The reason after `failed:` tells you what to fix. A status in a reason is the co
 
 | Reason | Cause | What to do |
 | --- | --- | --- |
-| `dial tcp <address>: connect: connection refused` or `i/o timeout` | Nothing answers at the address. The reverse proxy is not running, the address or port is wrong, or a firewall blocks it. | Check `agent.address`. Check that the reverse proxy logged `listening for agents on` that port, and that a firewall allows it. |
+| `dial tcp <address>: connect: connection refused` or `i/o timeout` | Nothing answers at the address. The reverse proxy is not running, the address or port is wrong, or a firewall blocks it. | Check `agent.address`. Check that the reverse proxy logged `listening for agents on` or `listening for clients and agents on` that port, and that a firewall allows it. |
 | `tls: failed to verify certificate: x509: ...` | The agent does not trust the certificate, the host in `agent.address` is not in it, or it has expired. The text after `x509:` says which, such as `certificate signed by unknown authority`, `certificate is valid for proxy.example.net, not proxy.other.net` for a host name, or `cannot validate certificate for 10.0.0.5 because it doesn't contain any IP SANs` for an IP address that a certificate for names lacks. On macOS it can be a system status code, such as `OSStatus -26276`. | For a self-signed certificate or a private CA, set `agent.ca` to its file. Use a host in `agent.address` that is in the certificate. Make a new certificate if it has expired. |
 | `the reverse proxy rejected the credentials for "<user>" (401 Unauthorized)` | `agent.auth` does not match the `auth` of any upstream. The reverse proxy records the failed `401` attempt in its [access log](logging.md#access-log) with `route=(agent)`. | Make `agent.auth` identical to the `auth` of the upstream, including after you change the credentials on the reverse proxy. |
 | `registration failed: 429 Too Many Requests` | Logins from the agent's address failed too often, so the reverse proxy refuses them for a short time. See [Failed logins](advanced.md#failed-logins). | If the agent also logged that its credentials were rejected, fix `agent.auth`. Otherwise another agent or client behind the same address has wrong credentials. The agent gets in again by itself. |
 | `proxy CONNECT: 407 Proxy Authentication Required` | The proxy in `agent.connect_proxy` refused the agent. Another status means that the proxy refused for another reason. | Check `host` and `auth` of `agent.connect_proxy`. |
 | `proxy CONNECT: response headers larger than 64 KiB` | The proxy in `agent.connect_proxy` answered the CONNECT request with a status line and headers that are larger than 64 KiB. The agent accepts no more. | Check that `agent.connect_proxy` is an HTTP proxy. |
 | `proxy CONNECT: malformed HTTP response` | The proxy in `agent.connect_proxy` answered the CONNECT request with something that is not HTTP. | Check that `agent.connect_proxy` is an HTTP proxy. |
-| `server did not negotiate HTTP/2` or `registration failed: <status>` | Something answers at the address, but it is not the agent listener of a reverse proxy. | Check that `agent.address` is an address from `agent_listener.listen`. |
+| `registration failed: <status>`, with another status | Something answers at the address, but it does not accept agents. It can be the address for clients of a reverse proxy that has an `agent_listener`, or another web server or proxy. `400 Bad Request` can also mean that the address serves HTTPS and `agent.address` starts with `http://`. | Check that `agent.address` is an address from `agent_listener.listen`, or from `listen` if the reverse proxy has no `agent_listener`, and that it starts with `https://` if the address has certificates. |
+| `registration failed: malformed HTTP response`, `registration failed: response headers larger than 64 KiB`, or `registration failed: the server switched to another protocol` | Something answers at the address, but it is not a reverse proxy. | Check `agent.address`, as in the row above. |
+| `tls: first record does not look like a TLS handshake` | `agent.address` starts with `https://`, but the address serves plain HTTP. | Set `agent_listener.tls`, or `proxy.tls` if clients and agents share the port, or use `http://`. |
 
 A connection that was lost after it worked, with a reason such as `connection closed`, can also be a reload on the reverse proxy that removed the listen address, or changed the credentials. The agent reconnects by itself.
 

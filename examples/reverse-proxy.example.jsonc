@@ -5,8 +5,8 @@
   // --------------------------------------------------------------------------
   // Listen
   // --------------------------------------------------------------------------
-  // Client listen addresses; list IPv4 and IPv6 to accept both. Must not overlap with
-  // agent_listener.listen. See docs/configuration.md#listen-addresses and docs/reload.md#listen-addresses.
+  // Client listen addresses; list IPv4 and IPv6 to accept both. Agents connect here too if agent_listener
+  // is omitted, and otherwise the two must not overlap. See docs/configuration.md#listen-addresses.
   // Optional | Default: 127.0.0.1 and ::1 on port 8080 | Reload: applies (opens added, closes removed with connections)
   "listen": [
     // host is an IP address (not a host name such as localhost); port is 1-65535.
@@ -18,9 +18,20 @@
   // --------------------------------------------------------------------------
   // Agent listener
   // --------------------------------------------------------------------------
-  // Where agents connect and settings for the agent listener. See docs/reverse-proxy.md.
-  // Required | Reload: see keys inside
+  // Separate addresses for agents. Omit the whole object to let agents and clients share the addresses
+  // in listen and the certificates in proxy.tls. See docs/reverse-proxy.md#one-port-for-clients-and-agents.
+  // Optional | Default: none (agents share listen and proxy.tls) | Reload: requires restart to add/remove (reload rejected); see keys inside
   "agent_listener": {
+    // Certificates for serving agents over HTTPS, chosen by the host name in each agent's agent.address.
+    // List must not be empty. See docs/tls.md#several-certificates and docs/reload.md#certificates.
+    // Optional | Default: plain HTTP (logs warning) | Reload: requires restart to add/remove (reload rejected); certificate changes use next connection (logs warning)
+    // "tls": [
+    //   // cert and key are the paths of PEM files. The first entry also serves names that no entry matches.
+    //   // Required | Reload: next connection (logs warning)
+    //   {"cert": "agent-server.crt", "key": "agent-server.key"},
+    //   {"cert": "agent-server-2.crt", "key": "agent-server-2.key"}
+    // ],
+
     // Agent listen addresses. Each entry serves its own IP family only. Must not overlap with listen.
     // See docs/configuration.md#listen-addresses and docs/reload.md#listen-addresses.
     // Optional | Default: 127.0.0.1 and ::1 on port 8443 | Reload: applies (opens added, closes removed; affected agents disconnect and retry)
@@ -29,22 +40,7 @@
       // Required | Reload: applies (opens added, closes removed; affected agents disconnect and retry)
       {"host": "0.0.0.0", "port": 8443},
       {"host": "::", "port": 8443}
-    ],
-
-    // Certificates for serving agents over HTTPS, chosen by the host name in each agent's agent.address.
-    // List must not be empty. See docs/tls.md#several-certificates and docs/reload.md#certificates.
-    // Optional | Default: plain HTTP/2 without TLS (h2c, logs warning) | Reload: requires restart to add/remove (reload rejected); certificate changes use next connection (logs warning)
-    // "tls": [
-    //   // cert and key are the paths of PEM files. The first entry also serves names that no entry matches.
-    //   // Required | Reload: next connection (logs warning)
-    //   {"cert": "agent-server.crt", "key": "agent-server.key"},
-    //   {"cert": "agent-server-2.crt", "key": "agent-server-2.key"}
-    // ],
-
-    // Grace period in seconds for an agent to disconnect after being asked to exit (replaced or
-    // upstream removed). See docs/configuration.md#time-values.
-    // Optional | Default: 5 | Reload: applies to later agent exits
-    "shutdown_timeout": 5
+    ]
   },
 
   // --------------------------------------------------------------------------
@@ -227,8 +223,8 @@
   // See docs/advanced.md.
   // Optional | Default: all defaults below | Reload: see keys inside
   "advanced": {
-    // Limits for connections from clients (listen) and agents (agent_listener.listen). The
-    // *_buffer keys apply to clients only. See docs/advanced.md#clients-that-do-not-authenticate.
+    // Limits for connections from clients and agents, on the addresses in listen and
+    // agent_listener.listen. See docs/advanced.md#clients-that-do-not-authenticate.
     // Optional | Default: all defaults below | Reload: see keys inside
     "listeners": {
       // Seconds a new connection has to make its first accepted request (one that passes
@@ -315,7 +311,12 @@
 
       // Seconds to wait for the reply to an HTTP/2 PING frame before closing the link.
       // Optional | Default: 15 | Reload: next connection (logs warning)
-      "ping_timeout": 15
+      "ping_timeout": 15,
+
+      // Seconds an agent has to disconnect after it is asked to exit, because another agent replaced
+      // it or its upstream was removed. See docs/advanced.md#asking-an-agent-to-exit.
+      // Optional | Default: 5 | Reload: applies to later agent exits
+      "shutdown_timeout": 5
     },
 
     // Settings of every TCP connection the program accepts or opens.

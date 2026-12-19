@@ -5,20 +5,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
+	"http-proxy/internal/listen/listentest"
 )
 
 // pauseStart serves a reverse proxy that asks its clients for credentials, with
@@ -99,53 +94,14 @@ func TestPauseClientListenerUploads(t *testing.T) {
 	}
 }
 
-// pending_buffer does not change when the agent listener closes a connection
-// that makes no accepted request, which is after 128 KiB.
-func TestPauseDoesNotChangeTheAgentListener(t *testing.T) {
-	for _, pending := range []int{96, 2097151} {
-		t.Run(fmt.Sprintf("pending_buffer=%d", pending), func(t *testing.T) {
-			e := pauseStart(t, pending)
-			// send sends about size bytes of frames that make no request, and
-			// reports whether the connection stays open.
-			send := func(size int) bool {
-				t.Helper()
-				conn := dialClient(t, e.agents)
-				_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-				if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
-					t.Fatal(err)
-				}
-				framer := http2.NewFramer(conn, conn)
-				if err := framer.WriteSettings(); err != nil {
-					t.Fatal(err)
-				}
-				for range size / (8 << 10) {
-					if err := framer.WriteRawFrame(0xff, 0, 0, make([]byte, 8<<10)); err != nil {
-						var ne net.Error
-						if errors.As(err, &ne) && ne.Timeout() {
-							t.Fatal("the agent listener stopped reading")
-						}
-						return false
-					}
-				}
-				return connAlive(conn)
-			}
-			// More than the smallest pending_buffer, under the limit.
-			if !send(112 << 10) {
-				t.Error("the agent listener closed a connection under its limit")
-			}
-			if send(256 << 10) {
-				t.Error("the agent listener kept a connection over its limit open")
-			}
-			const want = "closed: sent more than 128 KiB without an accepted request"
-			var logged string
-			for range 300 {
-				data, _ := os.ReadFile(filepath.Join(e.dir, "access.log"))
-				if logged = string(data); strings.Contains(logged, want) {
-					return
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			t.Errorf("access log = %q, want %q", logged, want)
-		})
+// Both listeners stop reading at pending_buffer, and keep the connection open
+// for as long as auth_timeout allows.
+func TestPauseAppliesToBothListeners(t *testing.T) {
+	e := pauseStart(t, 96)
+	for name, address := range map[string]string{"client": e.clients, "agent": e.agents} {
+		c := listentest.DialHTTP2(t, address, false)
+		if got, want := c.PingsAnswered(t, 10000), listentest.PingsWithin(96<<10); got != want {
+			t.Errorf("%s listener: %d PINGs answered, want %d", name, got, want)
+		}
 	}
 }

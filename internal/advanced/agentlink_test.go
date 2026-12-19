@@ -92,3 +92,37 @@ func TestAgentLinkChanges(t *testing.T) {
 		t.Errorf("agent_link is reloadable: %v", err)
 	}
 }
+
+// The group of the reverse proxy has the settings of the agent's, and the time
+// that an agent has to exit, which the agent's does not.
+func TestParseReverseAgentLink(t *testing.T) {
+	defaults := AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, ShutdownTimeout: 5 * time.Second}
+	changed := defaults
+	changed.MaxTunnels, changed.ShutdownTimeout = 7, 2*time.Second
+	for raw, want := range map[string]AgentLinkConfig{
+		"":                   defaults,
+		`{}`:                 defaults,
+		`{"agent_link": {}}`: defaults,
+		`{"agent_link": {"max_tunnels": 7, "shutdown_timeout": 2}}`: changed,
+	} {
+		if cfg, err := parse(t, raw, ReverseAgentLink); err != nil || cfg.AgentLink != want {
+			t.Errorf("%q: %+v, %v; want %+v", raw, cfg.AgentLink, err, want)
+		}
+	}
+	for raw, want := range map[string]string{
+		`{"agent_link": {"max_tunnels": 0}}`:         "advanced.agent_link.max_tunnels: must be a number greater than 0, not 0",
+		`{"agent_link": {"shutdown_timeout": 0}}`:    "advanced.agent_link.shutdown_timeout: must be a number of seconds greater than 0, not 0",
+		`{"agent_link": {"shutdown_timeout": "5s"}}`: "advanced.agent_link.shutdown_timeout: must be a number, not a string",
+		`{"agent_link": {"bogus": 1}}`:               `advanced.agent_link: unknown field "bogus"`,
+	} {
+		if _, err := parse(t, raw, ReverseAgentLink); err == nil || err.Error() != want {
+			t.Errorf("%q: error = %v, want %q", raw, err, want)
+		}
+	}
+	if _, err := parse(t, `{"agent_link": {"shutdown_timeout": 5}}`, AgentLink); err == nil || err.Error() != `advanced.agent_link: unknown field "shutdown_timeout"` {
+		t.Errorf("the group of the agent: error = %v", err)
+	}
+	if got := AgentLinkChanges(defaults, AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, ShutdownTimeout: time.Second}, true); len(got) != 0 {
+		t.Errorf("a change of the shutdown timeout = %q, want no warning", got)
+	}
+}

@@ -1,15 +1,10 @@
 package reverse
 
 import (
-	"context"
-	"crypto/tls"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
 
 	"http-proxy/internal/authlimit"
 )
@@ -19,18 +14,16 @@ func TestFailedAgentLoginsAreLimited(t *testing.T) {
 	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, log)
 	defer s.Close()
 	s.SetAuthLimiter(authlimit.New(log, "agent", true))
-	address := preauthServer(t, s, log)
-	tr := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, a string, _ *tls.Config) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, a)
-	}}
-	defer tr.CloseIdleConnections()
+	address, _ := serveAgents(t, s, log, nil)
+	client := &http.Client{Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
 	login := func(header string) (int, string) {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, "http://"+address, nil)
+		req := agentRequest("http://" + address)
 		if header != "" {
 			req.Header.Set("Authorization", header)
 		}
-		resp, err := (&http.Client{Transport: tr, Timeout: 3 * time.Second}).Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}

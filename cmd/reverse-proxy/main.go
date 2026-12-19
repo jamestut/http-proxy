@@ -33,7 +33,10 @@ func main() {
 }
 
 type service struct {
-	path           string
+	path string
+	// shared says that agents connect to clientListener. agentHTTP and
+	// agentListener are then nil.
+	shared         bool
 	current        atomic.Pointer[config]
 	proxyConfig    atomic.Pointer[proxy.Config]
 	reverse        *reverse.Server
@@ -59,7 +62,7 @@ func newService(path string) (_ *service, err error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &service{path: path}
+	s := &service{path: path, shared: cfg.shared}
 	if s.log, err = logging.Open(cfg.log, os.Stderr); err != nil {
 		return nil, configfile.Wrap(path, err)
 	}
@@ -70,11 +73,7 @@ func newService(path string) (_ *service, err error) {
 	}()
 	s.current.Store(cfg)
 	s.proxyConfig.Store(cfg.proxy)
-	clientScheme := "HTTP"
-	if len(cfg.proxy.Certificates) > 0 {
-		clientScheme = "HTTPS"
-	}
-	s.clientListener, err = listen.Open(listen.Options{Field: "listen", For: "clients", Scheme: clientScheme, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}, cfg.listen, s.log)
+	s.clientListener, err = listen.Open(listenOptions(cfg, "listen", cfg.peers(), "", cfg.proxy.Certificates), cfg.listen, s.log)
 	if err != nil {
 		return nil, err
 	}
@@ -83,20 +82,13 @@ func newService(path string) (_ *service, err error) {
 			s.clientListener.Close()
 		}
 	}()
-	agentScheme := "HTTP"
-	if len(cfg.certificates) > 0 {
-		agentScheme = "HTTPS"
-	}
-	s.agentListener, err = listen.Open(listen.Options{Field: "agent_listener.listen", For: "agents", Scheme: agentScheme, Route: "(agent)", AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners), PendingReadLimit: reverse.AgentPendingReadLimit}, cfg.agentListen, s.log)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
+	if !s.shared {
+		s.agentListener, err = listen.Open(listenOptions(cfg, "agent_listener.listen", "agents", "(agent)", cfg.certificates), cfg.agentListen, s.log)
 		if err != nil {
-			s.agentListener.Close()
+			return nil, err
 		}
-	}()
-	s.reverse = reverse.NewServer(s.authenticate, cfg.shutdown, s.log)
+	}
+	s.reverse = reverse.NewServer(s.authenticate, cfg.advanced.AgentLink.ShutdownTimeout, s.log)
 	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
 	s.clientHandler = proxy.NewReverseProxyHandler(&s.proxyConfig, s.reverse.Dial, s.log)
@@ -104,21 +96,57 @@ func newService(path string) (_ *service, err error) {
 	s.clientHandler.SetAuthLimiter(s.clientLimit)
 	s.agentLimit = authlimit.New(s.log, "agent", cfg.advanced.Listeners.LimitAuthFailures)
 	s.reverse.SetAuthLimiter(s.agentLimit)
-	s.clientHTTP = listen.NewServer(s.clientHandler, cfg.advanced.Listeners, s.log)
+	agentHandler := s.reverse.Handler()
+	var clientHandler http.Handler = s.clientHandler
+	if s.shared {
+		clientHandler = sharedHandler(s.clientHandler, agentHandler)
+	}
+	s.clientHTTP = listen.NewServer(clientHandler, cfg.advanced.Listeners, s.log)
 	if len(cfg.proxy.Certificates) > 0 {
 		s.clientHTTP.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.proxyConfig.Load().Certificates })
 	}
-	s.agentHTTP = listen.NewServer(s.reverse.Handler(), cfg.advanced.Listeners, s.log)
-	reverse.TuneAgentServer(s.agentHTTP)
-	if len(cfg.certificates) > 0 {
-		s.agentHTTP.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.current.Load().certificates })
+	if !s.shared {
+		s.agentHTTP = listen.NewServer(agentHandler, cfg.advanced.Listeners, s.log)
+		if len(cfg.certificates) > 0 {
+			s.agentHTTP.TLSConfig = proxy.ServerTLSConfig(func() []tls.Certificate { return s.current.Load().certificates })
+		}
 	}
-	s.clientListener.LogListening()
-	s.agentListener.LogListening()
+	for _, g := range s.listeners() {
+		g.LogListening()
+	}
 	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
 	return s, nil
+}
+
+// listenOptions returns the options of the listeners of one listen setting,
+// which serve HTTPS if there are certificates.
+func listenOptions(cfg *config, field, peers, route string, certificates []tls.Certificate) listen.Options {
+	scheme := "HTTP"
+	if len(certificates) > 0 {
+		scheme = "HTTPS"
+	}
+	return listen.Options{Field: field, For: peers, Scheme: scheme, Route: route, AuthTimeout: cfg.advanced.Listeners.AuthTimeout, TCP: cfg.advanced.TCP, Limits: listen.LimitsOf(cfg.advanced.Listeners)}
+}
+
+// sharedHandler serves clients and agents on the same addresses.
+func sharedHandler(clients, agents http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reverse.IsAgentRequest(r) {
+			agents.ServeHTTP(w, r)
+			return
+		}
+		clients.ServeHTTP(w, r)
+	})
+}
+
+// listeners returns the groups that the service has open.
+func (s *service) listeners() []*listen.Group {
+	if s.shared {
+		return []*listen.Group{s.clientListener}
+	}
+	return []*listen.Group{s.clientListener, s.agentListener}
 }
 
 func (s *service) authenticate(username, password string) (string, bool) {
@@ -139,6 +167,9 @@ func (s *service) Reload() error {
 		return err
 	}
 	old := s.current.Load()
+	if cfg.shared != old.shared {
+		return configfile.Wrap(s.path, errors.New("agent_listener: adding or removing the agent listener requires a restart"))
+	}
 	if (len(cfg.proxy.Certificates) == 0) != (len(old.proxy.Certificates) == 0) {
 		return configfile.Wrap(s.path, errors.New("proxy.tls: switching the client listener between HTTP and HTTPS requires a restart"))
 	}
@@ -156,7 +187,7 @@ func (s *service) Reload() error {
 	s.proxyConfig.Store(cfg.proxy)
 	s.reverse.SetAgentLink(cfg.advanced.AgentLink)
 	s.reverse.SetConnectTimeout(cfg.advanced.Targets.ConnectTimeout)
-	s.reverse.SetShutdownTimeout(cfg.shutdown)
+	s.reverse.SetShutdownTimeout(cfg.advanced.AgentLink.ShutdownTimeout)
 	for name := range old.proxy.Upstreams {
 		if _, ok := cfg.proxy.Upstreams[name]; !ok {
 			s.reverse.Remove(name)
@@ -167,31 +198,32 @@ func (s *service) Reload() error {
 	s.reverse.Revalidate("the credentials of its upstream changed, so it must authenticate again")
 	s.warnAgentListenerChanges(old, cfg)
 	advanced.WarnReload(s.log, old.advanced, cfg.advanced)
-	s.clientListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
-	s.agentListener.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
-	s.clientListener.SetTCP(cfg.advanced.TCP)
-	s.agentListener.SetTCP(cfg.advanced.TCP)
-	s.clientListener.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
-	s.agentListener.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
+	for _, g := range s.listeners() {
+		g.SetAuthTimeout(cfg.advanced.Listeners.AuthTimeout)
+		g.SetTCP(cfg.advanced.TCP)
+		g.SetLimits(listen.LimitsOf(cfg.advanced.Listeners))
+	}
 	s.clientLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
 	s.agentLimit.SetEnabled(cfg.advanced.Listeners.LimitAuthFailures)
 	cfg.log.LogWarnings(s.log)
 	cfg.proxy.LogWarnings(s.log)
 	cfg.logWarnings(s.log)
-	proxy.WarnCertificateChange(s.log, "proxy.tls", "clients", old.proxy.Certificates, cfg.proxy.Certificates)
+	proxy.WarnCertificateChange(s.log, "proxy.tls", cfg.peers(), old.proxy.Certificates, cfg.proxy.Certificates)
 	// Opening the listen addresses is the only step that can fail without
 	// rejecting the reload.
-	listen.ReloadGroups(
-		listen.Change{Group: s.clientListener, Listen: cfg.listen},
-		listen.Change{Group: s.agentListener, Listen: cfg.agentListen},
-	)
+	changes := []listen.Change{{Group: s.clientListener, Listen: cfg.listen}}
+	if !s.shared {
+		changes = append(changes, listen.Change{Group: s.agentListener, Listen: cfg.agentListen})
+	}
+	listen.ReloadGroups(changes...)
 	return nil
 }
 
 // warnAgentListenerChanges warns about the agent link and agent listener
 // settings that apply only to agents that connect after the reload, because
 // agents that are already connected keep the connection they made. The limit
-// on tunnels applies to new requests, so it is not among them.
+// on tunnels applies to new requests, and the shutdown timeout to later exits, so
+// they are not among them.
 func (s *service) warnAgentListenerChanges(old, cfg *config) {
 	const afterwards = "the new value applies to agents that connect afterwards"
 	for _, field := range advanced.AgentLinkChanges(old.advanced.AgentLink, cfg.advanced.AgentLink, false) {
@@ -208,9 +240,11 @@ func (s *service) Serve(ctx context.Context) error {
 	go func() {
 		errs <- s.clientListener.Serve(ctx, s.clientHTTP, len(s.proxyConfig.Load().Certificates) > 0)
 	}()
-	go func() {
-		errs <- s.agentListener.Serve(ctx, s.agentHTTP, len(s.current.Load().certificates) > 0)
-	}()
+	if !s.shared {
+		go func() {
+			errs <- s.agentListener.Serve(ctx, s.agentHTTP, len(s.current.Load().certificates) > 0)
+		}()
+	}
 	var err error
 	stopped := 0
 	select {
@@ -220,14 +254,14 @@ func (s *service) Serve(ctx context.Context) error {
 	}
 	// Either group stopping, or the shutdown, ends both.
 	cancel()
-	for ; stopped < 2; stopped++ {
+	for ; stopped < len(s.listeners()); stopped++ {
 		<-errs
 	}
 	// The connections are closed, so the requests that ran on them end and write
 	// their lines, the access log lines of the clients' and the lines about the
 	// agents' connections ending, before the log is closed. They have what is
 	// left of the time that the connections had.
-	deadline := listen.ShutdownDeadline(s.clientListener, s.agentListener)
+	deadline := listen.ShutdownDeadline(s.listeners()...)
 	s.clientHandler.WaitIdle(inflight.ShutdownEvent, deadline)
 	s.reverse.WaitIdle(inflight.ShutdownEvent, deadline)
 	if errors.Is(err, http.ErrServerClosed) {

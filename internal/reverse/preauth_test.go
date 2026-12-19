@@ -2,12 +2,10 @@ package reverse
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,9 +14,6 @@ import (
 	"golang.org/x/net/http2"
 
 	"http-proxy/internal/advanced"
-	"http-proxy/internal/configfile"
-	"http-proxy/internal/listen"
-	"http-proxy/internal/listen/listentest"
 	"http-proxy/internal/logging"
 )
 
@@ -31,19 +26,14 @@ func TestRejectionsCloseTheConnection(t *testing.T) {
 		build  func() *http.Request
 		status int
 	}{
-		{"HTTP/1.1", func() *http.Request {
+		{"no upgrade", func() *http.Request {
 			r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
 			r.SetBasicAuth("agent", "secret")
 			return r
-		}, http.StatusHTTPVersionNotSupported},
-		{"no credentials", func() *http.Request {
-			r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-			r.ProtoMajor = 2
-			return r
-		}, http.StatusUnauthorized},
+		}, http.StatusUpgradeRequired},
+		{"no credentials", func() *http.Request { return agentRequest("") }, http.StatusUnauthorized},
 		{"wrong credentials", func() *http.Request {
-			r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-			r.ProtoMajor = 2
+			r := agentRequest("")
 			r.SetBasicAuth("agent", "wrong")
 			return r
 		}, http.StatusUnauthorized},
@@ -61,8 +51,7 @@ func TestRejectionsCloseTheConnection(t *testing.T) {
 		closed = true
 		s.Close()
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-		r.ProtoMajor = 2
+		r := agentRequest("")
 		r.SetBasicAuth("agent", "secret")
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Connection") != "close" {
@@ -83,9 +72,7 @@ func TestFailedLoginsGoToAccessLog(t *testing.T) {
 
 	attempt := func(user string) {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-		r.ProtoMajor = 2
-		r.Proto = "HTTP/2.0"
+		r := agentRequest("")
 		if user != "" {
 			r.SetBasicAuth(user, "wrong")
 		}
@@ -97,11 +84,11 @@ func TestFailedLoginsGoToAccessLog(t *testing.T) {
 	attempt("one")
 	attempt("")
 
-	// Non-HTTP/2 POST rejection also goes to the access log.
+	// The rejection of another request also goes to the access log.
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "https://example/", nil)
 	s.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusHTTPVersionNotSupported {
+	if w.Code != http.StatusUpgradeRequired {
 		t.Fatalf("status %d", w.Code)
 	}
 
@@ -117,13 +104,13 @@ func TestFailedLoginsGoToAccessLog(t *testing.T) {
 			t.Errorf("line %d = %q, want route=(agent)", i, line)
 		}
 	}
-	if !strings.HasSuffix(lines[0], ` 192.0.2.1:1234 - "POST https://example/ HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"one\""`) {
+	if !strings.HasSuffix(lines[0], ` 192.0.2.1:1234 - "POST /_reverse/register HTTP/1.1" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"one\""`) {
 		t.Errorf("first line = %q", lines[0])
 	}
-	if !strings.HasSuffix(lines[1], ` 192.0.2.1:1234 - "POST https://example/ HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="no credentials"`) {
+	if !strings.HasSuffix(lines[1], ` 192.0.2.1:1234 - "POST /_reverse/register HTTP/1.1" 401 sent=13 received=0 duration=0s route=(agent) error="no credentials"`) {
 		t.Errorf("second line = %q", lines[1])
 	}
-	if !strings.HasSuffix(lines[2], ` 192.0.2.1:1234 - "GET https://example/ HTTP/1.1" 505 sent=21 received=0 duration=0s route=(agent) error="HTTP/2 POST required"`) {
+	if !strings.HasSuffix(lines[2], ` 192.0.2.1:1234 - "GET https://example/ HTTP/1.1" 426 sent=23 received=0 duration=0s route=(agent) error="agent upgrade required"`) {
 		t.Errorf("third line = %q", lines[2])
 	}
 }
@@ -204,52 +191,21 @@ func TestAgentMaxTunnelsRejectionGoesToAccessLog(t *testing.T) {
 	waitForLog(t, agentOut, ` - - "CONNECT example.com:443 HTTP/2.0" 503 sent=22 received=0 duration=0s route=(undef) error="too many open tunnels"`, 1)
 }
 
-// preauthServer serves s on a plain listener with a short auth timeout, as the
-// reverse proxy does for agents.
-func preauthServer(t *testing.T, s *Server, log *logging.Logger) string {
-	t.Helper()
-	port := listentest.FreePort(t)
-	addr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(port))
-	g, err := listen.Open(listen.Options{Field: "agent_listener.listen", Scheme: "HTTP", AuthTimeout: 300 * time.Millisecond}, configfile.Listen{Addrs: []netip.AddrPort{addr}}, log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := listen.NewServer(s.Handler(), advanced.ListenersConfig{
-		AuthTimeout: 300 * time.Millisecond, HeaderTimeout: 10 * time.Second, IdleTimeout: 10 * time.Second,
-		PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second,
-	}, log)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- g.Serve(ctx, srv, false) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
-	for range 100 {
-		if c, err := net.Dial("tcp", addr.String()); err == nil {
-			c.Close()
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return addr.String()
-}
-
 func TestAgentPortAuthTimeout(t *testing.T) {
 	log, _ := testLogger(t)
 	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, log)
 	defer s.Close()
-	address := preauthServer(t, s, log)
+	address, _ := serveAgents(t, s, log, func(l *advanced.ListenersConfig) { l.AuthTimeout = 300 * time.Millisecond })
 
 	t.Run("a rejected login closes the connection", func(t *testing.T) {
 		var dials atomic.Int32
-		tr := &http2.Transport{AllowHTTP: true, DialTLSContext: func(ctx context.Context, network, a string, _ *tls.Config) (net.Conn, error) {
+		tr := &http.Transport{DialContext: func(ctx context.Context, network, a string) (net.Conn, error) {
 			dials.Add(1)
 			return (&net.Dialer{}).DialContext(ctx, network, a)
 		}}
 		defer tr.CloseIdleConnections()
 		for i := range 2 {
-			req, _ := http.NewRequest(http.MethodPost, "http://"+address, nil)
+			req := agentRequest("http://" + address)
 			req.SetBasicAuth("agent", "wrong")
 			resp, err := (&http.Client{Transport: tr, Timeout: 3 * time.Second}).Do(req)
 			if err != nil {
@@ -266,19 +222,22 @@ func TestAgentPortAuthTimeout(t *testing.T) {
 	})
 
 	t.Run("a connection that never logs in is closed", func(t *testing.T) {
-		conn, err := net.Dial("tcp", address)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		io.WriteString(conn, http2.ClientPreface)
-		if err := http2.NewFramer(conn, conn).WriteSettings(); err != nil {
-			t.Fatal(err)
-		}
-		start := time.Now()
-		conn.SetReadDeadline(start.Add(3 * time.Second))
-		if _, err := io.Copy(io.Discard, conn); err != nil || time.Since(start) > 2*time.Second {
-			t.Errorf("closed after %v with %v", time.Since(start), err)
+		for name, start := range map[string]string{
+			"nothing":         "",
+			"part of request": "POST /_reverse/register HTTP/1.1\r\nHost: h\r\n",
+			"HTTP/2 preface":  http2.ClientPreface,
+		} {
+			conn, err := net.Dial("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_, _ = io.WriteString(conn, start)
+			began := time.Now()
+			conn.SetReadDeadline(began.Add(3 * time.Second))
+			if _, err := io.Copy(io.Discard, conn); err != nil || time.Since(began) > 2*time.Second {
+				t.Errorf("%s: closed after %v with %v", name, time.Since(began), err)
+			}
 		}
 	})
 

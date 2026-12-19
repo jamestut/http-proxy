@@ -146,23 +146,24 @@ func serveStatus(c net.Conn, status string, padding int) {
 }
 
 func TestPeerStatusIsNotLogged(t *testing.T) {
-	// The reply says 401, padded with zeros, which HTTP/2 clients keep in
-	// Response.Status.
-	address := statusServer(t, "0000000401", 0)
 	for name, tc := range map[string]struct {
 		status, want string
 	}{
-		"padded": {"0000000401", `the reverse proxy rejected the credentials for "agent" (401 Unauthorized)`},
-		"other":  {"0000000503", "registration failed: 503 Service Unavailable"},
-		"custom": {"299", "registration failed: 299"},
+		"unauthorized": {"401 whatever the server says", `the reverse proxy rejected the credentials for "agent" (401 Unauthorized)`},
+		"other":        {"503 whatever the server says", "registration failed: 503 Service Unavailable"},
+		"limited":      {"429 whatever the server says", "registration failed: 429 Too Many Requests"},
+		"custom":       {"299 whatever the server says", "registration failed: 299"},
 	} {
-		address := statusServer(t, tc.status, 0)
-		_, _, err := runOnce(context.Background(), ClientOptions{Address: "http://" + address, Username: "agent", Password: "x", ConnectTimeout: 5 * time.Second})
+		address := connectProxy(t, "HTTP/1.1 "+tc.status+"\r\nContent-Length: 0\r\n\r\n").String()
+		_, _, err := runOnce(context.Background(), ClientOptions{Address: address, Username: "agent", Password: "x", ConnectTimeout: 5 * time.Second})
 		if err == nil || err.Error() != tc.want {
 			t.Errorf("%s: registration error = %v, want %q", name, err, tc.want)
 		}
 	}
 
+	// The reply says 401, padded with zeros, which HTTP/2 clients keep in
+	// Response.Status.
+	address := statusServer(t, "0000000401", 0)
 	// Dial reports the status of an agent that refuses a tunnel.
 	conn, err := net.Dial("tcp", address)
 	if err != nil {
@@ -175,7 +176,7 @@ func TestPeerStatusIsNotLogged(t *testing.T) {
 	defer cc.Close()
 	s := NewServer(nil, time.Second, nil)
 	defer s.Close()
-	s.sessions["agent"] = &session{cc: cc, conn: newCarrier(io.NopCloser(strings.NewReader("")), io.Discard), done: make(chan struct{})}
+	s.sessions["agent"] = &session{cc: cc, conn: newLinkConn(conn), done: make(chan struct{})}
 	if _, err := s.Dial(context.Background(), "agent", "example.com:80"); err == nil || err.Error() != "reverse CONNECT: 401 Unauthorized" {
 		t.Errorf("Dial error = %v", err)
 	}
@@ -189,19 +190,19 @@ func TestHTTP2ClientsLimitResponseHeaders(t *testing.T) {
 	if tr.MaxHeaderListSize != peerhttp.MaxHeaderBytes || peerhttp.MaxHeaderBytes != 64<<10 {
 		t.Errorf("MaxHeaderListSize = %d", tr.MaxHeaderListSize)
 	}
-	// The registration client refuses a reply with more headers than that. A
-	// reply that is accepted ends the link, as this server sends no more.
-	for padding, wantErr := range map[int]string{
-		10 << 10:  `connection closed`,
-		200 << 10: "",
+}
+
+// The agent accepts as much of the headers of the reply to its registration.
+func TestRegistrationLimitsResponseHeaders(t *testing.T) {
+	for padding, want := range map[int]string{
+		// The server closes the link at once.
+		60 << 10: "connection closed",
+		70 << 10: "registration failed: response headers larger than 64 KiB",
 	} {
-		address := statusServer(t, "200", padding)
-		_, _, err := runOnce(context.Background(), ClientOptions{Address: "http://" + address, Username: "agent", Password: "x", ConnectTimeout: 5 * time.Second})
-		if wantErr == "" && (err == nil || strings.Contains(err.Error(), "registration failed")) {
-			t.Errorf("padding %d: error = %v, want the transport to refuse the headers", padding, err)
-		}
-		if wantErr != "" && (err == nil || err.Error() != wantErr) {
-			t.Errorf("padding %d: error = %v, want %q", padding, err, wantErr)
+		reply := strings.TrimSuffix(acceptUpgrade, "\r\n") + "X-Padding: " + strings.Repeat("a", padding) + "\r\n\r\n"
+		_, _, err := runOnce(context.Background(), ClientOptions{Address: connectProxy(t, reply).String(), Username: "agent", Password: "x", ConnectTimeout: 5 * time.Second})
+		if err == nil || err.Error() != want {
+			t.Errorf("padding %d: error = %v, want %q", padding, err, want)
 		}
 	}
 }
@@ -212,8 +213,7 @@ func TestAgentListenerDoesNotLogNamesThatCannotBeUsernames(t *testing.T) {
 	defer s.Close()
 	attempt := func(user string) {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodPost, "https://example/", nil)
-		r.ProtoMajor, r.Proto = 2, "HTTP/2.0"
+		r := agentRequest("")
 		r.SetBasicAuth(user, "wrong")
 		s.Handler().ServeHTTP(w, r)
 		if w.Code != http.StatusUnauthorized {
@@ -252,11 +252,8 @@ func TestAgentListenerReportsMalformedCredentialsAndAggregatesRejections(t *test
 	defer s.Close()
 	serve := func(method, header string) int {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(method, "https://example/", nil)
-		r.ProtoMajor, r.Proto = 2, "HTTP/2.0"
-		if method != http.MethodPost {
-			r.ProtoMajor, r.Proto = 1, "HTTP/1.1"
-		}
+		r := agentRequest("")
+		r.Method = method
 		if header != "" {
 			r.Header.Set("Authorization", header)
 		}
@@ -269,7 +266,7 @@ func TestAgentListenerReportsMalformedCredentialsAndAggregatesRejections(t *test
 		}
 	}
 	for i := 0; i < 4; i++ {
-		if code := serve(http.MethodGet, ""); code != http.StatusHTTPVersionNotSupported {
+		if code := serve(http.MethodGet, ""); code != http.StatusUpgradeRequired {
 			t.Fatalf("status %d", code)
 		}
 	}
@@ -278,7 +275,7 @@ func TestAgentListenerReportsMalformedCredentialsAndAggregatesRejections(t *test
 	for _, want := range []string{
 		` 401 sent=13 received=0 duration=0s route=(agent) error="invalid credentials"`,
 		` 401 sent=13 received=0 duration=0s route=(agent) error="no credentials"`,
-		` 505 sent=21 received=0 duration=0s route=(agent) error="HTTP/2 POST required"`,
+		` 426 sent=23 received=0 duration=0s route=(agent) error="agent upgrade required"`,
 	} {
 		if strings.Count(got, want) != 1 {
 			t.Errorf("want one line with %q in\n%s", want, got)
@@ -291,7 +288,7 @@ func TestAgentListenerReportsMalformedCredentialsAndAggregatesRejections(t *test
 	for _, want := range []string{
 		` 192.0.2.1 - - 401 route=(agent) error="invalid credentials" (2 more events happened)`,
 		` 192.0.2.1 - - 401 route=(agent) error="no credentials" (2 more events happened)`,
-		` 192.0.2.1 - - 505 route=(agent) error="HTTP/2 POST required" (3 more events happened)`,
+		` 192.0.2.1 - - 426 route=(agent) error="agent upgrade required" (3 more events happened)`,
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("no summary %q in\n%s", want, out)
@@ -393,7 +390,7 @@ func TestDialRefusesMoreThan64KiBOfHeadersFromAnAgent(t *testing.T) {
 	defer cc.Close()
 	s := NewServer(nil, time.Second, nil)
 	defer s.Close()
-	s.sessions["agent"] = &session{cc: cc, conn: newCarrier(io.NopCloser(strings.NewReader("")), io.Discard), done: make(chan struct{})}
+	s.sessions["agent"] = &session{cc: cc, conn: newLinkConn(conn), done: make(chan struct{})}
 	if c, err := s.Dial(context.Background(), "agent", "example.com:80"); err == nil {
 		c.Close()
 		t.Error("Dial accepted headers of 200 KiB from the agent")

@@ -46,20 +46,20 @@ Main log lines have a timestamp, a level, and a message:
 
 The main log records application and lifecycle events only. Per-request failures, authentication failures, and connection-level errors go strictly to the access log. The `http.Server` of each program also receives the messages of Go's HTTP libraries. Panics (`http: panic serving ...`, `http2: panic serving ...`) and accept errors (`http: Accept error ...`) go to the main log at `error`. Only these errors of a client's connection go to the access log: `http: TLS handshake error from ...`, `http2: server: error reading preface from client ...`, `http2: server connection error from ...`, `timeout waiting for SETTINGS frames from ...`, and `http2: received GOAWAY ...`. Any other library message, such as `http: superfluous response.WriteHeader call ...`, goes to the main log at `debug`, where [repeated](#repeated-events) messages are aggregated. The errors on the link of the agent to the reverse proxy go only to the main log, never as access lines: the preface and connection errors at `debug`, and panics at `error`. The link has no listener, so it has no accept errors. Go libraries quote what a peer sent in their messages, so every line that comes from a library, whichever log it goes to, has each quoted string replaced with `"..."`. So does the error of a request that fails while its body from the client is read or while it is written to the destination, such as `malformed MIME header: missing colon: "..."` or `net/http: invalid trailer field name "..."`. An HTTP/2 stream error of such a request has no cause. A message without quotes, such as `invalid byte in chunk length`, and a dial error with the name of its upstream are not changed. Library messages look like `HTTP/2 preface error: bogus greeting \"...\"` in the `error=` field of the access log, or `Unsolicited response received on idle HTTP channel starting with "..."; err=<nil>` in the main log. For a panic, the panic value before the goroutine stack is changed, and the stack is kept. When `log.access.enabled` is `false`, the program logs `log.access.enabled is false, so access logs (including request and authentication failures) are not written` at startup and on reload. When `log.access.enabled` is `true` without `log.access.file`, it logs `log.access.file is not set, so access logs are written to stderr`.
 
-The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted`, and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
+The insecure-setting warnings are `proxy.auth is enabled on a plain HTTP listener, so client credentials are not encrypted`, `agent_listener.tls is not set, so agent credentials and traffic are not encrypted` (or `proxy.tls`, if agents [share the addresses of clients](reverse-proxy.md#one-port-for-clients-and-agents)), and `agent.address uses plain HTTP, so agent credentials and traffic are not encrypted`.
 
 If the program stops with an error while the main log is a file, the error is also written to that file, as an `error` line that starts with `stopped:`. Otherwise it would appear only on standard error, which nobody may be reading.
 
 ## Access log
 
-The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), requests refused by a [routing rule](routing.md#blocked-destinations) (`403`), client authentication failures (`407`), agent listener authentication and protocol rejections (`401`, `505`, `503`), logins refused after too many [failed logins](advanced.md#failed-logins) (`429`), connections closed for not authenticating within `auth_timeout`, connections closed for being over a [connection limit](advanced.md#connection-limits), and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
+The access log has a line for each request or connection event that ends, without a level. This includes successful requests, failed requests (`502`, `500`, `400`), requests refused by a [routing rule](routing.md#blocked-destinations) (`403`), client authentication failures (`407`), rejected registrations of agents (`401`, `426`, `503`), logins refused after too many [failed logins](advanced.md#failed-logins) (`429`), connections closed for not authenticating within `auth_timeout`, connections closed for being over a [connection limit](advanced.md#connection-limits), and client TLS handshake or HTTP protocol errors. The failures of peers that have not authenticated are summarized when they repeat (see [Repeated events](#repeated-events)). A long request also has an earlier open line (see [Open lines](#open-lines)):
 
 ```text
 2026-11-28T10:15:09.551+07:00 127.0.0.1:53422 alice "CONNECT example.com:443 HTTP/1.1" 200 sent=5123 received=812 duration=1.234s route=office
 2026-11-28T10:15:11.020+07:00 127.0.0.1:53430 alice "GET http://x.test/ HTTP/1.1" 502 sent=24 received=0 duration=30.001s route=(direct) error="dial tcp 10.0.0.5:80: i/o timeout"
 2026-11-28T10:15:12.400+07:00 127.0.0.1:53435 - "GET http://x.test/ HTTP/1.1" 407 sent=30 received=0 duration=0s route=(undef) error="authentication failed as \"alice\""
 2026-11-28T10:15:12.900+07:00 127.0.0.1:53436 alice "GET http://a..example/ HTTP/1.1" 400 sent=20 received=0 duration=0s route=(undef) error="invalid destination: host name has an empty label"
-2026-11-28T10:15:13.000+07:00 203.0.113.9:51234 - "POST / HTTP/2.0" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"remote\""
+2026-11-28T10:15:13.000+07:00 203.0.113.9:51234 - "POST /_reverse/register HTTP/1.1" 401 sent=13 received=0 duration=0s route=(agent) error="authentication failed as \"remote\""
 2026-11-28T10:15:40.000+07:00 127.0.0.1:53440 - - - sent=0 received=0 duration=10s route=(undef) error="closed: no accepted request within 10s"
 ```
 
@@ -71,7 +71,7 @@ The fields are:
 - The response status.
 - `sent=` and `received=`, the bytes sent to and received from the client.
 - `duration=`.
-- `route=`, which is `(direct)`, `(blocked)` (a routing rule blocks the destination), `(agent)` (on the `reverse-proxy` agent listener), `(undef)` (when no route was selected), or the name of the upstream.
+- `route=`, which is `(direct)`, `(blocked)` (a routing rule blocks the destination), `(agent)` (the registration of an agent, and every connection to the addresses in `agent_listener.listen` of a `reverse-proxy`), `(undef)` (when no route was selected), or the name of the upstream.
 - `error=`, only if the request or connection failed. It names the reason. The reasons of a rejected login are:
   - `no credentials`, when the request has no header with the `Basic` scheme.
   - `invalid credentials`, when that header is not valid Basic credentials.
@@ -79,7 +79,9 @@ The fields are:
   - `authentication failed: invalid username`, when the user name does not have that format. The log does not contain such a name, which a client can make as long or as odd as it likes. Passwords are never logged.
   - `too many failed logins`, the `429` of a login that is refused whatever its credentials are. See [Failed logins](advanced.md#failed-logins).
 
-  The header is `Proxy-Authorization` on the listeners for clients and `Authorization` on the agent listener, and both read it in the same way.
+  The header is `Proxy-Authorization` for clients and `Authorization` for agents, and both are read in the same way.
+
+  An agent whose connection fails after the reverse proxy has accepted its registration has a line with the status `101`. Its reason is `agent link: <error>`, `server closed`, or `the credentials changed while the agent connected`. An agent that connects has no line here, because the main log has one.
 
   A destination that the program refuses before it looks anything up is a `400` with `invalid destination: <reason>`. See [Destination rules](routing.md#destination-rules).
 
@@ -114,13 +116,12 @@ A client without credentials can make a program log a line for each request. For
 
 These failures are aggregated. A request that passed authentication is never aggregated.
 
-- `no credentials`, `invalid credentials`, `authentication failed: invalid username`, and `authentication failed as "<user>"`, for the `407` of a proxy listener and the `401` of the agent listener.
+- `no credentials`, `invalid credentials`, `authentication failed: invalid username`, and `authentication failed as "<user>"`, for the `407` of a client and the `401` of an agent.
 - `too many failed logins`, the `429` of a [refused login](advanced.md#failed-logins).
 - `closed: no accepted request within <time>`, for a connection that did not make an accepted request within `auth_timeout`.
 - `closed: over the limit of <number> open connections (advanced.listeners.max_connections)` and `closed: over the limit of <number> pending connections from one address (advanced.listeners.max_pending_per_address)`, for a connection over a [connection limit](advanced.md#connection-limits).
-- `closed: sent more than 128 KiB without an accepted request`, for a connection to the agent listener that sent too much before authenticating.
 - The errors of a connection, with the text that the access log has for each: `TLS handshake error`, `HTTP/2 preface error`, `http2: server connection error`, `http2: received GOAWAY`, and `timeout waiting for SETTINGS frames`.
-- `HTTP/2 POST required`, the `505` of the agent listener.
+- `agent upgrade required`, the `426` for a request to the addresses in `agent_listener.listen` that is not the registration of an agent. Without `agent_listener`, it is the `426` for a registration at the addresses in `listen` that cannot become an agent connection, such as one without `Connection: Upgrade` or one over HTTP/1.0.
 
 Events are the same when their client, route, kind of failure, status, and detail are the same. The client is its IPv4 address without the port, or the /64 prefix of an IPv6 address, which a summary shows as `2001:db8:1:2::/64`. The detail is the user name of `authentication failed as "<user>"`, the time of `closed: no accepted request within <time>`, and the number of a connection limit. Other kinds have none, so the summary of a TLS handshake error does not give the reason, and only the first line has it. A client that sends `no credentials` and `authentication failed as "alice"` has two events, each with its own first line and summary.
 

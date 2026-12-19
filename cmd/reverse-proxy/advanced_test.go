@@ -161,13 +161,13 @@ func TestAdvancedAgentLinkConfig(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.write(nil, map[string]any{})
 	cfg, err := loadConfig(e.path)
-	if want := (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second}); err != nil || cfg.advanced.AgentLink != want {
+	if want := (advanced.AgentLinkConfig{MaxTunnels: 250, TunnelBuffer: 1024, PingIdle: 30 * time.Second, PingTimeout: 15 * time.Second, ShutdownTimeout: 5 * time.Second}); err != nil || cfg.advanced.AgentLink != want {
 		t.Fatalf("defaults = %+v, %v", cfg.advanced.AgentLink, err)
 	}
-	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 3, "tunnel_buffer": 64, "ping_idle": 4, "ping_timeout": 5}}
+	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 3, "tunnel_buffer": 64, "ping_idle": 4, "ping_timeout": 5, "shutdown_timeout": 6}}
 	e.write(nil, map[string]any{})
 	cfg, err = loadConfig(e.path)
-	if want := (advanced.AgentLinkConfig{MaxTunnels: 3, TunnelBuffer: 64, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second}); err != nil || cfg.advanced.AgentLink != want {
+	if want := (advanced.AgentLinkConfig{MaxTunnels: 3, TunnelBuffer: 64, PingIdle: 4 * time.Second, PingTimeout: 5 * time.Second, ShutdownTimeout: 6 * time.Second}); err != nil || cfg.advanced.AgentLink != want {
 		t.Fatalf("config = %+v, %v", cfg.advanced.AgentLink, err)
 	}
 	for _, tc := range []struct {
@@ -179,6 +179,8 @@ func TestAdvancedAgentLinkConfig(t *testing.T) {
 		{map[string]any{"tunnel_buffer": 63}, "advanced.agent_link.tunnel_buffer: must be at least 64 KiB, not 63"},
 		{map[string]any{"max_tunnels": 2049, "tunnel_buffer": 1024}, "advanced.agent_link: max_tunnels x tunnel_buffer must not be more than 2097151 KiB, but is 2049 x 1024 KiB"},
 		{map[string]any{"ping_timeout": 0}, "advanced.agent_link.ping_timeout: must be a number of seconds greater than 0, not 0"},
+		{map[string]any{"shutdown_timeout": 0}, "advanced.agent_link.shutdown_timeout: must be a number of seconds greater than 0, not 0"},
+		{map[string]any{"shutdown_timeout": "5s"}, "advanced.agent_link.shutdown_timeout: must be a number, not a string"},
 		{map[string]any{"bogus": 1}, `advanced.agent_link: unknown field "bogus"`},
 	} {
 		e.advanced = map[string]any{"agent_link": tc.link}
@@ -190,7 +192,8 @@ func TestAdvancedAgentLinkConfig(t *testing.T) {
 }
 
 // TestAdvancedAgentLinkReload checks that the limit on tunnels applies to new
-// requests without a warning, and that the other settings, which apply to
+// requests and the shutdown timeout to later exits, both without a warning, and
+// that the other settings, which apply to
 // agents that connect afterwards, warn.
 func TestAdvancedAgentLinkReload(t *testing.T) {
 	e := newLogTestEnv(t)
@@ -198,19 +201,19 @@ func TestAdvancedAgentLinkReload(t *testing.T) {
 	e.write(nil, logCfg)
 	s := e.start()
 
-	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 5}}
+	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 5, "shutdown_timeout": 2}}
 	e.write(nil, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(e.log(), "[warn]") {
-		t.Errorf("max_tunnels warned:\n%s", e.log())
+		t.Errorf("max_tunnels or shutdown_timeout warned:\n%s", e.log())
 	}
 	if got := s.current.Load().advanced.AgentLink.MaxTunnels; got != 5 {
 		t.Errorf("max_tunnels = %d", got)
 	}
 
-	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 6, "tunnel_buffer": 100, "ping_idle": 40, "ping_timeout": 25}}
+	e.advanced = map[string]any{"agent_link": map[string]any{"max_tunnels": 6, "tunnel_buffer": 100, "ping_idle": 40, "ping_timeout": 25, "shutdown_timeout": 2}}
 	e.write(nil, logCfg)
 	if err := s.Reload(); err != nil {
 		t.Fatal(err)

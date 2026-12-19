@@ -1,7 +1,6 @@
 package reverse
 
 import (
-	"bytes"
 	"context"
 	"crypto/x509"
 	"io"
@@ -45,7 +44,6 @@ func startLinkAgent(t *testing.T, o linkOptions, handler http.Handler) (*Server,
 	s.SetConnectTimeout(3 * time.Second)
 	ts := httptest.NewUnstartedServer(s.Handler())
 	ts.EnableHTTP2 = true
-	TuneAgentServer(ts.Config)
 	ts.StartTLS()
 	roots := x509.NewCertPool()
 	roots.AddCert(ts.Certificate())
@@ -68,7 +66,7 @@ func startLinkAgent(t *testing.T, o linkOptions, handler http.Handler) (*Server,
 		s.Close()
 		ts.Close()
 	})
-	waitConnected(t, s)
+	waitRegistered(t, s)
 	return s, exited
 }
 
@@ -412,96 +410,22 @@ func TestMaxTunnelsAppliesToNewRequestsOnReload(t *testing.T) {
 	}
 }
 
-// clientSettings reads the HTTP/2 frames that a client sends, up to its first
-// request, and returns the initial stream window it announces and the increase
-// of the connection window.
-func clientSettings(t *testing.T, conn net.Conn) (initialWindow, connUpdate uint32) {
-	t.Helper()
-	preface := make([]byte, len(http2.ClientPreface))
-	if _, err := io.ReadFull(conn, preface); err != nil {
-		t.Fatal(err)
-	}
-	fr := http2.NewFramer(io.Discard, conn)
-	for {
-		f, err := fr.ReadFrame()
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch f := f.(type) {
-		case *http2.SettingsFrame:
-			if v, ok := f.Value(http2.SettingInitialWindowSize); ok {
-				initialWindow = v
-			}
-		case *http2.WindowUpdateFrame:
-			if f.StreamID == 0 {
-				connUpdate = f.Increment
-			}
-		case *http2.HeadersFrame:
-			return initialWindow, connUpdate
-		}
-	}
-}
-
-// TestAgentOuterWindowsAreLargest checks the receive windows that the agent
-// announces on the connection that carries its registration.
-func TestAgentOuterWindowsAreLargest(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		_ = Run(ctx, func() ClientOptions {
-			return ClientOptions{Address: "http://" + ln.Addr().String(), Username: "agent", Password: "secret", ConnectTimeout: time.Second, RetryDelay: time.Second}
-		})
-	}()
-	conn, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	window, update := clientSettings(t, conn)
-	// The stream window is the setting, and the connection window is the
-	// initial window plus the update.
-	if window != 1<<31-1 || update+65535 != 1<<31-1 {
-		t.Errorf("stream window %d, connection update %d; want the HTTP/2 maximum", window, update)
-	}
-}
-
-// TestAgentServerWindowsAreLargest checks the receive windows that the agent
-// port announces to an agent.
-func TestAgentServerWindowsAreLargest(t *testing.T) {
-	s := NewServer(func(string, string) (string, bool) { return "", false }, time.Second, nil)
+// TestLinkWindows checks the receive windows that the reverse proxy announces
+// on the link, which agent_link sets.
+func TestLinkWindows(t *testing.T) {
+	s := NewServer(func(u, p string) (string, bool) { return u, p == "secret" }, time.Second, nil)
 	defer s.Close()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+	s.SetAgentLink(advanced.AgentLinkConfig{MaxTunnels: 3, TunnelBuffer: 128})
+	address := startH2CServer(t, s.Handler())
+	c := registerRaw(t, address)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, make([]byte, len(http2.ClientPreface))); err != nil {
 		t.Fatal(err)
 	}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
-	srv := &http.Server{Handler: s.Handler(), Protocols: protocols, HTTP2: &http.HTTP2Config{}}
-	TuneAgentServer(srv)
-	go srv.Serve(ln)
-	defer srv.Close()
-	conn, err := net.Dial("tcp", ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	var out bytes.Buffer
-	out.WriteString(http2.ClientPreface)
-	fr := http2.NewFramer(&out, nil)
-	fr.WriteSettings()
-	conn.Write(out.Bytes())
-	in := http2.NewFramer(io.Discard, conn)
+	fr := http2.NewFramer(io.Discard, c)
 	var window, update uint32
 	for window == 0 || update == 0 {
-		f, err := in.ReadFrame()
+		f, err := fr.ReadFrame()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -516,7 +440,8 @@ func TestAgentServerWindowsAreLargest(t *testing.T) {
 			}
 		}
 	}
-	if window != 1<<31-1 || update+65535 != 1<<31-1 {
-		t.Errorf("stream window %d, connection update %d; want the HTTP/2 maximum", window, update)
+	// The connection window is the initial window plus the update.
+	if window != 128<<10 || update+initialWindow != 3*128<<10 {
+		t.Errorf("stream window %d, connection update %d; want room for 3 tunnels of 128 KiB", window, update)
 	}
 }
