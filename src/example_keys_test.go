@@ -18,7 +18,11 @@ func TestExampleHasEveryKey(t *testing.T) {
 			"proxy":    reflect.TypeFor[proxy.Settings](),
 			"advanced": advanced.SettingsType(advancedGroups),
 		},
-		nil)
+		map[string]string{
+			// An upstream is a proxy that http-proxy connects to, whose
+			// credentials go in auth.
+			"proxy.upstreams.*.password": "is supported only by the reverse proxy",
+		})
 	t.Logf("keys: %q", configtest.Sorted(keys))
 }
 

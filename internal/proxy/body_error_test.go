@@ -51,7 +51,7 @@ func bodyErrorServers(t *testing.T, reverse bool) (plain, secure *httptest.Serve
 	var handler http.Handler
 	var current atomic.Pointer[Config]
 	if reverse {
-		cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"defaults":{"ip":"a"}}`), "config.json", Reverse)
+		cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"password":"secret"}},"defaults":{"ip":"a"}}`), "config.json", Reverse)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -347,7 +347,7 @@ func TestAlternateFamilies(t *testing.T) {
 // replaces by a dial function.
 func reverseRouteConfig(t *testing.T) *Config {
 	t.Helper()
-	cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"ip":{"10.0.0.0/8":"a"}}`), "config.json", Reverse)
+	cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"password":"secret"}},"ip":{"10.0.0.0/8":"a"}}`), "config.json", Reverse)
 	if err != nil {
 		t.Fatal(err)
 	}

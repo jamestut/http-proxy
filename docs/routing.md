@@ -73,11 +73,11 @@ The upstream must support CONNECT, because the program uses it for every request
 
 A name in a routing key must be the name of an upstream, or the configuration is rejected with an error such as `unknown upstream "office"`. Any other value than a name, `null`, or `false`, such as `true` or a number, is rejected with `must be an upstream name, null, or false`. Upstream names are 1 to 127 characters and may contain only lowercase ASCII letters, digits, and hyphens.
 
-In `reverse-proxy`, an upstream is an agent. It has only `auth`, which identifies the agent. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent. If the rules of the agent block the destination, the client gets a `403`. See [Blocked destinations](#blocked-destinations).
+In `reverse-proxy`, an upstream is an agent. Its name is the username of the agent, and it has only `password`, the password of the agent. Its name follows the [username rules](configuration.md#credentials) instead of those of upstream names. See [Reverse proxy and agent](reverse-proxy.md). Traffic that the reverse proxy routes to an agent is routed again by the agent, with the `proxy` rules of the agent. If the rules of the agent block the destination, the client gets a `403`. See [Blocked destinations](#blocked-destinations).
 
 ## Route sets
 
-`proxy.route_sets` gives individual users their own routing. In `http-proxy` and `reverse-proxy`, a route set is a named object with the same `defaults`, `ip`, and `domain` keys as the `proxy` object. A credential in `proxy.auth.credentials` selects one with `routes`. A user whose credential has no `routes` follows the rules of the `proxy` object, as does every client when `proxy.auth` is not set. `proxy.route_sets` requires `proxy.auth`, and the `agent` has neither because it has no proxy clients.
+`proxy.route_sets` gives individual users their own routing. In `http-proxy` and `reverse-proxy`, a route set is a named object with the same `defaults`, `ip`, and `domain` keys as the `proxy` object. A user in `proxy.auth` selects one with `routes`. A user without `routes` follows the rules of the `proxy` object, as does every client when `proxy.auth` is not set. `proxy.route_sets` requires `proxy.auth`, and the `agent` has neither because it has no proxy clients.
 
 A route set extends the rules of the `proxy` object, it does not replace them:
 
@@ -92,11 +92,8 @@ For example, `bob` can reach only `docs.example.com`, through `office`, while `a
 ```json
 "proxy": {
   "auth": {
-    "type": "basic",
-    "credentials": [
-      {"username": "alice", "password": "alice-password"},
-      {"username": "bob", "password": "bob-password", "routes": "guest"}
-    ]
+    "alice": {"password": "alice-password"},
+    "bob": {"password": "bob-password", "routes": "guest"}
   },
   "upstreams": {
     "office": {"host": "http://proxy.example.net:3128"}
@@ -115,7 +112,7 @@ For example, `bob` can reach only `docs.example.com`, through `office`, while `a
 
 The rule for `10.0.0.0/8` in `guest` is needed because the rule of the `proxy` object would otherwise still send that range directly. In `reverse-proxy` the upstreams are agents, so a route set chooses which agent carries the traffic of a user, and the agent then applies its own rules.
 
-A `routes` that names no set, or an empty one, is rejected with an error such as `proxy.auth.credentials[1].routes: unknown route set "guest"`. Route set names follow the rules of upstream names.
+A `routes` that names no set, or an empty one, is rejected with an error such as `proxy.auth.bob.routes: unknown route set "guest"`. Route set names follow the rules of upstream names.
 
 ## Worked examples
 

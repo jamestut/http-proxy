@@ -19,12 +19,17 @@ func TestExampleHasEveryKey(t *testing.T) {
 			"advanced": advanced.SettingsType(advancedGroups),
 		},
 		map[string]string{
-			// Agents connect to the reverse proxy and are identified by
-			// their upstream credentials, so an upstream has no address
-			// to connect to and no CA to verify it with.
-			"proxy.upstreams.*.host": "is not supported by the reverse proxy",
-			"proxy.upstreams.*.ca":   "is not supported by the reverse proxy",
-			"proxy.upstreams.*.h2c":  "is not supported by the reverse proxy",
+			// Agents connect to the reverse proxy and are identified by the
+			// name and password of their upstream, so an upstream has no
+			// address to connect to, no CA to verify it with, and no auth
+			// object.
+			"proxy.upstreams.*.host":          "is not supported by the reverse proxy",
+			"proxy.upstreams.*.ca":            "is not supported by the reverse proxy",
+			"proxy.upstreams.*.h2c":           "is not supported by the reverse proxy",
+			"proxy.upstreams.*.auth":          "is not supported by the reverse proxy",
+			"proxy.upstreams.*.auth.type":     "is not supported by the reverse proxy",
+			"proxy.upstreams.*.auth.username": "is not supported by the reverse proxy",
+			"proxy.upstreams.*.auth.password": "is not supported by the reverse proxy",
 		})
 	t.Logf("keys: %q", configtest.Sorted(keys))
 }

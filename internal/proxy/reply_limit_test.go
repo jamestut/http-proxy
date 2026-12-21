@@ -301,7 +301,7 @@ func (c *scriptedConn) SetWriteDeadline(time.Time) error { return nil }
 // reply is read. That is a failure of the tunnel, and the log says so, in the
 // words of the tunnel and without what a peer put in them.
 func TestPlainHTTPThroughATunnelThatFailsKeepsTheTunnelsError(t *testing.T) {
-	cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"}}},"defaults":{"ip":"a"}}`), "config.json", Reverse)
+	cfg, err := ParseConfig([]byte(`{"upstreams":{"a":{"password":"secret"}},"defaults":{"ip":"a"}}`), "config.json", Reverse)
 	if err != nil {
 		t.Fatal(err)
 	}

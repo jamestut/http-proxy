@@ -49,7 +49,7 @@ func TestIntegrationTunnelSurvivesReload(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
 	config := func(password string) string {
-		return runtimeConfig(addr, fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, password))
+		return runtimeConfig(addr, fmt.Sprintf(`{"auth":{"client":{"password":%q}}}`, password))
 	}
 	runtimeWrite(t, path, config("first"))
 	runtimeStart(t, path)
@@ -186,7 +186,7 @@ func TestIntegrationUpstreamH2CMultiplexing(t *testing.T) {
 	upLog := filepath.Join(dir, "upstream.log")
 	upAccessLog := filepath.Join(dir, "upstream-access.log")
 	runtimeWrite(t, upPath, fmt.Sprintf(
-		`{"listen":%s,"log":{"file":%q,"access":{"enabled":true,"file":%q}},"proxy":{"auth":{"type":"basic","credentials":[{"username":"up","password":"secret"}]}}}`,
+		`{"listen":%s,"log":{"file":%q,"access":{"enabled":true,"file":%q}},"proxy":{"auth":{"up":{"password":"secret"}}}}`,
 		runtimeListen(upAddr), upLog, upAccessLog,
 	))
 	runtimeStart(t, upPath)

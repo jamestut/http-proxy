@@ -42,7 +42,7 @@ func TestBlockedByAnAgentIsForbiddenToTheClient(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.cert, e.key = "", ""
 	e.proxy = map[string]any{
-		"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": "secret"}}},
+		"upstreams": map[string]any{"edge": map[string]any{"password": "secret"}},
 		"defaults":  map[string]any{"ip": "edge"},
 		"ip":        map[string]any{"203.0.113.0/24": false},
 	}

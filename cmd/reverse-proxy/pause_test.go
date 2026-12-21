@@ -22,7 +22,7 @@ func pauseStart(t *testing.T, pending int) *logTestEnv {
 	t.Helper()
 	e := newLogTestEnv(t)
 	e.cert, e.key = "", ""
-	e.proxy = map[string]any{"auth": map[string]any{"type": "basic", "credentials": []any{map[string]any{"username": "client", "password": "secret"}}}}
+	e.proxy = map[string]any{"auth": map[string]any{"client": map[string]any{"password": "secret"}}}
 	e.advanced = map[string]any{"listeners": map[string]any{"pending_buffer": pending, "stream_buffer": 64, "connection_buffer": 64}}
 	e.write(nil, e.logWithAccess())
 	e.serve(e.start())

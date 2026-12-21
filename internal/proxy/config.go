@@ -7,9 +7,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,7 +30,7 @@ const (
 	// Standalone accepts proxy clients and routes through HTTP proxies.
 	Standalone Mode = iota
 	// Reverse accepts proxy clients and routes through agents, which are
-	// identified by upstream credentials instead of a host.
+	// identified by the name and password of their upstream instead of a host.
 	Reverse
 	// Agent routes traffic for a reverse proxy and has no clients of its own.
 	Agent
@@ -75,16 +77,23 @@ func (c *Config) connectTimeout() time.Duration {
 }
 
 type Credential struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Username string
+	Password string
 	// Routes names the route set of a proxy client. Only the credentials in
 	// proxy.auth have it, and nil means the rules of the proxy object.
-	Routes *string `json:"routes"`
+	Routes *string
 }
 
+// AuthConfig is the validated proxy.auth object: the users that may use the
+// proxy, sorted by username.
 type AuthConfig struct {
-	Type        string       `json:"type"`
-	Credentials []Credential `json:"credentials"`
+	Credentials []Credential
+}
+
+// rawClient is a user of proxy.auth as written, keyed by username.
+type rawClient struct {
+	Password *string `json:"password"`
+	Routes   *string `json:"routes"`
 }
 
 type Upstream struct {
@@ -109,6 +118,9 @@ type rawUpstream struct {
 	Auth *BasicAuth `json:"auth"`
 	CA   *string    `json:"ca"`
 	H2C  *bool      `json:"h2c"`
+	// Password is the password of the agent of a reverse proxy upstream,
+	// whose username is the upstream name.
+	Password *string `json:"password"`
 }
 
 type rawDefaults struct {
@@ -138,7 +150,7 @@ type rawSetDefaults struct {
 // the object accepts.
 type Settings struct {
 	TLS           []*TLSSettings          `json:"tls"`
-	Auth          *AuthConfig             `json:"auth"`
+	Auth          map[string]*rawClient   `json:"auth"`
 	LoopDetection *bool                   `json:"loop_detection"`
 	Upstreams     map[string]*rawUpstream `json:"upstreams"`
 	Defaults      rawDefaults             `json:"defaults"`
@@ -154,27 +166,16 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 	if err := configfile.Decode(data, "proxy", &raw); err != nil {
 		return nil, err
 	}
-	cfg := &Config{Auth: raw.Auth, Upstreams: make(map[string]*Upstream)}
+	cfg := &Config{Upstreams: make(map[string]*Upstream)}
 	if raw.Auth != nil {
 		if mode == Agent {
 			return nil, errors.New("proxy.auth: is not supported by the agent, which has no proxy clients")
 		}
-		if raw.Auth.Type != "basic" {
-			return nil, errors.New(`proxy.auth.type: must be "basic"`)
+		auth, err := parseClients(raw.Auth)
+		if err != nil {
+			return nil, err
 		}
-		if len(raw.Auth.Credentials) == 0 {
-			return nil, errors.New("proxy.auth.credentials: must not be empty")
-		}
-		usernames := make(map[string]int)
-		for i, cred := range raw.Auth.Credentials {
-			if err := ValidateCredential(fmt.Sprintf("proxy.auth.credentials[%d]", i), cred); err != nil {
-				return nil, err
-			}
-			if first, ok := usernames[cred.Username]; ok {
-				return nil, fmt.Errorf("proxy.auth.credentials[%d].username: is already used by proxy.auth.credentials[%d]", i, first)
-			}
-			usernames[cred.Username] = i
-		}
+		cfg.Auth = auth
 	}
 	if raw.LoopDetection != nil {
 		if mode == Agent {
@@ -182,10 +183,15 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 		}
 		cfg.DisableLoopDetection = !*raw.LoopDetection
 	}
-	credentials := make(map[Credential]string)
-	for name, up := range raw.Upstreams {
+	for _, name := range slices.Sorted(maps.Keys(raw.Upstreams)) {
+		up := raw.Upstreams[name]
 		field := configfile.Key("proxy.upstreams", name)
-		if err := validateUpstreamName(field, name); err != nil {
+		// The name of a reverse proxy upstream is the username of its agent.
+		validateName := validateUpstreamName
+		if mode == Reverse {
+			validateName = ValidateUsername
+		}
+		if err := validateName(field, name); err != nil {
 			return nil, err
 		}
 		if up == nil {
@@ -202,10 +208,20 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 			if up.H2C != nil {
 				return nil, fmt.Errorf("%s.h2c: is not supported by the reverse proxy, where agents connect instead", field)
 			}
-			if up.Auth == nil {
-				return nil, fmt.Errorf("%s.auth: is required to identify the agent", field)
+			if up.Auth != nil {
+				return nil, fmt.Errorf("%s.auth: is not supported by the reverse proxy, where the upstream name and password identify the agent", field)
 			}
+			if up.Password == nil {
+				return nil, fmt.Errorf("%s.password: is required", field)
+			}
+			if err := ValidatePassword(field+".password", *up.Password); err != nil {
+				return nil, err
+			}
+			compiled.Auth = &Credential{Username: name, Password: *up.Password}
 		} else {
+			if up.Password != nil {
+				return nil, fmt.Errorf("%s.password: is supported only by the reverse proxy; the credentials of an upstream proxy go in auth", field)
+			}
 			if up.Host == nil {
 				return nil, fmt.Errorf("%s.host: is required", field)
 			}
@@ -226,17 +242,13 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 				}
 				compiled.H2C = *up.H2C
 			}
-		}
-		if up.Auth != nil {
-			cred, err := ParseBasicAuth(field+".auth", up.Auth)
-			if err != nil {
-				return nil, err
+			if up.Auth != nil {
+				cred, err := ParseBasicAuth(field+".auth", up.Auth)
+				if err != nil {
+					return nil, err
+				}
+				compiled.Auth = &cred
 			}
-			if other, ok := credentials[cred]; ok && mode == Reverse {
-				return nil, fmt.Errorf("%s.auth: credentials are already used by upstream %q", field, other)
-			}
-			credentials[cred] = name
-			compiled.Auth = &cred
 		}
 		cfg.Upstreams[name] = compiled
 	}
@@ -261,10 +273,37 @@ func ParseConfig(data []byte, path string, mode Mode) (*Config, error) {
 	return cfg, nil
 }
 
+// parseClients validates the users of proxy.auth, keyed by username, and
+// returns them sorted by username, so that errors do not depend on map order.
+func parseClients(clients map[string]*rawClient) (*AuthConfig, error) {
+	if len(clients) == 0 {
+		return nil, errors.New("proxy.auth: must not be empty")
+	}
+	auth := &AuthConfig{Credentials: make([]Credential, 0, len(clients))}
+	for _, name := range slices.Sorted(maps.Keys(clients)) {
+		client := clients[name]
+		field := configfile.Key("proxy.auth", name)
+		if err := ValidateUsername(field, name); err != nil {
+			return nil, err
+		}
+		if client == nil {
+			return nil, fmt.Errorf("%s: must be an object", field)
+		}
+		if client.Password == nil {
+			return nil, fmt.Errorf("%s.password: is required", field)
+		}
+		if err := ValidatePassword(field+".password", *client.Password); err != nil {
+			return nil, err
+		}
+		auth.Credentials = append(auth.Credentials, Credential{Username: name, Password: *client.Password, Routes: client.Routes})
+	}
+	return auth, nil
+}
+
 // compileRouteSets compiles the route sets of raw, and checks the route set that
 // each credential names.
 func (cfg *Config) compileRouteSets(raw Settings) error {
-	if len(raw.RouteSets) > 0 && raw.Auth == nil {
+	if len(raw.RouteSets) > 0 && cfg.Auth == nil {
 		return errors.New("proxy.route_sets: requires proxy.auth, whose credentials choose the route set of each user")
 	}
 	cfg.routeSets = make(map[string]policy, len(raw.RouteSets))
@@ -282,14 +321,14 @@ func (cfg *Config) compileRouteSets(raw Settings) error {
 		}
 		cfg.routeSets[name] = p
 	}
-	if raw.Auth == nil {
+	if cfg.Auth == nil {
 		return nil
 	}
-	for i, cred := range raw.Auth.Credentials {
+	for _, cred := range cfg.Auth.Credentials {
 		if cred.Routes == nil {
 			continue
 		}
-		field := fmt.Sprintf("proxy.auth.credentials[%d].routes", i)
+		field := configfile.Key("proxy.auth", cred.Username) + ".routes"
 		if *cred.Routes == "" {
 			return fmt.Errorf("%s: must not be empty", field)
 		}
@@ -411,10 +450,33 @@ func validateIdentifier(field, value, allowedDesc string, maxLen int, allow func
 	return nil
 }
 
-// ValidUsername reports whether name has the format that ValidateCredential
-// requires of a username.
+// ValidUsername reports whether name has the format that ValidateUsername
+// requires.
 func ValidUsername(name string) bool {
-	return validateIdentifier("", name, "", maxUsernameLength, isLowerAlnum) == nil
+	return ValidateUsername("", name) == nil
+}
+
+// ValidateUsername applies the username rules shared by proxy clients,
+// upstreams, and agents to the username configured at field.
+func ValidateUsername(field, name string) error {
+	return validateIdentifier(field, name, "lowercase ASCII letters and digits", maxUsernameLength, isLowerAlnum)
+}
+
+// ValidatePassword applies the password rules shared by proxy clients,
+// upstreams, and agents to the password configured at field.
+func ValidatePassword(field, password string) error {
+	if password == "" {
+		return fmt.Errorf("%s: must not be empty", field)
+	}
+	if !utf8.ValidString(password) {
+		return fmt.Errorf("%s: must be valid UTF-8", field)
+	}
+	for _, c := range password {
+		if unicode.IsControl(c) {
+			return fmt.Errorf("%s: must not contain control characters", field)
+		}
+	}
+	return nil
 }
 
 func validateRouteSetName(field, name string) error {
@@ -432,21 +494,10 @@ func validateUpstreamName(field, name string) error {
 // ValidateCredential applies the credential rules shared by proxy clients,
 // upstreams, and agents. Errors name the username or password under field.
 func ValidateCredential(field string, cred Credential) error {
-	if err := validateIdentifier(field+".username", cred.Username, "lowercase ASCII letters and digits", maxUsernameLength, isLowerAlnum); err != nil {
+	if err := ValidateUsername(field+".username", cred.Username); err != nil {
 		return err
 	}
-	if cred.Password == "" {
-		return fmt.Errorf("%s.password: must not be empty", field)
-	}
-	if !utf8.ValidString(cred.Password) {
-		return fmt.Errorf("%s.password: must be valid UTF-8", field)
-	}
-	for _, c := range cred.Password {
-		if unicode.IsControl(c) {
-			return fmt.Errorf("%s.password: must not contain control characters", field)
-		}
-	}
-	return nil
+	return ValidatePassword(field+".password", cred.Password)
 }
 
 // ParseProxyURL parses an HTTP proxy URL, or also an HTTPS one if allowHTTPS.

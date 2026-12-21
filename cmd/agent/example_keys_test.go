@@ -20,12 +20,12 @@ func TestExampleHasEveryKey(t *testing.T) {
 		},
 		map[string]string{
 			// The agent has no proxy clients to authenticate.
-			"proxy.auth":                        "is not supported by the agent",
-			"proxy.auth.type":                   "is not supported by the agent",
-			"proxy.auth.credentials":            "is not supported by the agent",
-			"proxy.auth.credentials[].username": "is not supported by the agent",
-			"proxy.auth.credentials[].password": "is not supported by the agent",
-			"proxy.auth.credentials[].routes":   "is not supported by the agent",
+			"proxy.auth":            "is not supported by the agent",
+			"proxy.auth.*.password": "is not supported by the agent",
+			"proxy.auth.*.routes":   "is not supported by the agent",
+			// The upstreams of the agent are proxies it connects to, whose
+			// credentials go in auth.
+			"proxy.upstreams.*.password": "is supported only by the reverse proxy",
 			// Route sets are chosen by the credentials of proxy clients.
 			"proxy.route_sets":                               "is not supported by the agent",
 			"proxy.route_sets.*.defaults":                    "is not supported by the agent",

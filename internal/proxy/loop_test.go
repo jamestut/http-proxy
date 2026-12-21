@@ -218,7 +218,7 @@ func TestViaTokenRotation(t *testing.T) {
 }
 
 func TestLoopDetectionConfig(t *testing.T) {
-	const auth = `"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}`
+	const auth = `"auth":{"a":{"password":"b"}}`
 	const warning = "proxy.loop_detection is disabled"
 	for _, mode := range []Mode{Standalone, Reverse} {
 		for _, tc := range []struct {

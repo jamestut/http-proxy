@@ -253,7 +253,7 @@ func TestPlainHTTPThroughAnAgentThatFailsKeepsTheTunnelsError(t *testing.T) {
 				})
 				waitRegistered(t, s)
 
-				cfg, err := proxy.ParseConfig([]byte(`{"upstreams":{"agent":{"auth":{"type":"basic","username":"agent","password":"secret"}}},"defaults":{"ip":"agent"}}`), "config.json", proxy.Reverse)
+				cfg, err := proxy.ParseConfig([]byte(`{"upstreams":{"agent":{"password":"secret"}},"defaults":{"ip":"agent"}}`), "config.json", proxy.Reverse)
 				if err != nil {
 					t.Fatal(err)
 				}

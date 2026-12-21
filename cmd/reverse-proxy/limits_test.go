@@ -11,8 +11,8 @@ func TestReloadChangesLimitsOfBothListenSettings(t *testing.T) {
 	e := newLogTestEnv(t)
 	e.cert, e.key = "", ""
 	e.proxy = map[string]any{
-		"auth":      map[string]any{"type": "basic", "credentials": []any{map[string]any{"username": "client", "password": "first"}}},
-		"upstreams": map[string]any{"remote": map[string]any{"auth": map[string]any{"type": "basic", "username": "agent", "password": "second"}}},
+		"auth":      map[string]any{"client": map[string]any{"password": "first"}},
+		"upstreams": map[string]any{"remote": map[string]any{"password": "second"}},
 	}
 	logObject := map[string]any{"file": e.mainLog}
 	listeners := func(v map[string]any) { e.advanced = map[string]any{"listeners": v} }

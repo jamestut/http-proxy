@@ -23,7 +23,7 @@ import (
 // preauthConfig is a configuration with credentials and the given "listeners"
 // group of "advanced".
 func preauthConfig(addr, listeners string) string {
-	return fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":"secret"}]}},"advanced":{"listeners":%s}}`, runtimeListen(addr), listeners)
+	return fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"client":{"password":"secret"}}},"advanced":{"listeners":%s}}`, runtimeListen(addr), listeners)
 }
 
 func startPreauth(t *testing.T, listeners string) string {

@@ -60,25 +60,27 @@
     //   {"cert": "server-2.crt", "key": "server-2.key"}
     // ],
 
-    // Client credentials allowed to use the proxy. Omit to allow unauthenticated clients.
-    // See docs/configuration.md#credentials.
+    // Users allowed to use the proxy, keyed by username (object must not be empty). Omit to allow
+    // unauthenticated clients. See docs/configuration.md#credentials.
     // Optional | Default: none (no client credentials required) | Reload: applies to new requests
     "auth": {
-      // Credential type (only basic is supported).
-      // Required | Reload: applies to new requests
-      "type": "basic",
-
-      // Allowed users (list must not be empty).
-      // Required | Reload: applies to new requests
-      "credentials": [
-        // username is 1-63 lowercase ASCII letters and digits; password is non-empty with no control characters.
+      // Username (1-63 lowercase ASCII letters and digits).
+      "alice": {
+        // Non-empty with no control characters.
         // Required | Reload: applies to new requests
-        {"username": "alice", "password": "example-password"},
+        "password": "example-password"
+      },
 
-        // routes names an entry of route_sets that routes this user. See docs/routing.md#route-sets.
+      // Username of a user with its own route set.
+      "bob": {
+        // Non-empty with no control characters.
+        // Required | Reload: applies to new requests
+        "password": "example-password-bob",
+
+        // Names an entry of route_sets that routes this user. See docs/routing.md#route-sets.
         // Optional | Default: none (the user follows the rules in this object) | Reload: applies to new requests
-        {"username": "bob", "password": "example-password-bob", "routes": "guest"}
-      ]
+        "routes": "guest"
+      }
     },
 
     // Mark forwarded plain HTTP requests with a Via header, and refuse a request that comes
@@ -169,7 +171,7 @@
       "internal.example.com": null
     },
 
-    // Named rule sets that a credential in auth selects with routes. A set extends the rules above:
+    // Named rule sets that a user in auth selects with routes. A set extends the rules above:
     // it adds its ip and domain rules to theirs, and a rule for the same prefix or domain replaces
     // the one above. See docs/routing.md#route-sets.
     // Optional | Default: none (every user follows the rules above) | Reload: applies to new requests

@@ -115,7 +115,7 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		upstreams := map[string]any{}
 		defaults := map[string]any{}
 		if agent {
-			upstreams["edge"] = map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": password}}
+			upstreams["edge"] = map[string]any{"password": password}
 			defaults["ip"] = "edge"
 		}
 		value := map[string]any{"listen": listenObject(t, clientAddress), "agent_listener": map[string]any{"listen": listenObject(t, agentAddress), "tls": []any{map[string]any{"cert": cert, "key": key}}}, "advanced": map[string]any{"agent_link": map[string]any{"shutdown_timeout": 1}}, "proxy": map[string]any{"upstreams": upstreams, "defaults": defaults}}
@@ -236,6 +236,16 @@ func TestEndToEndRoutingReloadAndConnectProxy(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
+	// A reload with an invalid upstream password is rejected, and the agent
+	// stays connected.
+	writeConfig("", true)
+	if err := r.Reload(); err == nil || !strings.HasSuffix(err.Error(), "proxy.upstreams.edge.password: must not be empty") {
+		t.Fatalf("reload with an empty agent password: %v", err)
+	}
+	if value, err := request(); err != nil || value != "through agent" {
+		t.Fatalf("after a rejected reload: %q %v", value, err)
+	}
+
 	writeConfig("", false)
 	if err := r.Reload(); err != nil {
 		t.Fatal(err)
@@ -321,7 +331,7 @@ func TestEndToEndUnencryptedAgentAndH2CClient(t *testing.T) {
 		"agent_listener": map[string]any{"listen": listenObject(t, agentAddress)},
 		"advanced":       map[string]any{"agent_link": map[string]any{"shutdown_timeout": 1}},
 		"proxy": map[string]any{
-			"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]string{"type": "basic", "username": "edge", "password": "secret"}}},
+			"upstreams": map[string]any{"edge": map[string]any{"password": "secret"}},
 			"defaults":  map[string]any{"ip": "edge"},
 		},
 	})

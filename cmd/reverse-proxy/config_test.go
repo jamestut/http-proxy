@@ -129,11 +129,15 @@ func TestConfigErrorMessages(t *testing.T) {
 		{map[string]any{"listen": []any{map[string]any{"host": "127.0.0.1", "port": 8443}}, "agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{}}, `listen[0]: "127.0.0.1:8443" is already listed in the default agent_listener.listen`},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}}, "proxy: is required"},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": nil}, "proxy: must be a JSON object"},
-		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{}}}}, "proxy.upstreams.edge.auth: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{}}}}, "proxy.upstreams.edge.password: is required"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"my-edge": map[string]any{"password": "secret"}}}}, "proxy.upstreams.my-edge: must contain only lowercase ASCII letters and digits"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"password": ""}}}}, "proxy.upstreams.edge.password: must not be empty"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}}}}}, "proxy.upstreams.edge.auth: is not supported by the reverse proxy, where the upstream name and password identify the agent"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"auth": map[string]any{}}}, "proxy.auth: must not be empty"},
 		{map[string]any{"agent_listener": map[string]any{"tls": tls, "ca": "ca.pem"}, "proxy": map[string]any{}}, `agent_listener: unknown field "ca"`},
-		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "h2c": true}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
-		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "h2c": false}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
-		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}, "extra": 1}}}}, `proxy.upstreams.edge: unknown field "extra"`},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"password": "secret", "h2c": true}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"password": "secret", "h2c": false}}}}, "proxy.upstreams.edge.h2c: is not supported by the reverse proxy, where agents connect instead"},
+		{map[string]any{"agent_listener": map[string]any{"tls": tls}, "proxy": map[string]any{"upstreams": map[string]any{"edge": map[string]any{"password": "secret", "extra": 1}}}}, `proxy.upstreams.edge: unknown field "extra"`},
 	} {
 		data, err := json.Marshal(tc.value)
 		if err != nil {

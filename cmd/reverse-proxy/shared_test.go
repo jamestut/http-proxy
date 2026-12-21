@@ -38,8 +38,8 @@ func newAgentEnv(t *testing.T, shared, useTLS bool) *logTestEnv {
 	e := newLogTestEnv(t)
 	e.shared = shared
 	e.proxy = map[string]any{
-		"auth":      map[string]any{"type": "basic", "credentials": []any{map[string]any{"username": "client", "password": "secret"}}},
-		"upstreams": map[string]any{"edge": map[string]any{"auth": map[string]any{"type": "basic", "username": "edge", "password": "secret"}}},
+		"auth":      map[string]any{"client": map[string]any{"password": "secret"}},
+		"upstreams": map[string]any{"edge": map[string]any{"password": "secret"}},
 		"defaults":  map[string]any{"ip": "edge"},
 	}
 	if useTLS {

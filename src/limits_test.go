@@ -54,7 +54,7 @@ func TestRuntimeReloadChangesLimits(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	address := local(listentest.FreePort(t))
 	write := func(listeners string) {
-		runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}},"advanced":{"listeners":%s}}`, runtimeListen(address), listeners))
+		runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"client":{"password":"first"}}},"advanced":{"listeners":%s}}`, runtimeListen(address), listeners))
 	}
 	write(`{"max_pending_per_address":1}`)
 	runtimeStart(t, path)

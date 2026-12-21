@@ -24,13 +24,13 @@ A program checks the whole file before it uses any of it. Errors have this shape
 
 - `<program>` and `<command>` are the program and the command that failed, such as `http-proxy: run`.
 - `<path>` is the absolute path of the configuration file.
-- `<field>` is the place in the file, such as `proxy.auth.credentials[0].username`. A name that is not a plain word is quoted, as in `proxy.ip["10.0.0.0/8"]`.
+- `<field>` is the place in the file, such as `proxy.auth.alice.password`. A name that is not a plain word is quoted, as in `proxy.ip["10.0.0.0/8"]`.
 - `<problem>` says what is wrong and, where it helps, what is expected.
 
 For example:
 
 ```text
-http-proxy: run: config /etc/http-proxy/config.json: proxy.auth.credentials[0].username: must contain only lowercase ASCII letters and digits
+http-proxy: run: config /etc/http-proxy/config.json: proxy.auth.Alice: must contain only lowercase ASCII letters and digits
 http-proxy: run: config /etc/http-proxy/config.json: proxy.defaults.domain: unknown upstream "office"
 http-proxy: run: config /etc/http-proxy/config.json: proxy: unknown field "tlz"
 http-proxy: run: config /etc/http-proxy/config.json: invalid JSON at line 4, column 40: invalid character '"' after object value (expecting ',' or '}')
@@ -86,9 +86,21 @@ Find the program that uses the port, or choose another port. A running program c
 
 ## Credentials
 
-Every `auth` object uses `"type": "basic"`. Usernames are 1 to 63 characters and may contain only lowercase ASCII letters and digits. Passwords must not be empty or contain control characters. Some clients and proxies do not support non-ASCII passwords.
+Usernames are 1 to 63 characters and may contain only lowercase ASCII letters and digits. Passwords must not be empty or contain control characters. Some clients and proxies do not support non-ASCII passwords. All credentials use HTTP Basic authentication.
 
-Each username in `proxy.auth.credentials` may appear only once. Credentials always go in an `auth` object and never in a URL. A URL with a user name or password is rejected.
+The credentials that a program accepts are keyed by username:
+
+- `proxy.auth`, in `http-proxy` and `reverse-proxy`, has one entry for each client user. The key is the username, and the entry has its `password` and an optional `routes`. An empty `proxy.auth` is rejected.
+- In `reverse-proxy`, the name of each entry in `proxy.upstreams` is the username of its agent, and the entry has the agent's `password`. See [Reverse proxy and agent](reverse-proxy.md).
+
+```json
+"auth": {
+  "alice": {"password": "example-password"},
+  "bob": {"password": "example-password-bob", "routes": "guest"}
+}
+```
+
+The credentials that a program sends, in `agent.auth`, `connect_proxy.auth`, and the `auth` of an `http-proxy` or `agent` upstream, are an object with `"type": "basic"`, a `username`, and a `password`. Credentials never go in a URL. A URL with a user name or password is rejected.
 
 The programs never log passwords.
 

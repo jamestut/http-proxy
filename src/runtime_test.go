@@ -186,7 +186,7 @@ func TestRuntimeListenAddresses(t *testing.T) {
 			for _, host := range tc.hosts {
 				addrs = append(addrs, net.JoinHostPort(host, strconv.Itoa(port)))
 			}
-			runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"type":"basic","credentials":[{"username":"client","password":"first"}]}}}`, runtimeListen(addrs...)))
+			runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"proxy":{"auth":{"client":{"password":"first"}}}}`, runtimeListen(addrs...)))
 			s := runtimeStart(t, path)
 			for _, client := range []struct {
 				host string
@@ -432,7 +432,7 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 		t.Fatalf("duplicate instance error = %v", err)
 	}
 	old := r.current.Load()
-	runtimeWrite(t, path, runtimeConfig(addr, `{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}`))
+	runtimeWrite(t, path, runtimeConfig(addr, `{"auth":{"newuser":{"password":"secret"}}}`))
 	if err := runtimeReload(t, path); err != nil {
 		t.Fatal(err)
 	}
@@ -446,6 +446,15 @@ func TestRuntimeReloadAtomicAndControlPermissions(t *testing.T) {
 	}
 	if r.current.Load() != active {
 		t.Fatal("invalid reload replaced configuration")
+	}
+	for _, body := range []string{`{"auth":{}}`, `{"auth":{"newuser":{}}}`, `{"auth":{"New":{"password":"secret"}}}`} {
+		runtimeWrite(t, path, runtimeConfig(addr, body))
+		if err := runtimeReload(t, path); err == nil {
+			t.Fatalf("reload with invalid auth %s succeeded", body)
+		}
+		if r.current.Load() != active {
+			t.Fatalf("invalid auth %s replaced configuration", body)
+		}
 	}
 	cert, key := runtimeCert(t, dir, "switch")
 	runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}]}`, cert, key)))
@@ -509,7 +518,7 @@ func TestRuntimeHTTP2ReloadOnExistingConnection(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
 	writeConfig := func(password string) {
-		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}],"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, cert, key, password)))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"tls":[{"cert":%q,"key":%q}],"auth":{"client":{"password":%q}}}`, cert, key, password)))
 	}
 	writeConfig("first")
 	runtimeStart(t, path)
@@ -557,7 +566,7 @@ func TestRuntimeH2CRequestsConnectAndReload(t *testing.T) {
 	path := filepath.Join(dir, "config.json")
 	addr := runtimeTestAddress(t)
 	writeConfig := func(password string) {
-		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":"client","password":%q}]}}`, password)))
+		runtimeWrite(t, path, runtimeConfig(addr, fmt.Sprintf(`{"auth":{"client":{"password":%q}}}`, password)))
 	}
 	writeConfig("first")
 	runtimeStart(t, path)

@@ -18,11 +18,11 @@ import (
 )
 
 const routeSetsConfig = `{
-	"auth":{"type":"basic","credentials":[
-		{"username":"alice","password":"a"},
-		{"username":"bob","password":"b","routes":"guest"},
-		{"username":"carol","password":"c","routes":"open"}
-	]},
+	"auth":{
+		"alice":{"password":"a"},
+		"bob":{"password":"b","routes":"guest"},
+		"carol":{"password":"c","routes":"open"}
+	},
 	"upstreams":{"a":{"host":"http://proxy"},"b":{"host":"http://other"}},
 	"defaults":{"ip":"a","domain":"a","unqualified_domain":"a"},
 	"ip":{"10.0.0.0/8":null,"192.168.0.0/16":false},
@@ -89,13 +89,13 @@ func TestRouteSetsInheritAndMerge(t *testing.T) {
 }
 
 func TestRouteSetsConfigErrors(t *testing.T) {
-	const auth = `"auth":{"type":"basic","credentials":[{"username":"a","password":"p"%s}]}`
+	const auth = `"auth":{"a":{"password":"p"%s}}`
 	const upstream = `"upstreams":{"a":{"host":"http://proxy"}}`
 	for _, tc := range []struct{ body, want string }{
 		{`{"route_sets":{"guest":{}}}`, "proxy.route_sets: requires proxy.auth"},
-		{`{` + fmt.Sprintf(auth, `,"routes":"guest"`) + `}`, `proxy.auth.credentials[0].routes: unknown route set "guest"`},
-		{`{` + fmt.Sprintf(auth, `,"routes":""`) + `,"route_sets":{"guest":{}}}`, "proxy.auth.credentials[0].routes: must not be empty"},
-		{`{` + fmt.Sprintf(auth, `,"routes":false`) + `}`, "proxy.auth.credentials[0].routes: must be a string"},
+		{`{` + fmt.Sprintf(auth, `,"routes":"guest"`) + `}`, `proxy.auth.a.routes: unknown route set "guest"`},
+		{`{` + fmt.Sprintf(auth, `,"routes":""`) + `,"route_sets":{"guest":{}}}`, "proxy.auth.a.routes: must not be empty"},
+		{`{` + fmt.Sprintf(auth, `,"routes":false`) + `}`, "proxy.auth.a.routes: must be a string"},
 		{`{` + fmt.Sprintf(auth, ``) + `,"route_sets":{"Guest":{}}}`, "proxy.route_sets.Guest: must contain only lowercase ASCII letters, digits, and hyphens"},
 		{`{` + fmt.Sprintf(auth, ``) + `,"route_sets":{"guest":null}}`, "proxy.route_sets.guest: must be an object"},
 		{`{` + fmt.Sprintf(auth, ``) + `,"route_sets":{"guest":{"extra":1}}}`, `proxy.route_sets.guest: unknown field "extra"`},
@@ -194,7 +194,7 @@ func TestRouteSetsShareUpstreamPools(t *testing.T) {
 
 func TestRouteSetsChangeOnReload(t *testing.T) {
 	load := func(routes string) *Config {
-		body := strings.Replace(routeSetsConfig, `"username":"bob","password":"b","routes":"guest"`, `"username":"bob","password":"b"`+routes, 1)
+		body := strings.Replace(routeSetsConfig, `"bob":{"password":"b","routes":"guest"}`, `"bob":{"password":"b"`+routes+`}`, 1)
 		cfg, err := loadTestConfig(t, body)
 		if err != nil {
 			t.Fatal(err)
@@ -238,11 +238,40 @@ func TestRouteSetsChangeOnReload(t *testing.T) {
 	}
 }
 
-func TestDuplicateUsernamesAreRejected(t *testing.T) {
-	const body = `{"auth":{"type":"basic","credentials":[{"username":"a","password":"p"},{"username":"b","password":"p"},{"username":"a","password":"q"}]}}`
-	_, err := ParseConfig([]byte(body), "/config.json", Standalone)
-	const want = "proxy.auth.credentials[2].username: is already used by proxy.auth.credentials[0]"
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Errorf("error = %v, want %q", err, want)
+// TestAuthErrorsFollowUsernameOrder checks that, of several users with
+// errors, the error is always about the first username in sorted order.
+func TestAuthErrorsFollowUsernameOrder(t *testing.T) {
+	const body = `{"auth":{"d":{"password":"p","routes":"x"},"c":{"password":""},"b":{},"a":{"password":"p","routes":"y"}}}`
+	for range 20 {
+		_, err := ParseConfig([]byte(body), "/config.json", Standalone)
+		if want := "proxy.auth.b.password: is required"; err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	const routes = `{"auth":{"d":{"password":"p","routes":"x"},"a":{"password":"p","routes":"y"}}}`
+	for range 20 {
+		_, err := ParseConfig([]byte(routes), "/config.json", Standalone)
+		if want := `proxy.auth.a.routes: unknown route set "y"`; err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+}
+
+// TestAuthCredentialsAreSorted checks that the users of proxy.auth are kept in
+// username order.
+func TestAuthCredentialsAreSorted(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"auth":{"carol":{"password":"c"},"alice":{"password":"a"},"bob":{"password":"b","routes":"guest"}},"route_sets":{"guest":{}}}`), "/config.json", Standalone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, cred := range cfg.Auth.Credentials {
+		got = append(got, cred.Username+":"+cred.Password)
+	}
+	if want := "alice:a bob:b carol:c"; strings.Join(got, " ") != want {
+		t.Errorf("credentials = %q, want %q", strings.Join(got, " "), want)
+	}
+	if routes := cfg.Auth.Credentials[1].Routes; routes == nil || *routes != "guest" {
+		t.Errorf("routes of bob = %v, want guest", routes)
 	}
 }

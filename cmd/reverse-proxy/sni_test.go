@@ -85,7 +85,7 @@ func TestCertificateByServerName(t *testing.T) {
 	clients, _ := entry("clients.example.com")
 	clientsOther, _ := entry("clients.hello.net")
 	upstream := func(name string) map[string]any {
-		return map[string]any{"auth": map[string]any{"type": "basic", "username": name, "password": "secret"}}
+		return map[string]any{"password": "secret"}
 	}
 	write := func(agentTLS, proxyTLS any) {
 		t.Helper()

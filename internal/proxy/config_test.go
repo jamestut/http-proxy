@@ -156,16 +156,21 @@ func TestConfigValidation(t *testing.T) {
 		{"null config", `null`},
 		{"trailing object", `{} {}`},
 		{"invalid JSON", `{"auth":{},}`},
-		{"unpaired high surrogate", `{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud800"}]}}`},
-		{"unpaired low surrogate", `{"auth":{"type":"basic","credentials":[{"username":"a","password":"\udc00"}]}}`},
-		{"missing auth type", `{"auth":{"credentials":[{"username":"a","password":"b"}]}}`},
-		{"empty credential list", `{"auth":{"type":"basic","credentials":[]}}`},
-		{"bad username", `{"auth":{"type":"basic","credentials":[{"username":"A","password":"b"}]}}`},
-		{"username too long", fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":%q,"password":"b"}]}}`, strings.Repeat("a", 64))},
-		{"hyphen in username", `{"auth":{"type":"basic","credentials":[{"username":"a-b","password":"b"}]}}`},
-		{"colon in username", `{"auth":{"type":"basic","credentials":[{"username":"a:b","password":"b"}]}}`},
-		{"empty password", `{"auth":{"type":"basic","credentials":[{"username":"a","password":""}]}}`},
-		{"control password", `{"auth":{"type":"basic","credentials":[{"username":"a","password":"bad\npassword"}]}}`},
+		{"unpaired high surrogate", `{"auth":{"a":{"password":"\ud800"}}}`},
+		{"unpaired low surrogate", `{"auth":{"a":{"password":"\udc00"}}}`},
+		{"old auth shape", `{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}}`},
+		{"null user", `{"auth":{"a":null}}`},
+		{"missing password", `{"auth":{"a":{}}}`},
+		{"username field", `{"auth":{"a":{"username":"a","password":"b"}}}`},
+		{"empty auth", `{"auth":{}}`},
+		{"bad username", `{"auth":{"A":{"password":"b"}}}`},
+		{"username too long", fmt.Sprintf(`{"auth":{%q:{"password":"b"}}}`, strings.Repeat("a", 64))},
+		{"hyphen in username", `{"auth":{"a-b":{"password":"b"}}}`},
+		{"colon in username", `{"auth":{"a:b":{"password":"b"}}}`},
+		{"empty username", `{"auth":{"":{"password":"b"}}}`},
+		{"password on upstream with host", `{"upstreams":{"a":{"host":"http://proxy","password":"b"}}}`},
+		{"empty password", `{"auth":{"a":{"password":""}}}`},
+		{"control password", `{"auth":{"a":{"password":"bad\npassword"}}}`},
 		{"empty upstream name", `{"upstreams":{"":{"host":"http://proxy"}}}`},
 		{"uppercase upstream name", `{"upstreams":{"Office":{"host":"http://proxy"}}}`},
 		{"space in upstream name", `{"upstreams":{"my office":{"host":"http://proxy"}}}`},
@@ -195,18 +200,18 @@ func TestConfigValidation(t *testing.T) {
 			}
 		})
 	}
-	cfg, err := loadTestConfig(t, `{"auth":{"type":"basic","credentials":[{"username":"hello123","password":"你好:world"}]}}`)
+	cfg, err := loadTestConfig(t, `{"auth":{"hello123":{"password":"你好:world"}}}`)
 	if err != nil || cfg.Auth.Credentials[0].Password != "你好:world" {
 		t.Fatalf("UTF-8 password with colon: cfg=%v, err=%v", cfg, err)
 	}
-	cfg, err = loadTestConfig(t, `{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud83d\ude00"}]}}`)
+	cfg, err = loadTestConfig(t, `{"auth":{"a":{"password":"\ud83d\ude00"}}}`)
 	if err != nil || cfg.Auth.Credentials[0].Password != "😀" {
 		t.Fatalf("valid surrogate pair: cfg=%v, err=%v", cfg, err)
 	}
 	maxUser := strings.Repeat("a", 63)
 	maxUpstream := strings.Repeat("a-", 63) + "b"
 	cfg, err = loadTestConfig(t, fmt.Sprintf(`{
-		"auth":{"type":"basic","credentials":[{"username":%q,"password":"p"}]},
+		"auth":{%q:{"password":"p"}},
 		"upstreams":{
 			"-":{"host":"http://proxy"},
 			"direct":{"host":"http://proxy"},
@@ -280,10 +285,18 @@ func TestConfigErrorMessages(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
 		{`null`, "proxy: must be a JSON object"},
 		{``, "proxy: is required"},
-		{`{"auth":{"type":"digest","credentials":[]}}`, `proxy.auth.type: must be "basic"`},
-		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":"B","password":"b"}]}}`, "proxy.auth.credentials[1].username: must contain only lowercase ASCII letters and digits"},
-		{fmt.Sprintf(`{"auth":{"type":"basic","credentials":[{"username":%q,"password":"b"}]}}`, strings.Repeat("a", 64)), "proxy.auth.credentials[0].username: must be at most 63 characters"},
-		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"\ud800"}]}}`, "proxy: contains an unpaired Unicode surrogate escape"},
+		{`{"auth":{}}`, "proxy.auth: must not be empty"},
+		{`{"auth":{"b":{"password":"b"},"a":{}}}`, "proxy.auth.a.password: is required"},
+		{`{"auth":{"a":null}}`, "proxy.auth.a: must be an object"},
+		{`{"auth":{"a":{"password":""}}}`, "proxy.auth.a.password: must not be empty"},
+		{`{"auth":{"a":{"password":"bad\npassword"}}}`, "proxy.auth.a.password: must not contain control characters"},
+		{`{"auth":{"a-b":{"password":"b"}}}`, "proxy.auth.a-b: must contain only lowercase ASCII letters and digits"},
+		{`{"auth":{"a:b":{"password":"b"}}}`, `proxy.auth["a:b"]: must contain only lowercase ASCII letters and digits`},
+		{`{"auth":{"":{"password":"b"}}}`, `proxy.auth[""]: must not be empty`},
+		{`{"auth":{"a":{"password":"b"}},"upstreams":{"a":{"host":"http://proxy","password":"b"}}}`, "proxy.upstreams.a.password: is supported only by the reverse proxy; the credentials of an upstream proxy go in auth"},
+		{`{"auth":{"a":{"password":"b"},"B":{"password":"b"}}}`, "proxy.auth.B: must contain only lowercase ASCII letters and digits"},
+		{fmt.Sprintf(`{"auth":{%q:{"password":"b"}}}`, strings.Repeat("a", 64)), fmt.Sprintf("proxy.auth.%s: must be at most 63 characters", strings.Repeat("a", 64))},
+		{`{"auth":{"a":{"password":"\ud800"}}}`, "proxy: contains an unpaired Unicode surrogate escape"},
 		{`{"upstreams":{"office":{"host":"socks5://proxy"}}}`, "proxy.upstreams.office.host: must be an HTTP or HTTPS proxy URL"},
 		{`{"upstreams":{"":{"host":"http://proxy"}}}`, `proxy.upstreams[""]: must not be empty`},
 		{`{"upstreams":{"my office":{"host":"http://proxy"}}}`, `proxy.upstreams["my office"]: must contain only lowercase ASCII letters, digits, and hyphens`},
@@ -317,8 +330,11 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"upstreams":{"a":{"host":"http://proxy","extra":1}}}`, `proxy.upstreams.a: unknown field "extra"`},
 		{`{"upstreams":{"a":{"host":1}}}`, "proxy.upstreams.a.host: must be a string, not a number"},
 		{`{"upstreams":{"a":{"host":"http://proxy","auth":{"type":"basic","extra":1}}}}`, `proxy.upstreams.a.auth: unknown field "extra"`},
-		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":"b","extra":1}]}}`, `proxy.auth.credentials[1]: unknown field "extra"`},
-		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"},{"username":1}]}}`, "proxy.auth.credentials[1].username: must be a string, not a number"},
+		{`{"auth":{"a":{"password":"b"},"b":{"password":"b","extra":1}}}`, `proxy.auth.b: unknown field "extra"`},
+		{`{"auth":{"a":{"username":"a","password":"b"}}}`, `proxy.auth.a: unknown field "username"`},
+		{`{"auth":{"type":"basic"}}`, "proxy.auth.type: must be an object, not a string"},
+		{`{"auth":{"a":{"password":1}}}`, "proxy.auth.a.password: must be a string, not a number"},
+		{`{"auth":[]}`, "proxy.auth: must be an object, not an array"},
 		{`{"ip":{"10.0.0.0/8":1}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
 		{`{"ip":{"10.0.0.0/8":true}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
 		{`{"ip":{"10.0.0.0/8":{}}}`, `proxy.ip["10.0.0.0/8"]: must be an upstream name, null, or false`},
@@ -329,7 +345,7 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"defaults":{"domain":true}}`, `proxy.defaults.domain: must be an upstream name, null, or false`},
 		{`{"defaults":{"unqualified_domain":0}}`, `proxy.defaults.unqualified_domain: must be an upstream name, null, or false`},
 		{`{"defaults":{"extra":null}}`, `proxy.defaults: unknown field "extra"`},
-		{`{"auth":{"type":1}}`, "proxy.auth.type: must be a string, not a number"},
+		{`{"auth":{"a":{"password":"b","routes":1}}}`, "proxy.auth.a.routes: must be a string, not a number"},
 		{`{"mystery":1}`, `proxy: unknown field "mystery"`},
 	} {
 		_, err := ParseConfig([]byte(tc.body), "/config.json", Standalone)
@@ -341,7 +357,7 @@ func TestConfigErrorMessages(t *testing.T) {
 
 func TestAgentModeRejectsListenerSettings(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
-		{`{"auth":{"type":"basic","credentials":[{"username":"a","password":"b"}]}}`, "proxy.auth: is not supported by the agent"},
+		{`{"auth":{"a":{"password":"b"}}}`, "proxy.auth: is not supported by the agent"},
 		{`{"tls":[{"cert":"cert.pem","key":"key.pem"}]}`, "proxy.tls: is not supported by the agent, which has no proxy listener"},
 		{`{"tls":[]}`, "proxy.tls: is not supported by the agent, which has no proxy listener"},
 		{`{"loop_detection":true}`, "proxy.loop_detection: is not supported by the agent"},
@@ -390,8 +406,8 @@ func TestUpstreamH2CConfig(t *testing.T) {
 		}
 	}
 	for _, body := range []string{
-		`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"},"h2c":true}}}`,
-		`{"upstreams":{"a":{"auth":{"type":"basic","username":"alice","password":"secret"},"h2c":false}}}`,
+		`{"upstreams":{"a":{"password":"secret","h2c":true}}}`,
+		`{"upstreams":{"a":{"password":"secret","h2c":false}}}`,
 	} {
 		_, err := ParseConfig([]byte(body), "/config.json", Reverse)
 		if want := "proxy.upstreams.a.h2c: is not supported by the reverse proxy, where agents connect instead"; err == nil || !strings.HasPrefix(err.Error(), want) {

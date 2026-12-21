@@ -54,7 +54,7 @@ func TestLoadConfig(t *testing.T) {
 		strings.Replace(data, `"auth":{"type":"basic","username":"agent1","password":"secret"}`, `"username":"agent1","password":"secret"`, 1),
 		strings.Replace(data, `"connect_proxy"`, `"proxy_url":"http://localhost:3128","connect_proxy"`, 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":{"unknown":true}`, 1),
-		strings.Replace(data, `"proxy":{}`, `"proxy":{"auth":{"type":"basic","credentials":[{"username":"user","password":"secret"}]}}`, 1),
+		strings.Replace(data, `"proxy":{}`, `"proxy":{"auth":{"user":{"password":"secret"}}}`, 1),
 		strings.Replace(data, `"proxy":{}`, `"proxy":{"tls":[{"cert":"unused.pem","key":"unused.key"}]}`, 1),
 	} {
 		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
@@ -102,7 +102,7 @@ func TestConfigErrorMessages(t *testing.T) {
 		{`{"agent":{"address":"https://example.com",` + auth + `,"connect_proxy":{"host":1}},"proxy":{}}`, "agent.connect_proxy.host: must be a string, not a number"},
 		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"upstreams":{"office":{"host":"http://proxy","extra":1}}}}`, `proxy.upstreams.office: unknown field "extra"`},
 		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"upstreams":{"office":{"host":"https://proxy","h2c":true}}}}`, "proxy.upstreams.office.h2c: requires an http:// host"},
-		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"auth":{"type":"basic","credentials":[]}}}`, "proxy.auth: is not supported by the agent"},
+		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"auth":{}}}`, "proxy.auth: is not supported by the agent"},
 		{`{"agent":{"address":"https://example.com",` + auth + `},"proxy":{"tls":[{"cert":"server.crt","key":"server.key"}]}}`, "proxy.tls: is not supported by the agent, which has no proxy listener"},
 		{`{"agent":{"address":"https://example.com",` + auth + `}}`, "proxy: is required"},
 		{"{\n  \"agent\": {,\n}", "invalid JSON at line 2, column 13"},

@@ -88,25 +88,27 @@
     //   {"cert": "server-2.crt", "key": "server-2.key"}
     // ],
 
-    // Client credentials allowed to use the proxy. Omit to allow unauthenticated clients.
-    // See docs/configuration.md#credentials.
+    // Users allowed to use the proxy, keyed by username (object must not be empty). Omit to allow
+    // unauthenticated clients. See docs/configuration.md#credentials.
     // Optional | Default: none (no client credentials required) | Reload: applies to new requests
     "auth": {
-      // Credential type (only basic is supported).
-      // Required | Reload: applies to new requests
-      "type": "basic",
-
-      // Allowed users (list must not be empty).
-      // Required | Reload: applies to new requests
-      "credentials": [
-        // username is 1-63 lowercase ASCII letters and digits; password is non-empty with no control characters.
+      // Username (1-63 lowercase ASCII letters and digits).
+      "alice": {
+        // Non-empty with no control characters.
         // Required | Reload: applies to new requests
-        {"username": "alice", "password": "example-client-password"},
+        "password": "example-client-password"
+      },
 
-        // routes names an entry of route_sets that routes this user. See docs/routing.md#route-sets.
+      // Username of a user with its own route set.
+      "bob": {
+        // Non-empty with no control characters.
+        // Required | Reload: applies to new requests
+        "password": "example-client-password-bob",
+
+        // Names an entry of route_sets that routes this user. See docs/routing.md#route-sets.
         // Optional | Default: none (the user follows the rules in this object) | Reload: applies to new requests
-        {"username": "bob", "password": "example-client-password-bob", "routes": "guest"}
-      ]
+        "routes": "guest"
+      }
     },
 
     // Mark forwarded plain HTTP requests with a Via header, and refuse a request that comes
@@ -114,27 +116,16 @@
     // Optional | Default: true | Reload: applies to new requests
     "loop_detection": true,
 
-    // Named agents, each identified by its auth credentials and referenced by the routing keys below.
+    // Named agents, each identified by its upstream name and password, and referenced by the routing keys below.
     // See docs/routing.md#upstreams, docs/reverse-proxy.md, and docs/reload.md#upstreams-and-their-agents.
-    // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (removed/renamed agents exit; auth change disconnects agent)
+    // Optional | Default: none (all destinations connect directly) | Reload: applies to new requests (removed/renamed agents exit; password change disconnects agent)
     "upstreams": {
-      // User-chosen upstream name (1-127 lowercase ASCII letters, digits, and hyphens).
+      // Upstream name, which is also the username in agent.auth on its agent (1-63 lowercase ASCII letters and digits).
       "remote": {
-        // Unique agent credentials matching agent.auth on the agent (no host key; the agent connects in).
-        // Required | Reload: applies to new requests (auth change disconnects agent)
-        "auth": {
-          // Credential type (only basic is supported).
-          // Required | Reload: applies to new requests (auth change disconnects agent)
-          "type": "basic",
-
-          // 1-63 lowercase ASCII letters and digits only.
-          // Required | Reload: applies to new requests (auth change disconnects agent)
-          "username": "remote",
-
-          // Non-empty with no control characters.
-          // Required | Reload: applies to new requests (auth change disconnects agent)
-          "password": "example-agent-password"
-        }
+        // Agent password, matching agent.auth on the agent (no host key; the agent connects in).
+        // Non-empty with no control characters.
+        // Required | Reload: applies to new requests (change disconnects agent)
+        "password": "example-agent-password"
       }
     },
 
@@ -173,7 +164,7 @@
       "*.example.com": "remote"
     },
 
-    // Named rule sets that a credential in auth selects with routes. A set extends the rules above:
+    // Named rule sets that a user in auth selects with routes. A set extends the rules above:
     // it adds its ip and domain rules to theirs, and a rule for the same prefix or domain replaces
     // the one above. See docs/routing.md#route-sets.
     // Optional | Default: none (every user follows the rules above) | Reload: applies to new requests

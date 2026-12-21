@@ -13,8 +13,8 @@
     // Required | Reload: reconnects at once (closes open tunnels)
     "address": "https://proxy.example.net:8443",
 
-    // Credentials matching one upstream's auth on the reverse proxy to identify this agent.
-    // See docs/configuration.md#credentials.
+    // Credentials that identify this agent to the reverse proxy. See docs/reverse-proxy.md and
+    // docs/configuration.md#credentials.
     // Required | Reload: reconnects at once (closes open tunnels)
     "auth": {
       // Credential type (only basic is supported).

@@ -108,7 +108,7 @@ func TestRuntimeLogReload(t *testing.T) {
 
 	// Moving a log file is rejected, and nothing else in the file applies.
 	active := r.current.Load()
-	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"level":"error","file":%q},"proxy":{"auth":{"type":"basic","credentials":[{"username":"newuser","password":"secret"}]}}}`, runtimeListen(addr), filepath.Join(dir, "moved.log")))
+	runtimeWrite(t, path, fmt.Sprintf(`{"listen":%s,"log":{"level":"error","file":%q},"proxy":{"auth":{"newuser":{"password":"secret"}}}}`, runtimeListen(addr), filepath.Join(dir, "moved.log")))
 	if err := runtimeReload(t, path); err == nil || err.Error() != "config "+path+": log.file: changing the log file requires a restart" {
 		t.Fatalf("log.file change: %v", err)
 	}
